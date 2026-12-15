@@ -143,8 +143,8 @@ impl PipelineRuntime {
         // A total timeout also covers the streamed body, so it cut long answers at 90 s. Only
         // fail when the connection cannot open or the stream stays silent for too long.
         let stream_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(20))
-            .read_timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(crate::ai::providers::STREAM_CONNECT_TIMEOUT)
+            .read_timeout(crate::ai::providers::STREAM_READ_TIMEOUT)
             .build()
             .expect("failed building reqwest AI streaming client");
 

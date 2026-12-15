@@ -1,9 +1,11 @@
 //! Model ids that a provider lists for the user's key, for the model picker of each route in
 //! Settings -> AI Models. The calls are the same model-list endpoints that "Test" reads.
 
+use crate::ai::custom_request;
 use crate::config::secrets::redact_sensitive_tokens;
-use crate::config::settings::LlmProviderId;
+use crate::config::settings::{CustomAdvanced, LlmProviderId};
 use serde_json::Value;
+use std::time::Duration;
 
 const GEMINI_MODELS_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
@@ -48,23 +50,23 @@ pub fn models_url(provider: LlmProviderId, base_url: Option<&str>) -> Result<Str
     })
 }
 
-/// Loads the chat model ids that the provider lists, sorted.
-pub async fn list_provider_models(
+/// The model-list request and its response wait. Only the Custom route uses its Advanced
+/// settings: the key header, the extra headers and the wait for the whole request.
+fn models_request(
     client: &reqwest::Client,
     provider: LlmProviderId,
-    base_url: Option<&str>,
-    api_key: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    let needs_key = !matches!(
-        provider,
-        LlmProviderId::Openrouter | LlmProviderId::Ollama | LlmProviderId::Custom
-    );
-    if needs_key && key.is_none() {
-        return Err("No API key: paste a key or save one first".to_string());
+    url: &str,
+    key: Option<&str>,
+    advanced: &CustomAdvanced,
+) -> Result<(reqwest::RequestBuilder, Option<Duration>), String> {
+    let mut req = client.get(url);
+    if let Some(custom) = custom_request::for_provider(provider, advanced)? {
+        req = custom.apply_headers(req, key)?;
+        if let Some(wait) = custom.timeout() {
+            req = req.timeout(wait);
+        }
+        return Ok((req, custom.timeout()));
     }
-    let url = models_url(provider, base_url)?;
-    let mut req = client.get(&url);
     if let Some(key) = key {
         req = match provider {
             LlmProviderId::Gemini => req.header("x-goog-api-key", key),
@@ -75,10 +77,35 @@ pub async fn list_provider_models(
             _ => req.bearer_auth(key),
         };
     }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| redact_sensitive_tokens(&format!("Could not reach {url}: {e}")))?;
+    Ok((req, None))
+}
+
+/// Loads the chat model ids that the provider lists, sorted. `advanced` is used only by the
+/// Custom route.
+pub async fn list_provider_models(
+    client: &reqwest::Client,
+    provider: LlmProviderId,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+    advanced: &CustomAdvanced,
+) -> Result<Vec<String>, String> {
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    let needs_key = !matches!(
+        provider,
+        LlmProviderId::Openrouter | LlmProviderId::Ollama | LlmProviderId::Custom
+    );
+    if needs_key && key.is_none() {
+        return Err("No API key: paste a key or save one first".to_string());
+    }
+    let url = models_url(provider, base_url)?;
+    let (req, wait) = models_request(client, provider, &url, key, advanced)
+        .map_err(|e| redact_sensitive_tokens(&e))?;
+    let res = req.send().await.map_err(|e| {
+        redact_sensitive_tokens(&match wait {
+            Some(wait) if e.is_timeout() => custom_request::no_reply_error(wait),
+            _ => format!("Could not reach {url}: {e}"),
+        })
+    })?;
     let status = res.status();
     let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -213,5 +240,65 @@ mod tests {
         );
         assert!(models_url(LlmProviderId::Custom, Some("https://api.example.com/v1")).is_err());
         assert!(models_url(LlmProviderId::Custom, None).is_err());
+    }
+
+    fn changed_advanced() -> CustomAdvanced {
+        use crate::config::settings::{CustomHeader, CustomKeyHeader};
+        CustomAdvanced {
+            key_header: CustomKeyHeader::NoKey,
+            extra_headers: vec![CustomHeader {
+                name: "X-Name".to_string(),
+                value: "value".to_string(),
+            }],
+            timeout_secs: Some(20),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_model_list_request_has_the_advanced_settings() {
+        let client = reqwest::Client::new();
+        let (req, wait) = models_request(
+            &client,
+            LlmProviderId::Custom,
+            "https://llm.internal/v1/models",
+            Some("key-123"),
+            &changed_advanced(),
+        )
+        .unwrap();
+        let req = req.build().unwrap();
+        assert_eq!(req.headers()["x-name"], "value");
+        assert!(
+            req.headers().get("authorization").is_none(),
+            "key header is off"
+        );
+        assert_eq!(req.timeout(), Some(&Duration::from_secs(20)));
+        assert_eq!(wait, Some(Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn other_model_list_requests_ignore_the_advanced_settings() {
+        let client = reqwest::Client::new();
+        for provider in [
+            LlmProviderId::Gemini,
+            LlmProviderId::Groq,
+            LlmProviderId::Openrouter,
+            LlmProviderId::Openai,
+            LlmProviderId::Anthropic,
+            LlmProviderId::Ollama,
+        ] {
+            let url = models_url(provider, None).unwrap();
+            let build = |advanced: &CustomAdvanced| {
+                let (req, wait) =
+                    models_request(&client, provider, &url, Some("key-123"), advanced).unwrap();
+                (req.build().unwrap(), wait)
+            };
+            let (with, with_wait) = build(&changed_advanced());
+            let (without, _) = build(&CustomAdvanced::default());
+            assert_eq!(with.headers(), without.headers(), "{provider:?}");
+            assert!(with.headers().get("x-name").is_none());
+            assert_eq!(with.timeout(), None);
+            assert_eq!(with_wait, None);
+        }
     }
 }

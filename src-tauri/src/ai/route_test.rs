@@ -23,6 +23,15 @@ pub struct RouteTestReport {
     pub elapsed_ms: u64,
 }
 
+/// Time for the whole test. A response wait of the Custom route comes on top, so that the
+/// test waits as long as a real question does.
+fn test_timeout(route: &ProviderRoute) -> Duration {
+    match (route.provider, route.advanced.timeout_secs) {
+        (LlmProviderId::Custom, Some(secs)) => TEST_TIMEOUT + Duration::from_secs(secs.into()),
+        _ => TEST_TIMEOUT,
+    }
+}
+
 fn tested_endpoint(route: &ProviderRoute) -> Option<String> {
     if route.provider == LlmProviderId::Custom
         && custom_base_url(route.base_url.as_deref()).is_none()
@@ -53,14 +62,16 @@ pub async fn test_route(
     let started = Instant::now();
     let mut sanitizer = StreamSanitizer::default();
     let mut reply = String::new();
+    let timeout = test_timeout(route);
     let result = tokio::time::timeout(
-        TEST_TIMEOUT,
+        timeout,
         stream_provider_response(
             client,
             route.provider,
             &route.model,
             route.base_url.as_deref(),
             api_key,
+            &route.advanced,
             &req,
             |raw| reply.push_str(&sanitizer.push(raw)),
         ),
@@ -69,7 +80,7 @@ pub async fn test_route(
     reply.push_str(&sanitizer.flush());
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let outcome = match result {
-        Err(_) => Err(format!("No reply within {} s", TEST_TIMEOUT.as_secs())),
+        Err(_) => Err(format!("No reply within {} s", timeout.as_secs())),
         Ok(Err(err)) => Err(err),
         Ok(Ok(())) => summarize_reply(&reply, elapsed_ms),
     };
@@ -148,7 +159,25 @@ mod tests {
             enabled: true,
             model: "my-model".to_string(),
             base_url: Some("https://api.example.com/v1".to_string()),
+            advanced: Default::default(),
         };
         assert_eq!(tested_endpoint(&placeholder_route), None);
+    }
+
+    #[test]
+    fn the_test_waits_longer_when_the_custom_route_has_a_response_wait() {
+        let mut route = ProviderRoute {
+            provider: LlmProviderId::Custom,
+            enabled: true,
+            model: "my-model".to_string(),
+            base_url: Some("https://llm.internal/v1".to_string()),
+            advanced: Default::default(),
+        };
+        assert_eq!(test_timeout(&route), TEST_TIMEOUT);
+        route.advanced.timeout_secs = Some(300);
+        assert_eq!(test_timeout(&route), Duration::from_secs(345));
+        // Only the Custom route has a response wait.
+        route.provider = LlmProviderId::Groq;
+        assert_eq!(test_timeout(&route), TEST_TIMEOUT);
     }
 }
