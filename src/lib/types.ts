@@ -83,6 +83,8 @@ export interface CustomHeader {
  * Base URL and are plain text in settings.json; the API key stays in the credential store.
  */
 export interface CustomAdvanced {
+  /** The tool name that goes in the User-Agent header; '' sends no User-Agent. */
+  userAgent: string;
   keyHeader: CustomKeyHeader;
   /** Header name for the key when `keyHeader` is 'header'. */
   keyHeaderName: string;

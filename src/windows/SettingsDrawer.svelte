@@ -31,6 +31,7 @@
     isDefaultCustomAdvanced,
     normalizeCustomAdvanced,
     parseTimeoutInput,
+    toolNameHint,
     validateCustomAdvanced,
   } from '../lib/customAdvanced';
   import { handleDragRegionMouseDown } from '../lib/drag';
@@ -640,7 +641,7 @@
                         aria-expanded={advancedOpen}
                         aria-controls="custom-advanced"
                         onclick={() => (advancedOpen = !advancedOpen)}
-                        title="Key header, extra headers, extra body and response wait for this Base URL"
+                        title="Tool name, key header, extra headers, extra body and response wait for this Base URL"
                         class="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/15 px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
                       >
                         Advanced
@@ -718,6 +719,26 @@
                     data-testid="custom-advanced"
                     class="rounded-lg border border-white/10 bg-black/20 p-2.5 flex flex-col gap-2"
                   >
+                    <span class="text-[11px] text-slate-300">Tool name (User-Agent)</span>
+                    <input
+                      type="text"
+                      value={advancedEdit.userAgent}
+                      oninput={(e) => (advancedEdit.userAgent = e.currentTarget.value)}
+                      onchange={commitAdvanced}
+                      placeholder="Not sent"
+                      aria-label="Tool name (User-Agent)"
+                      title="The name that the app sends in the User-Agent header to this Base URL"
+                      spellcheck="false"
+                      class="rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
+                    />
+                    {#if advancedErrors.userAgent}
+                      <p class="text-[10px] leading-snug break-words text-rose-300">{advancedErrors.userAgent}</p>
+                    {:else}
+                      <p data-testid="custom-tool-name-hint" class="text-[10px] leading-snug break-words text-slate-400">
+                        {toolNameHint(advancedEdit.userAgent)}
+                      </p>
+                    {/if}
+
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-[11px] text-slate-300">Key header</span>
                       <DropdownMenu

@@ -245,6 +245,7 @@ mod tests {
     fn changed_advanced() -> CustomAdvanced {
         use crate::config::settings::{CustomHeader, CustomKeyHeader};
         CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
             key_header: CustomKeyHeader::NoKey,
             extra_headers: vec![CustomHeader {
                 name: "X-Name".to_string(),
@@ -268,6 +269,7 @@ mod tests {
         .unwrap();
         let req = req.build().unwrap();
         assert_eq!(req.headers()["x-name"], "value");
+        assert_eq!(req.headers()["user-agent"], "my-app/1.0");
         assert!(
             req.headers().get("authorization").is_none(),
             "key header is off"
@@ -297,6 +299,7 @@ mod tests {
             let (without, _) = build(&CustomAdvanced::default());
             assert_eq!(with.headers(), without.headers(), "{provider:?}");
             assert!(with.headers().get("x-name").is_none());
+            assert!(with.headers().get("user-agent").is_none());
             assert_eq!(with.timeout(), None);
             assert_eq!(with_wait, None);
         }

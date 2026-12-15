@@ -1,12 +1,13 @@
 //! Advanced settings of the Custom route (Settings -> AI Models -> Custom -> Advanced): the
-//! header that carries the API key, extra headers, extra body fields and the response wait.
-//! They change only the chat, model-list and key-check requests to the Custom Base URL; other
-//! providers never use them. Errors name a header, but never contain a header value or the body.
+//! tool name (the `User-Agent` header), the header that carries the API key, extra headers,
+//! extra body fields and the response wait. They change only the chat, model-list and key-check
+//! requests to the Custom Base URL; other providers never use them. Errors name a header, but
+//! never contain a header value, the tool name or the body.
 
 use crate::ai::providers::{STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT};
 use crate::config::settings::{CustomAdvanced, CustomKeyHeader, LlmProviderId, ProviderRoute};
 use reqwest::RequestBuilder;
-use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Map, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -49,6 +50,7 @@ enum KeyHeader {
 
 /// Advanced settings that passed `check`, ready to go on a request.
 pub struct CheckedAdvanced {
+    user_agent: Option<HeaderValue>,
     key_header: KeyHeader,
     headers: Vec<(HeaderName, HeaderValue)>,
     body: Option<Map<String, Value>>,
@@ -57,6 +59,7 @@ pub struct CheckedAdvanced {
 
 /// Checks the Advanced settings of the Custom route. The error tells the user what to change.
 pub fn check(advanced: &CustomAdvanced) -> Result<CheckedAdvanced, String> {
+    let user_agent = tool_name(&advanced.user_agent)?;
     let key_header = match advanced.key_header {
         CustomKeyHeader::Bearer => KeyHeader::Bearer,
         CustomKeyHeader::NoKey => KeyHeader::NoKey,
@@ -67,7 +70,13 @@ pub fn check(advanced: &CustomAdvanced) -> Result<CheckedAdvanced, String> {
                     "enter the name of the key header, or choose another key header.",
                 ));
             }
-            KeyHeader::Named(header_name(name)?)
+            let parsed = header_name(name)?;
+            if parsed == USER_AGENT {
+                return Err(advanced_error(
+                    "the key cannot go in `User-Agent`. Choose another key header name.",
+                ));
+            }
+            KeyHeader::Named(parsed)
         }
     };
     let active_key_header = match &key_header {
@@ -91,6 +100,12 @@ pub fn check(advanced: &CustomAdvanced) -> Result<CheckedAdvanced, String> {
             )));
         }
         let parsed = header_name(name)?;
+        if parsed == USER_AGENT {
+            return Err(advanced_error(format!(
+                "`{}` cannot be an extra header. Use the Tool name field.",
+                shown(name)
+            )));
+        }
         if active_key_header.as_ref() == Some(&parsed) {
             return Err(advanced_error(format!(
                 "`{}` is the key header. Remove it from the extra headers or choose another key header.",
@@ -133,11 +148,32 @@ pub fn check(advanced: &CustomAdvanced) -> Result<CheckedAdvanced, String> {
         }
     };
     Ok(CheckedAdvanced {
+        user_agent,
         key_header,
         headers,
         body,
         timeout,
     })
+}
+
+/// The tool name for the `User-Agent` header, trimmed. Empty sends no `User-Agent`.
+fn tool_name(text: &str) -> Result<Option<HeaderValue>, String> {
+    let name = text.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().count() > MAX_HEADER_VALUE_CHARS {
+        return Err(advanced_error(format!(
+            "the tool name is longer than {MAX_HEADER_VALUE_CHARS} characters."
+        )));
+    }
+    let mut value = HeaderValue::from_str(name).map_err(|_| {
+        advanced_error(
+            "the tool name has a character that a header cannot have, for example a line break.",
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(Some(value))
 }
 
 /// Checks the Advanced settings of the Custom routes, before the settings are saved.
@@ -203,12 +239,16 @@ fn extra_body(text: &str) -> Result<Option<Map<String, Value>>, String> {
 }
 
 impl CheckedAdvanced {
-    /// Adds the key header (when there is a key and the mode sends one) and the extra headers.
+    /// Adds the tool name (when one is set), the key header (when there is a key and the mode
+    /// sends one) and the extra headers.
     pub fn apply_headers(
         &self,
         mut builder: RequestBuilder,
         api_key: Option<&str>,
     ) -> Result<RequestBuilder, String> {
+        if let Some(agent) = &self.user_agent {
+            builder = builder.header(USER_AGENT, agent.clone());
+        }
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             match &self.key_header {
                 KeyHeader::Bearer => builder = builder.bearer_auth(key),
@@ -406,16 +446,75 @@ mod tests {
     }
 
     #[test]
-    fn extra_headers_go_on_the_request_and_user_agent_is_allowed() {
-        let advanced = with_headers(vec![
-            header("X-Name", " value "),
-            header("User-Agent", "agent/1.0"),
-        ]);
+    fn extra_headers_go_on_the_request() {
+        let advanced = with_headers(vec![header("X-Name", " value ")]);
         let request = built(&advanced, Some("key-123"));
         assert_eq!(request.headers()["x-name"], "value");
-        assert_eq!(request.headers()["user-agent"], "agent/1.0");
         assert!(request.headers()["x-name"].is_sensitive());
         assert_eq!(request.headers()["authorization"], "Bearer key-123");
+    }
+
+    fn with_tool_name(name: &str) -> CustomAdvanced {
+        CustomAdvanced {
+            user_agent: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_tool_name_goes_in_user_agent_and_an_empty_one_sends_none() {
+        let request = built(&with_tool_name(" my-app/1.0 "), Some("key-123"));
+        let agents: Vec<_> = request.headers().get_all("user-agent").iter().collect();
+        assert_eq!(agents, ["my-app/1.0"], "exactly one User-Agent");
+        assert!(request.headers()["user-agent"].is_sensitive());
+        assert_eq!(request.headers()["authorization"], "Bearer key-123");
+        for empty in ["", "   "] {
+            let request = built(&with_tool_name(empty), Some("key-123"));
+            assert!(request.headers().get("user-agent").is_none(), "{empty:?}");
+        }
+        // The tool name goes on requests without a key too.
+        let no_key = CustomAdvanced {
+            key_header: CustomKeyHeader::NoKey,
+            ..with_tool_name("my-app/1.0")
+        };
+        assert_eq!(built(&no_key, None).headers()["user-agent"], "my-app/1.0");
+    }
+
+    #[test]
+    fn the_tool_name_must_be_a_valid_header_value() {
+        for bad in ["my-app\r\nX-Other: b", "my-app\nb", "my-app\u{7f}"] {
+            let err = check_err(&with_tool_name(bad));
+            assert!(err.contains("tool name has a character"), "{err}");
+            assert!(
+                !err.contains("my-app"),
+                "the name never goes in errors: {err}"
+            );
+        }
+        let err = check_err(&with_tool_name(&"v".repeat(MAX_HEADER_VALUE_CHARS + 1)));
+        assert!(err.contains("tool name is longer than 4096"), "{err}");
+        // The limit itself, a tab and characters beyond ASCII are fine, as for other values.
+        for ok in [
+            "v".repeat(MAX_HEADER_VALUE_CHARS),
+            "my\tapp".to_string(),
+            "app \u{e9}".to_string(),
+        ] {
+            assert!(check(&with_tool_name(&ok)).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn user_agent_is_refused_as_an_extra_header_and_as_the_key_header() {
+        for name in ["User-Agent", "user-agent", " USER-AGENT "] {
+            let err = check_err(&with_headers(vec![header(name, "my-app/1.0")]));
+            assert!(err.contains("Use the Tool name field."), "{err}");
+            assert!(!err.contains("my-app"), "{err}");
+        }
+        let key_in_agent = CustomAdvanced {
+            key_header: CustomKeyHeader::Header,
+            key_header_name: "User-Agent".to_string(),
+            ..Default::default()
+        };
+        assert!(check_err(&key_in_agent).contains("the key cannot go in `User-Agent`"));
     }
 
     #[test]
@@ -601,6 +700,7 @@ mod tests {
     fn only_the_custom_route_uses_the_advanced_settings() {
         // Settings that the Custom route would refuse are not even read for other providers.
         let invalid = with_headers(vec![header("X-Name", "a\r\nb")]);
+        let invalid_tool_name = with_tool_name("a\r\nb");
         for provider in [
             LlmProviderId::Gemini,
             LlmProviderId::Groq,
@@ -613,8 +713,15 @@ mod tests {
                 for_provider(provider, &invalid).unwrap().is_none(),
                 "{provider:?}"
             );
+            assert!(
+                for_provider(provider, &invalid_tool_name)
+                    .unwrap()
+                    .is_none(),
+                "{provider:?}"
+            );
         }
         assert!(for_provider(LlmProviderId::Custom, &invalid).is_err());
+        assert!(for_provider(LlmProviderId::Custom, &invalid_tool_name).is_err());
 
         let mut routes = crate::config::settings::AppSettings::default().routes;
         for route in &mut routes {

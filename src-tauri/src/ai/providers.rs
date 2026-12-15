@@ -754,6 +754,7 @@ mod tests {
     /// Advanced settings with every option changed.
     fn full_advanced() -> CustomAdvanced {
         CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
             key_header: CustomKeyHeader::Header,
             key_header_name: "Key-Name".to_string(),
             extra_headers: vec![CustomHeader {
@@ -801,6 +802,7 @@ mod tests {
         );
         assert_eq!(request.headers()["key-name"], "key-123");
         assert_eq!(request.headers()["x-name"], "value");
+        assert_eq!(request.headers()["user-agent"], "my-app/1.0");
         assert!(request.headers().get("authorization").is_none());
         assert_eq!(request.headers()["content-type"], "application/json");
         assert_eq!(body["top_k"], 5);
@@ -816,6 +818,10 @@ mod tests {
             &CustomAdvanced::default(),
         );
         assert_eq!(plain.headers()["authorization"], "Bearer key-123");
+        assert!(
+            plain.headers().get("user-agent").is_none(),
+            "no tool name is sent by default"
+        );
         assert_eq!(plain_body["temperature"], 0.25);
         assert!(plain_body.get("top_k").is_none());
     }
@@ -835,6 +841,7 @@ mod tests {
             assert_eq!(with_body, without_body, "{provider:?}");
             assert_eq!(with.headers()["authorization"], "Bearer key-123");
             assert!(with.headers().get("x-name").is_none());
+            assert!(with.headers().get("user-agent").is_none());
             assert!(with_body.get("top_k").is_none());
             assert_eq!(with.timeout(), None);
         }
@@ -854,6 +861,7 @@ mod tests {
         assert_eq!(request.url().as_str(), "https://llm.internal/v1/models");
         assert_eq!(request.headers()["key-name"], "key-123");
         assert_eq!(request.headers()["x-name"], "value");
+        assert_eq!(request.headers()["user-agent"], "my-app/1.0");
         assert_eq!(request.timeout(), Some(&Duration::from_secs(30)));
         assert_eq!(wait, Some(Duration::from_secs(30)));
         assert!(request.body().is_none(), "the extra body is for chat only");
@@ -973,6 +981,11 @@ mod tests {
         assert!(lower.starts_with("post /v1/chat/completions "), "{request}");
         assert!(lower.contains("\r\nkey-name: key-123\r\n"), "{request}");
         assert!(lower.contains("\r\nx-name: value\r\n"), "{request}");
+        assert!(
+            lower.contains("\r\nuser-agent: my-app/1.0\r\n"),
+            "{request}"
+        );
+        assert_eq!(lower.matches("\r\nuser-agent:").count(), 1, "{request}");
         assert!(!lower.contains("authorization"), "{request}");
         assert!(request.contains("\"top_k\":5"), "{request}");
     }

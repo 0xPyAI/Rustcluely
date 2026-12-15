@@ -73,6 +73,40 @@ describe('Advanced part of the Custom route', () => {
     ui.done();
   });
 
+  it('shows the tool name as the first row, with what it sends, and saves it', () => {
+    const ui = mountDrawer();
+    ui.toggle.click();
+    flushSync();
+    const panel = ui.panel()!;
+    const first = panel.querySelector('input') as HTMLInputElement;
+    expect(first.getAttribute('aria-label')).toBe('Tool name (User-Agent)');
+    expect(first.placeholder).toBe('Not sent');
+    expect(panel.querySelector('span')?.textContent?.trim()).toBe('Tool name (User-Agent)');
+    const hint = () => panel.querySelector('[data-testid="custom-tool-name-hint"]')?.textContent?.trim();
+    expect(hint()).toBe('The app sends no tool name now. Type a name to send it in the User-Agent header.');
+
+    // While typing, the hint shows what will be sent; leaving the field saves it.
+    type(first, ' my-app/1.0 ', false);
+    expect(hint()).toBe('Sent as: User-Agent: my-app/1.0');
+    expect(ui.onSave).not.toHaveBeenCalled();
+    type(first, ' my-app/1.0 ');
+    expect(savedAdvanced(ui.onSave)?.userAgent).toBe(' my-app/1.0 ');
+
+    // User-Agent as an extra header points to this field.
+    ui.buttonWithText(panel, 'Add header').click();
+    flushSync();
+    type(ui.field('Extra header 1 name'), 'User-Agent');
+    expect(panel.textContent).toContain('User-Agent cannot be an extra header. Use the Tool name field.');
+    ui.field('Remove extra header 1').click();
+    flushSync();
+
+    // An empty name sends none again, and the defaults are not written.
+    type(first, '');
+    expect(hint()).toBe('The app sends no tool name now. Type a name to send it in the User-Agent header.');
+    expect(savedAdvanced(ui.onSave)).toBeUndefined();
+    ui.done();
+  });
+
   it('keeps values with errors in the form only, and saves them when they are correct', () => {
     const ui = mountDrawer();
     ui.toggle.click();
@@ -117,7 +151,8 @@ describe('Advanced part of the Custom route', () => {
     flushSync();
     type(ui.field('Key header name'), 'Key-Name', false);
     type(ui.field('Response wait in seconds'), '45', false);
-    const expected = { keyHeader: 'header', keyHeaderName: 'Key-Name', timeoutSecs: 45 };
+    type(ui.field('Tool name (User-Agent)'), 'my-app/1.0', false);
+    const expected = { userAgent: 'my-app/1.0', keyHeader: 'header', keyHeaderName: 'Key-Name', timeoutSecs: 45 };
 
     const card = ui.panel()!.parentElement!;
     ui.buttonWithText(card, 'Test').click();
@@ -156,6 +191,7 @@ describe('Advanced part of the Custom route', () => {
     const settings = structuredClone(defaultSettings) as AppSettings;
     const custom = settings.routes.find((r) => r.provider === 'custom');
     const advanced: CustomAdvanced = {
+      userAgent: '',
       keyHeader: 'bearer',
       keyHeaderName: '',
       extraHeaders: [{ name: 'Host', value: 'x' }],

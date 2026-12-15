@@ -11,6 +11,8 @@ export const MAX_TIMEOUT_SECS = 600;
 
 /** Headers that the HTTP client or the app sets. */
 const RESERVED_HEADERS = ['host', 'content-length', 'transfer-encoding', 'connection', 'content-type'];
+/** The tool name has its own field, so this name is refused as an extra header or key header. */
+const USER_AGENT = 'user-agent';
 /** Chat fields that the app sets. */
 const RESERVED_BODY_KEYS = ['model', 'messages', 'stream'];
 /** Token characters of an HTTP header name (RFC 9110), as the Rust `http` crate accepts them. */
@@ -28,6 +30,7 @@ const EDGE_SPACE =
   /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
 
 export interface CustomAdvancedErrors {
+  userAgent?: string;
   keyHeaderName?: string;
   /** One entry per extra header row: the problem of the row, or undefined. */
   headers: (string | undefined)[];
@@ -42,12 +45,13 @@ export function trimLikeRust(text: string): string {
 }
 
 export function defaultCustomAdvanced(): CustomAdvanced {
-  return { keyHeader: 'bearer', keyHeaderName: '', extraHeaders: [], extraBody: '', timeoutSecs: null };
+  return { userAgent: '', keyHeader: 'bearer', keyHeaderName: '', extraHeaders: [], extraBody: '', timeoutSecs: null };
 }
 
 /** Gives every field a value; settings without Advanced values get the defaults. */
 export function normalizeCustomAdvanced(value?: Partial<CustomAdvanced> | null): CustomAdvanced {
   return {
+    userAgent: value?.userAgent ?? '',
     keyHeader: value?.keyHeader ?? 'bearer',
     keyHeaderName: value?.keyHeaderName ?? '',
     extraHeaders: (value?.extraHeaders ?? []).map((h) => ({ name: h?.name ?? '', value: h?.value ?? '' })),
@@ -59,6 +63,14 @@ export function normalizeCustomAdvanced(value?: Partial<CustomAdvanced> | null):
 /** True when nothing differs from the defaults (the app then leaves it out of settings.json). */
 export function isDefaultCustomAdvanced(value?: Partial<CustomAdvanced> | null): boolean {
   return JSON.stringify(normalizeCustomAdvanced(value)) === JSON.stringify(defaultCustomAdvanced());
+}
+
+/** The line under the Tool name field: what the app sends in the User-Agent header. */
+export function toolNameHint(userAgent: string): string {
+  const name = trimLikeRust(userAgent);
+  return name
+    ? `Sent as: User-Agent: ${name}`
+    : 'The app sends no tool name now. Type a name to send it in the User-Agent header.';
 }
 
 /** Reads the response wait field: empty means the default (null). */
@@ -126,14 +138,24 @@ export function validateCustomAdvanced(value: Partial<CustomAdvanced> | null | u
   const advanced = normalizeCustomAdvanced(value);
   const errors: CustomAdvancedErrors = { headers: advanced.extraHeaders.map(() => undefined) };
 
+  const toolName = trimLikeRust(advanced.userAgent);
+  if ([...toolName].length > MAX_HEADER_VALUE_CHARS) {
+    errors.userAgent = `The tool name is longer than ${MAX_HEADER_VALUE_CHARS} characters.`;
+  } else if (BAD_VALUE_CHAR.test(toolName) || LONE_SURROGATE.test(toolName)) {
+    errors.userAgent = 'The tool name has a character that a header cannot have, for example a line break.';
+  }
+
   let activeKeyHeader: string | null = null;
   if (advanced.keyHeader === 'bearer') {
     activeKeyHeader = 'authorization';
   } else if (advanced.keyHeader === 'header') {
     const name = trimLikeRust(advanced.keyHeaderName);
-    const problem = name
+    let problem = name
       ? headerNameProblem(name)
       : 'Enter the name of the key header, or choose another key header.';
+    if (!problem && name.toLowerCase() === USER_AGENT) {
+      problem = 'The key cannot go in User-Agent. Choose another key header name.';
+    }
     if (problem) errors.keyHeaderName = problem;
     else activeKeyHeader = name.toLowerCase();
   }
@@ -149,7 +171,9 @@ export function validateCustomAdvanced(value: Partial<CustomAdvanced> | null | u
       : `Extra header ${index + 1} has no name. Enter a name or remove the row.`;
     if (!problem) {
       const lower = name.toLowerCase();
-      if (lower === activeKeyHeader) {
+      if (lower === USER_AGENT) {
+        problem = `${shown(name)} cannot be an extra header. Use the Tool name field.`;
+      } else if (lower === activeKeyHeader) {
         problem = `${shown(name)} is the key header. Remove it from the extra headers or choose another key header.`;
       } else if (seen.has(lower)) {
         problem = `${shown(name)} is in the extra headers more than once.`;
@@ -181,6 +205,7 @@ export function validateCustomAdvanced(value: Partial<CustomAdvanced> | null | u
 /** The first problem, or null when the values can be saved. */
 export function firstCustomAdvancedError(errors: CustomAdvancedErrors): string | null {
   return (
+    errors.userAgent ??
     errors.keyHeaderName ??
     errors.headerList ??
     errors.headers.find((problem) => problem !== undefined) ??

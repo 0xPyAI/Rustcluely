@@ -84,6 +84,8 @@ pub struct CustomHeader {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CustomAdvanced {
+    /// The tool name that goes in the `User-Agent` header; empty sends no `User-Agent`.
+    pub user_agent: String,
     pub key_header: CustomKeyHeader,
     /// Header name for the key when `key_header` is `Header`.
     pub key_header_name: String,
@@ -98,6 +100,26 @@ pub struct CustomAdvanced {
 impl CustomAdvanced {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Moves `User-Agent` rows out of the extra headers, which refuse that name: the tool name has
+    /// its own field. A file saved before that field existed, or changed by hand, can have such a
+    /// row, and it would make every settings save fail. The first row's value fills an empty tool
+    /// name; a tool name that is already set stays.
+    pub fn move_user_agent_header(&mut self) {
+        let mut moved: Option<String> = None;
+        self.extra_headers.retain(|header| {
+            let is_user_agent = header.name.trim().eq_ignore_ascii_case("user-agent");
+            if is_user_agent && moved.is_none() {
+                moved = Some(header.value.trim().to_string());
+            }
+            !is_user_agent
+        });
+        if let Some(value) = moved
+            && self.user_agent.trim().is_empty()
+        {
+            self.user_agent = value;
+        }
     }
 }
 
@@ -114,6 +136,7 @@ impl std::fmt::Debug for CustomHeader {
 impl std::fmt::Debug for CustomAdvanced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CustomAdvanced")
+            .field("user_agent_chars", &self.user_agent.chars().count())
             .field("key_header", &self.key_header)
             .field("key_header_name", &self.key_header_name)
             .field("extra_headers", &self.extra_headers)
@@ -238,6 +261,7 @@ pub fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
         if route.provider == LlmProviderId::Groq && route.model.trim() == RETIRED_GROQ_MODEL {
             route.model = DEFAULT_GROQ_MODEL.to_string();
         }
+        route.advanced.move_user_agent_header();
     }
     settings.stealth.click_through = false;
     settings.typer_delay_secs = settings.typer_delay_secs.min(15);
@@ -396,6 +420,7 @@ mod tests {
             .find(|r| r.provider == LlmProviderId::Custom)
             .unwrap();
         custom.advanced = CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
             key_header: CustomKeyHeader::Header,
             key_header_name: "Header-Name".to_string(),
             extra_headers: vec![CustomHeader {
@@ -412,6 +437,7 @@ mod tests {
             .iter()
             .find(|r| r["provider"] == "custom")
             .unwrap();
+        assert_eq!(saved["advanced"]["userAgent"], "my-app/1.0");
         assert_eq!(saved["advanced"]["keyHeader"], "header");
         assert_eq!(saved["advanced"]["keyHeaderName"], "Header-Name");
         assert_eq!(saved["advanced"]["extraHeaders"][0]["name"], "X-Name");
@@ -424,6 +450,15 @@ mod tests {
             .unwrap();
         assert_eq!(parsed_custom.advanced.timeout_secs, Some(30));
         assert_eq!(parsed_custom.advanced.extra_headers.len(), 1);
+        assert_eq!(parsed_custom.advanced.user_agent, "my-app/1.0");
+        // A tool name alone is not the default, so it is saved.
+        assert!(
+            !CustomAdvanced {
+                user_agent: "my-app/1.0".to_string(),
+                ..Default::default()
+            }
+            .is_default()
+        );
 
         for (mode, text) in [
             (CustomKeyHeader::Bearer, "\"bearer\""),
@@ -437,11 +472,13 @@ mod tests {
         let partial: CustomAdvanced = serde_json::from_str(r#"{"keyHeader": "none"}"#).unwrap();
         assert_eq!(partial.key_header, CustomKeyHeader::NoKey);
         assert!(partial.extra_headers.is_empty() && partial.timeout_secs.is_none());
+        assert!(partial.user_agent.is_empty());
     }
 
     #[test]
-    fn debug_output_hides_header_values_and_the_body() {
+    fn debug_output_hides_header_values_the_tool_name_and_the_body() {
         let advanced = CustomAdvanced {
+            user_agent: "secret-tool-name".to_string(),
             extra_headers: vec![CustomHeader {
                 name: "X-Name".to_string(),
                 value: "secret-header-value".to_string(),
@@ -451,7 +488,70 @@ mod tests {
         };
         let text = format!("{advanced:?}");
         assert!(text.contains("X-Name"), "{text}");
+        assert!(text.contains("user_agent_chars: 16"), "{text}");
+        assert!(!text.contains("secret-tool-name"), "{text}");
         assert!(!text.contains("secret-header-value"), "{text}");
         assert!(!text.contains("secret-body-field"), "{text}");
+    }
+
+    fn header(name: &str, value: &str) -> CustomHeader {
+        CustomHeader {
+            name: name.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    /// Settings whose Custom route has these Advanced values, normalized as on load.
+    fn loaded_with(advanced: CustomAdvanced) -> CustomAdvanced {
+        let mut settings = AppSettings::default();
+        for route in &mut settings.routes {
+            if route.provider == LlmProviderId::Custom {
+                route.advanced = advanced.clone();
+            }
+        }
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded = normalize_loaded_settings(serde_json::from_str(&json).unwrap());
+        crate::ai::custom_request::check_routes(&loaded.routes)
+            .expect("settings that were loaded can be saved again");
+        loaded
+            .routes
+            .into_iter()
+            .find(|r| r.provider == LlmProviderId::Custom)
+            .unwrap()
+            .advanced
+    }
+
+    #[test]
+    fn a_user_agent_extra_header_moves_into_the_tool_name_on_load() {
+        let loaded = loaded_with(CustomAdvanced {
+            extra_headers: vec![
+                header("X-Name", "value"),
+                header(" user-agent ", " my-app/1.0 "),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(loaded.user_agent, "my-app/1.0");
+        assert_eq!(loaded.extra_headers, vec![header("X-Name", "value")]);
+    }
+
+    #[test]
+    fn a_tool_name_that_is_set_stays_and_the_row_goes() {
+        let loaded = loaded_with(CustomAdvanced {
+            user_agent: "set-app/2.0".to_string(),
+            extra_headers: vec![
+                header("User-Agent", "row-app/1.0"),
+                header("USER-AGENT", "other/1.0"),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(loaded.user_agent, "set-app/2.0");
+        assert!(loaded.extra_headers.is_empty());
+        // Without such a row, nothing changes.
+        let plain = CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
+            extra_headers: vec![header("X-Name", "value")],
+            ..Default::default()
+        };
+        assert_eq!(loaded_with(plain.clone()), plain);
     }
 }

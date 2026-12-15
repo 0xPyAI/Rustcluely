@@ -8,6 +8,7 @@ import {
   isDefaultCustomAdvanced,
   normalizeCustomAdvanced,
   parseTimeoutInput,
+  toolNameHint,
   trimLikeRust,
   validateCustomAdvanced,
 } from './customAdvanced';
@@ -28,9 +29,45 @@ describe('custom route advanced values', () => {
     expect(isDefaultCustomAdvanced(undefined)).toBe(true);
     expect(isDefaultCustomAdvanced({ keyHeader: 'bearer' })).toBe(true);
     expect(isDefaultCustomAdvanced({ timeoutSecs: 30 })).toBe(false);
+    expect(isDefaultCustomAdvanced({ userAgent: '' })).toBe(true);
+    expect(isDefaultCustomAdvanced({ userAgent: 'my-app/1.0' })).toBe(false);
+    expect(normalizeCustomAdvanced({ keyHeader: 'none' }).userAgent).toBe('');
     expect(normalizeCustomAdvanced({ extraHeaders: [{ name: 'X-Name' } as never] }).extraHeaders).toEqual([
       { name: 'X-Name', value: '' },
     ]);
+  });
+
+  it('checks the tool name like a header value', () => {
+    for (const ok of ['', '   ', 'my-app/1.0', ' my-app/1.0 ', 'my\tapp', 'app \u00e9', 'v'.repeat(MAX_HEADER_VALUE_CHARS)]) {
+      expect(validateCustomAdvanced(advanced({ userAgent: ok })).userAgent).toBeUndefined();
+    }
+    // An emoji is one character, as in Rust.
+    expect(validateCustomAdvanced(advanced({ userAgent: '\u{1F600}'.repeat(MAX_HEADER_VALUE_CHARS) })).userAgent).toBeUndefined();
+    for (const bad of ['my-app\r\nX-Other: b', 'my-app\nb', 'my-app\u007f', 'my-app\ud800']) {
+      const problem = validateCustomAdvanced(advanced({ userAgent: bad })).userAgent;
+      expect(problem).toMatch(/tool name has a character that a header cannot have/);
+      expect(problem).not.toContain('my-app');
+    }
+    expect(validateCustomAdvanced(advanced({ userAgent: 'v'.repeat(MAX_HEADER_VALUE_CHARS + 1) })).userAgent).toMatch(
+      /tool name is longer than 4096/,
+    );
+  });
+
+  it('refuses User-Agent as an extra header and as the key header', () => {
+    for (const name of ['User-Agent', 'user-agent', ' USER-AGENT ']) {
+      const problem = validateCustomAdvanced(headers([name, 'my-app/1.0'])).headers[0];
+      expect(problem).toMatch(/cannot be an extra header\. Use the Tool name field\./);
+      expect(problem).not.toContain('my-app');
+    }
+    expect(validateCustomAdvanced(advanced({ keyHeader: 'header', keyHeaderName: 'User-Agent' })).keyHeaderName).toMatch(
+      /The key cannot go in User-Agent/,
+    );
+  });
+
+  it('says what the app sends as the tool name', () => {
+    expect(toolNameHint('')).toBe('The app sends no tool name now. Type a name to send it in the User-Agent header.');
+    expect(toolNameHint('  ')).toBe('The app sends no tool name now. Type a name to send it in the User-Agent header.');
+    expect(toolNameHint(' my-app/1.0 ')).toBe('Sent as: User-Agent: my-app/1.0');
   });
 
   it('needs a valid name for the key header', () => {
@@ -70,9 +107,9 @@ describe('custom route advanced values', () => {
     expect(duplicate.headers).toEqual([undefined, expect.stringMatching(/more than once/)]);
   });
 
-  it('allows tabs, User-Agent, empty values and the limits themselves', () => {
+  it('allows tabs, empty values and the limits themselves', () => {
     const errors = validateCustomAdvanced(
-      headers(['User-Agent', 'agent/1.0'], ['X-Tab', 'a\tb'], ['X-Empty', ''], ['X-Long', 'v'.repeat(MAX_HEADER_VALUE_CHARS)]),
+      headers(['X-Tab', 'a\tb'], ['X-Empty', ''], ['X-Long', 'v'.repeat(MAX_HEADER_VALUE_CHARS)]),
     );
     expect(firstCustomAdvancedError(errors)).toBeNull();
     // An emoji is one character, as in Rust, though it is 2 UTF-16 units.
@@ -144,5 +181,8 @@ describe('custom route advanced values', () => {
       advanced({ keyHeader: 'header', extraBody: '[1]', timeoutSecs: 1, extraHeaders: [{ name: '', value: '' }] }),
     );
     expect(firstCustomAdvancedError(errors)).toMatch(/Enter the name of the key header/);
+    // The tool name is the first row of the form.
+    const withToolName = validateCustomAdvanced(advanced({ userAgent: 'a\nb', keyHeader: 'header' }));
+    expect(firstCustomAdvancedError(withToolName)).toMatch(/tool name has a character/);
   });
 });
