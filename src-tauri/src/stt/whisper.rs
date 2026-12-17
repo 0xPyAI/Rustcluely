@@ -1,6 +1,6 @@
 use crate::config::settings::WhisperModelId;
 use crate::stt::nemotron;
-use crate::stt::vad::is_whisper_hallucination;
+use crate::stt::vad::{SILERO_VAD_MODEL_URL, is_whisper_hallucination};
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::fs;
@@ -35,7 +35,7 @@ pub struct ModelDownloadProgress {
     pub error: Option<String>,
 }
 
-/// Shared pause/resume/cancel state for active Whisper GGML downloads.
+/// Shared pause/resume/cancel state for an offline voice model download.
 #[derive(Clone, Default)]
 pub struct DownloadControl {
     paused: Arc<AtomicBool>,
@@ -165,10 +165,10 @@ impl WhisperEngine {
 
     pub fn list_models(&self) -> Vec<WhisperModelSpec> {
         [
+            WhisperModelId::NemotronStreamingEn,
             WhisperModelId::BaseEnQ5,
             WhisperModelId::SmallQ5,
             WhisperModelId::LargeV3TurboQ5,
-            WhisperModelId::NemotronStreamingEn,
         ]
         .into_iter()
         .map(|id| {
@@ -304,12 +304,37 @@ impl WhisperEngine {
     where
         F: FnMut(ModelDownloadProgress),
     {
+        control.reset_for_start();
+        // The optional voice detector is fetched first. Honor Pause and Cancel throughout,
+        // including when the user acts before the first model file starts transferring.
+        let initial = |status: &str| ModelDownloadProgress {
+            model_id,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: 0,
+            done: false,
+            status: status.to_string(),
+            error: None,
+        };
+        on_progress(initial("downloading"));
+        let vad = self.models_dir.join("ggml-silero-v5.1.2.bin");
+        if !vad.is_file() {
+            let _ = download_file_resumable(
+                client,
+                SILERO_VAD_MODEL_URL,
+                &vad,
+                control,
+                |_, _, status| {
+                    on_progress(initial(status));
+                },
+            )
+            .await;
+        }
         if model_id.is_nemotron() {
             return self.download_nemotron(client, control, on_progress).await;
         }
         let (_, url, _) = model_metadata(model_id);
         let dest = self.model_path(model_id);
-        control.reset_for_start();
         let res = download_file_resumable(
             client,
             url,
@@ -377,7 +402,6 @@ impl WhisperEngine {
         let dir = self.model_path(model_id);
         let files = &nemotron::MODEL_FILES;
         let total = nemotron::total_bytes(files);
-        control.reset_for_start();
         let mut result = Ok(());
         for (index, file) in files.iter().enumerate() {
             let dest = dir.join(file.name);
@@ -444,20 +468,6 @@ impl WhisperEngine {
     }
 }
 
-pub async fn download_file_atomic<F>(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    mut on_chunk: F,
-) -> Result<(), String>
-where
-    F: FnMut(u64, Option<u64>),
-{
-    let ctrl = DownloadControl::default();
-    ctrl.reset_for_start();
-    download_file_resumable(client, url, dest, &ctrl, |d, t, _| on_chunk(d, t)).await
-}
-
 /// Resumable download with pause/resume (HTTP Range) and clean cancellation.
 pub async fn download_file_resumable<F>(
     client: &reqwest::Client,
@@ -494,6 +504,9 @@ where
                     return Err("Download cancelled by user".to_string());
                 }
                 tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            if control.is_cancelled() {
+                continue;
             }
             on_progress(downloaded, total_bytes, "downloading");
         }
@@ -618,6 +631,59 @@ mod tests {
         ctrl.cancel();
         assert!(ctrl.is_cancelled());
         assert!(!ctrl.is_paused());
+    }
+
+    #[tokio::test]
+    async fn cancel_before_first_file_stops_both_offline_engines() {
+        let dir = std::env::temp_dir().join(format!("rustcluely-cancel-{}", std::process::id()));
+        let engine = WhisperEngine::new(dir.clone());
+        let client = reqwest::Client::new();
+        let control = DownloadControl::default();
+        for id in [
+            WhisperModelId::NemotronStreamingEn,
+            WhisperModelId::BaseEnQ5,
+        ] {
+            let mut states = Vec::new();
+            let result = engine
+                .download_model(&client, id, &control, |progress| {
+                    assert_eq!(progress.model_id, id);
+                    if states.is_empty() {
+                        control.cancel();
+                    }
+                    states.push(progress.status);
+                })
+                .await;
+            assert!(result.unwrap_err().contains("cancelled"));
+            assert_eq!(states, ["downloading", "cancelled"]);
+            assert!(!engine.is_installed(id));
+            assert!(!dir.join("ggml-silero-v5.1.2.bin").exists());
+        }
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_paused_download_does_not_resume_it() {
+        let temp =
+            std::env::temp_dir().join(format!("rustcluely-paused-{}.bin", std::process::id()));
+        let part = temp.with_extension("part");
+        fs::write(&part, b"partial").unwrap();
+        let control = DownloadControl::default();
+        control.reset_for_start();
+        control.pause();
+        let result = download_file_resumable(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:0/unused",
+            &temp,
+            &control,
+            |bytes, _, status| {
+                assert_eq!((bytes, status), (7, "paused"));
+                control.cancel();
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(!part.exists());
+        assert!(!temp.exists());
     }
 
     #[test]

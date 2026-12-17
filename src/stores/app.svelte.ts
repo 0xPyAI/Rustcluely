@@ -1,4 +1,4 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview';
 import type {
@@ -12,6 +12,7 @@ import type {
   CustomAdvanced,
   GitHubRepoStats,
   HudVisibilitySnapshot,
+  HudWindowLabel,
   LlmProviderId,
   LogEntry,
   ModelDownloadProgress,
@@ -198,13 +199,8 @@ export function createHudClient() {
     async listWhisperModels(): Promise<WhisperModelSpec[]> {
       return invoke<WhisperModelSpec[]>('list_whisper_models');
     },
-    async downloadWhisperModel(
-      modelId: WhisperModelId,
-      onProgressCb: (prog: ModelDownloadProgress) => void
-    ): Promise<string> {
-      const onProgress = new Channel<ModelDownloadProgress>();
-      onProgress.onmessage = (msg) => onProgressCb(msg);
-      return invoke<string>('download_whisper_model', { modelId, onProgress });
+    async downloadWhisperModel(modelId: WhisperModelId): Promise<string> {
+      return invoke<string>('download_whisper_model', { modelId });
     },
     async pauseWhisperDownload(): Promise<void> {
       return invoke('pause_whisper_download');
@@ -345,6 +341,11 @@ export function createHudClient() {
     },
     onVisibilityChanged(cb: (snap: HudVisibilitySnapshot) => void) {
       return listen<HudVisibilitySnapshot>('hud:visibility-changed', (e) => cb(e.payload));
+    },
+    onVoiceModelProgress(target: HudWindowLabel, cb: (progress: ModelDownloadProgress) => void) {
+      // The backend targets Setup and Preferences individually. An untargeted listener
+      // would receive both events in every window.
+      return listen<ModelDownloadProgress>('hud:voice-model-progress', (e) => cb(e.payload), { target });
     },
     onWhisperModelsUpdated(cb: (models: WhisperModelSpec[]) => void) {
       return listen<WhisperModelSpec[]>('hud:whisper-models-updated', (e) => cb(e.payload));

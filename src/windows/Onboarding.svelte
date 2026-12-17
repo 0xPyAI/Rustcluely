@@ -1,12 +1,13 @@
 <script lang="ts">
   import logo from '../assets/rustcluely.svg';
+  import OfflineVoiceModels from '../components/OfflineVoiceModels.svelte';
+  import { selectVoiceModel } from '../lib/voiceModels';
   import ProjectByline from '../components/ProjectByline.svelte';
   import { onDestroy, onMount, untrack } from 'svelte';
   import {
     ArrowRight,
     AudioLines,
     Check,
-    CheckCircle2,
     Cpu,
     Download,
     ExternalLink,
@@ -20,10 +21,19 @@
   } from 'lucide-svelte';
   import { handleDragRegionMouseDown } from '../lib/drag';
   import { clonePlain } from '../lib/clone';
-  import type { AppSettings, GitHubRepoStats, LlmProviderId, StealthStatus } from '../lib/types';
+  import type {
+    AppSettings, GitHubRepoStats, LlmProviderId, ModelDownloadProgress, StealthStatus,
+    WhisperModelId, WhisperModelSpec,
+  } from '../lib/types';
 
   interface Props {
     settings: AppSettings;
+    whisperModels?: WhisperModelSpec[];
+    downloadProgress?: ModelDownloadProgress | null;
+    onDownloadWhisper?: (id: WhisperModelId) => void;
+    onPauseDownload?: () => void;
+    onResumeDownload?: () => void;
+    onCancelDownload?: () => void;
     voiceShortcut?: string | null;
     notice?: string | null;
     stealth: StealthStatus;
@@ -39,6 +49,12 @@
 
   let {
     settings,
+    whisperModels = [],
+    downloadProgress = null,
+    onDownloadWhisper,
+    onPauseDownload,
+    onResumeDownload,
+    onCancelDownload,
     voiceShortcut = 'Alt+R',
     notice = null,
     stealth,
@@ -58,6 +74,7 @@
   // The onboarding can mount before the saved settings load. Until the user picks a provider
   // or a model here, the draft follows them, or Finish would save the defaults over them.
   let draftEdited = false;
+  let requestedModel = $state<WhisperModelId>();
   let apiKeyDraft = $state('');
   let keySavedNotice = $state<string | null>(null);
   let verifyState = $state<{ ok: boolean; msg: string } | null>(null);
@@ -105,6 +122,7 @@
       step = 1;
       draft = clonePlain(settings);
       draftEdited = false;
+      requestedModel = undefined;
       apiKeyDraft = '';
       keySavedNotice = null;
       verifyState = null;
@@ -165,7 +183,22 @@
     }
   }
 
+  // A failed or cancelled download must not replace a working speech engine.
+  $effect(() => {
+    if (!requestedModel || downloadProgress?.modelId !== requestedModel || !downloadProgress.done) return;
+    if (downloadProgress.status === 'done') chooseModel(requestedModel);
+    else requestedModel = undefined;
+  });
+
+  function chooseModel(id: WhisperModelId) {
+    requestedModel = undefined;
+    draftEdited = true;
+    selectVoiceModel(draft, id, settings.whisperLanguage);
+  }
+
   function finish() {
+    // The download can continue in Preferences. Keep the working engine until it succeeds.
+    requestedModel = undefined;
     draft.onboardingCompleted = true;
     onFinish(clonePlain(draft));
   }
@@ -284,7 +317,7 @@
               </div>
             </div>
           {:else if step === 2}
-            <div class="space-y-3.5">
+            <div class="space-y-2.5">
               <div class="flex items-start justify-between gap-3">
                 <div>
                   <h1 class="text-lg font-semibold text-white">Choose an AI provider</h1>
@@ -401,12 +434,16 @@
               {/if}
             </div>
           {:else}
-            <div class="space-y-3.5">
+            <div class="space-y-2.5">
               <div class="flex items-start justify-between gap-3">
                 <div>
                   <h1 class="text-lg font-semibold text-white">Choose an offline voice model</h1>
                   <p class="text-xs text-slate-400 mt-0.5">
-                    Download the model in Preferences → Audio & Whisper before you start listening.
+                    {#if downloadProgress && !downloadProgress.done}
+                      Wait for Ready, or launch now and select this model later in Preferences.
+                    {:else}
+                      Download to select a model, or skip voice and set it up later in Preferences.
+                    {/if}
                   </p>
                 </div>
                 <div class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-orange-500/15 border border-orange-400/30">
@@ -414,50 +451,44 @@
                 </div>
               </div>
 
-              <div class="space-y-2">
-                {#each [
-                  { id: 'base.en.q5_1', title: 'Base English · Instant (~60 MB)', desc: 'Fastest startup and low memory usage on laptops.' },
-                  { id: 'small.q5_0', title: 'Small Multilingual · Recommended (~190 MB)', desc: 'Supports English and other languages.' },
-                ] as model (model.id)}
-                  <button
-                    type="button"
-                    onclick={() => {
-                      draftEdited = true;
-                      draft.whisperModel = model.id as AppSettings['whisperModel'];
-                    }}
-                    class="w-full rounded-xl border p-3 text-left text-xs transition-all cursor-pointer flex items-center justify-between gap-3 {draft.whisperModel === model.id
-                      ? 'border-orange-400/55 bg-orange-500/15 text-orange-100'
-                      : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.07]'}"
-                  >
-                    <div>
-                      <div class="font-semibold">{model.title}</div>
-                      <div class="text-[10px] text-slate-400 mt-0.5">{model.desc}</div>
-                    </div>
-                    {#if draft.whisperModel === model.id}
-                      <CheckCircle2 class="w-4 h-4 text-orange-300 shrink-0" />
-                    {/if}
-                  </button>
-                {/each}
-              </div>
+              <OfflineVoiceModels
+                compact
+                models={whisperModels}
+                selected={requestedModel ?? (draft.sttEngine === 'local_whisper' ? draft.whisperModel : undefined)}
+                {downloadProgress}
+                onSelect={(id) => {
+                  if (whisperModels.some((model) => model.id === id && model.installed)) chooseModel(id);
+                  else requestedModel = id;
+                }}
+                onDownloadWhisper={(id) => {
+                  requestedModel = id;
+                  onDownloadWhisper?.(id);
+                }}
+                {onPauseDownload}
+                {onResumeDownload}
+                {onCancelDownload}
+              />
 
-              <div class="rounded-xl border border-white/10 bg-black/30 p-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[10px]">
-                <div class="flex items-center justify-between">
-                  <span class="text-slate-400">Whole Screen</span>
-                  <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">Ctrl+Shift+S</kbd>
+              {#if !downloadProgress || downloadProgress.status === 'done'}
+                <div class="rounded-xl border border-white/10 bg-black/30 p-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[10px]">
+                  <div class="flex items-center justify-between">
+                    <span class="text-slate-400">Whole Screen</span>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">Ctrl+Shift+S</kbd>
+                  </div>
+                  <div class="flex items-center justify-between">
+                    <span class="text-slate-400">Select Area</span>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">Ctrl+Shift+A</kbd>
+                  </div>
+                  <div class="flex items-center justify-between">
+                    <span class="text-slate-400">Toggle voice</span>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">{voiceShortcut ?? 'Mic button'}</kbd>
+                  </div>
+                  <div class="flex items-center justify-between">
+                    <span class="text-slate-400">Settings</span>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-slate-200">Ctrl+,</kbd>
+                  </div>
                 </div>
-                <div class="flex items-center justify-between">
-                  <span class="text-slate-400">Select Area</span>
-                  <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">Ctrl+Shift+A</kbd>
-                </div>
-                <div class="flex items-center justify-between">
-                  <span class="text-slate-400">Toggle voice</span>
-                  <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">{voiceShortcut ?? 'Mic button'}</kbd>
-                </div>
-                <div class="flex items-center justify-between">
-                  <span class="text-slate-400">Settings</span>
-                  <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-slate-200">Ctrl+,</kbd>
-                </div>
-              </div>
+              {/if}
             </div>
           {/if}
         </div>

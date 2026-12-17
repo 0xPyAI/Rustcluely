@@ -25,11 +25,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use stt::vad::SILERO_VAD_MODEL_URL;
-use stt::whisper::{
-    DownloadControl, ModelDownloadProgress, WhisperModelSpec, download_file_atomic,
-};
-use tauri::ipc::Channel;
+use stt::whisper::{DownloadControl, ModelDownloadProgress, WhisperModelSpec};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{error, info, warn};
@@ -1129,29 +1125,20 @@ async fn download_whisper_model(
     app: AppHandle,
     state: State<'_, AppState>,
     model_id: WhisperModelId,
-    on_progress: Channel<ModelDownloadProgress>,
 ) -> Result<String, String> {
     if state
         .active_download
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Err("Another Whisper model download is already in progress.".to_string());
+        return Err("Another offline voice model download is already in progress.".to_string());
     }
     let _download_guard = ActiveFlagGuard(&state.active_download);
 
-    let vad_dest = state.pipeline.models_dir.join("ggml-silero-v5.1.2.bin");
-    if !vad_dest.is_file() {
-        let _ = download_file_atomic(
-            &state.pipeline.download_client,
-            SILERO_VAD_MODEL_URL,
-            &vad_dest,
-            |_, _| {},
-        )
-        .await;
-    }
-
-    info!(?model_id, "starting whisper model download");
+    // Both windows can control the same download, even after the user leaves Setup.
+    // Send changes in whole percentages and state rather than an IPC event per network chunk.
+    let mut last_progress: Option<ModelDownloadProgress> = None;
+    info!(?model_id, "starting offline voice model download");
     let path = state
         .pipeline
         .whisper
@@ -1160,11 +1147,21 @@ async fn download_whisper_model(
             model_id,
             &state.download_control,
             |prog| {
-                let _ = on_progress.send(prog);
+                if last_progress.as_ref().is_some_and(|last| {
+                    last.percent == prog.percent
+                        && last.status == prog.status
+                        && last.total_bytes == prog.total_bytes
+                }) {
+                    return;
+                }
+                for window in ["settings", "onboarding"] {
+                    let _ = app.emit_to(window, "hud:voice-model-progress", &prog);
+                }
+                last_progress = Some(prog);
             },
         )
         .await?;
-    info!(?model_id, path = %path.display(), "whisper model download complete");
+    info!(?model_id, path = %path.display(), "offline voice model download complete");
     let _ = app.emit(
         "hud:whisper-models-updated",
         state.pipeline.whisper.list_models(),
@@ -1175,19 +1172,19 @@ async fn download_whisper_model(
 #[tauri::command]
 fn pause_whisper_download(state: State<AppState>) {
     state.download_control.pause();
-    info!("whisper model download paused");
+    info!("offline voice model download paused");
 }
 
 #[tauri::command]
 fn resume_whisper_download(state: State<AppState>) {
     state.download_control.resume();
-    info!("whisper model download resumed");
+    info!("offline voice model download resumed");
 }
 
 #[tauri::command]
 fn cancel_whisper_download(state: State<AppState>) {
     state.download_control.cancel();
-    info!("whisper model download cancelled");
+    info!("offline voice model download cancelled");
 }
 
 /// Sends one short prompt through a route (Settings -> AI Models -> Test). A key typed in the

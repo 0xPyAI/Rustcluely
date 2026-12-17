@@ -4,6 +4,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { writeText } from '@tauri-apps/plugin-clipboard-manager';
   import { createHudClient, defaultSettings } from './stores/app.svelte';
+  import { previewVoiceModels } from './lib/voiceModels';
   import { clonePlain } from './lib/clone';
   import { applyAnswerDelta, mergeBackendChats, upsertAnswerInit } from './lib/chatSync';
   import { checkAiReadiness, checkVoiceReadiness } from './lib/readiness';
@@ -59,7 +60,9 @@
     summary: 'Initializing Windows stealth...',
   });
   let apiKeysConfigured = $state<Record<string, boolean>>({});
-  let whisperModels = $state<WhisperModelSpec[]>([]);
+  let whisperModels = $state<WhisperModelSpec[]>(
+    !desktop && (surface === 'onboarding' || surface === 'settings') ? previewVoiceModels() : []
+  );
   let downloadProgress = $state<ModelDownloadProgress | null>(null);
   let appLogs = $state<LogEntry[]>([]);
   let profile = $state<CandidateProfile>({ resumeSummary: '', targetRole: '', jobDescription: '' });
@@ -331,7 +334,7 @@
       apiKeysConfigured = boot.apiKeysConfigured;
       syncChatsFromBackend(boot.chats, boot.activeChatId);
       bootLoaded = true;
-      if (surface === 'pill' || surface === 'answer' || surface === 'settings') {
+      if (surface !== 'snipper') {
         whisperModels = await hud.listWhisperModels();
       }
     } catch {
@@ -381,6 +384,9 @@
         // so keep `listening`; the backend sends hud:listening-changed when capture really ends.
         voiceRuntimeError = msg;
         showDropFeedback(msg);
+      }),
+      hud.onVoiceModelProgress(surface, (progress) => {
+        downloadProgress = progress;
       }),
       hud.onWhisperModelsUpdated((models) => {
         whisperModels = models;
@@ -508,7 +514,7 @@
         syncChatsFromBackend(boot.chats, boot.activeChatId);
         bootLoaded = true;
         globalSettingsHotkeyRegistered = await hud.isSettingsShortcutRegistered();
-        if (surface === 'pill' || surface === 'answer' || surface === 'settings') {
+        if (surface !== 'snipper') {
           whisperModels = await hud.listWhisperModels();
         }
         if (surface === 'settings') {
@@ -568,7 +574,15 @@
     }
   }
 
+  const downloadControls = {
+    onDownloadWhisper: (id: WhisperModelId) => runDesktopAction(() => handleDownloadWhisper(id)),
+    onPauseDownload: () => runDesktopAction(hud.pauseWhisperDownload),
+    onResumeDownload: () => runDesktopAction(hud.resumeWhisperDownload),
+    onCancelDownload: () => runDesktopAction(hud.cancelWhisperDownload),
+  };
+
   async function handleDownloadWhisper(modelId: WhisperModelId) {
+    if (downloadProgress && !downloadProgress.done) return;
     downloadProgress = {
       modelId,
       downloadedBytes: 0,
@@ -577,10 +591,7 @@
       status: 'downloading',
     };
     try {
-      await hud.downloadWhisperModel(modelId, (prog) => {
-        downloadProgress = prog;
-      });
-      whisperModels = await hud.listWhisperModels();
+      await hud.downloadWhisperModel(modelId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const cancelled = msg.toLowerCase().includes('cancel');
@@ -716,18 +727,7 @@
     onSave={saveSettings}
     onSaveKey={saveProviderKey}
     onVerifyKey={desktop ? hud.verifyProviderKey : undefined}
-    onDownloadWhisper={(id) => runDesktopAction(() => handleDownloadWhisper(id))}
-    onPauseDownload={() => {
-      if (downloadProgress) downloadProgress = { ...downloadProgress, status: 'paused' };
-      void hud.pauseWhisperDownload();
-    }}
-    onResumeDownload={() => {
-      if (downloadProgress) downloadProgress = { ...downloadProgress, status: 'downloading' };
-      void hud.resumeWhisperDownload();
-    }}
-    onCancelDownload={() => {
-      void hud.cancelWhisperDownload();
-    }}
+    {...downloadControls}
     onRefreshLogs={() => void refreshLogs()}
     onClearLogs={() => {
       appLogs = [];
@@ -753,6 +753,9 @@
 {:else}
   <Onboarding
     {settings}
+    {whisperModels}
+    {downloadProgress}
+    {...downloadControls}
     {voiceShortcut}
     {stealth}
     {apiKeysConfigured}

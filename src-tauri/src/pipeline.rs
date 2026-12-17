@@ -359,7 +359,8 @@ impl PipelineRuntime {
                                 match action {
                                     TurnAction::None => {}
                                     TurnAction::EmitPartial { source, samples } => {
-                                        // A caption re-reads the whole utterance and blocks this loop.
+                                        // Captions block this loop. Whisper re-reads the whole utterance,
+                                        // while Nemotron can reuse audio from its previous caption.
                                         // Skip it while older audio waits, so captions never make
                                         // the worker fall further behind; final turns always run.
                                         // With live captions off there are none at all.

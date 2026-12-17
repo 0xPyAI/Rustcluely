@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: Rustcluely Version
-      description: Found in Preferences -> About (e.g. v1.0.0)
-      placeholder: v1.0.0
+      description: Found in Preferences -> About (e.g. v1.0.1)
+      placeholder: v1.0.1
     validations:
       required: true
   - type: input

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // A fake Tauri bridge: records every command and keeps every event listener of the window.
 const tauri = vi.hoisted(() => ({
+  label: 'pill',
+  targets: new Map<string, string | undefined>(),
   handlers: new Map<string, (event: { payload: unknown }) => void>(),
   calls: [] as Array<{ cmd: string; args?: Record<string, unknown> }>,
   respond: (_cmd: string, _args?: Record<string, unknown>): unknown => undefined,
@@ -15,18 +17,16 @@ vi.mock('@tauri-apps/api/core', () => ({
     tauri.calls.push({ cmd, args });
     return tauri.respond(cmd, args);
   },
-  Channel: class {
-    onmessage: ((msg: unknown) => void) | null = null;
-  },
 }));
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: async (event: string, handler: (e: { payload: unknown }) => void) => {
+  listen: async (event: string, handler: (e: { payload: unknown }) => void, options?: { target: string }) => {
+    tauri.targets.set(event, options?.target);
     tauri.handlers.set(event, handler);
     return () => tauri.handlers.delete(event);
   },
 }));
 vi.mock('@tauri-apps/api/window', () => ({
-  getCurrentWindow: () => ({ label: 'pill' }),
+  getCurrentWindow: () => ({ label: tauri.label }),
 }));
 vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
@@ -64,6 +64,7 @@ describe('pill voice listener', () => {
 
   beforeEach(async () => {
     tauri.handlers.clear();
+    tauri.targets.clear();
     tauri.calls.length = 0;
     backendSettings = { ...structuredClone(defaultSettings), onboardingCompleted: true };
     tauri.respond = (cmd) => {
@@ -183,5 +184,175 @@ describe('pill voice listener', () => {
     expect(count('stop_listening')).toBe(0);
     expect(count('start_listening')).toBe(1);
     expect(target.textContent).toContain('LIVE');
+  });
+});
+
+describe('offline voice setup', () => {
+  const nemotron = 'nemotron-streaming-en-0.6b';
+  const catalog = [
+    { id: nemotron, approxMb: 662 },
+    { id: 'base.en.q5_1', approxMb: 60 },
+    { id: 'small.q5_0', approxMb: 190 },
+    { id: 'large-v3-turbo-q5_0', approxMb: 574 },
+  ].map((model) => ({ ...model, installed: false, filename: '', url: '' }));
+  let target: HTMLDivElement;
+  let app: ReturnType<typeof mount>;
+
+  function button(label: string) {
+    const found = Array.from(target.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label') === label || b.textContent?.includes(label)
+    );
+    if (!found) throw new Error(`Missing button: ${label}`);
+    return found;
+  }
+
+  function click(label: string) {
+    button(label).click();
+    flushSync();
+  }
+
+  function progress(status: string, percent: number, error?: string) {
+    emit('hud:voice-model-progress', {
+      modelId: nemotron, status, percent, error,
+      downloadedBytes: percent * 6_620_000, totalBytes: 662_000_000,
+      done: ['done', 'error', 'cancelled'].includes(status),
+    });
+    flushSync();
+  }
+
+  beforeEach(async () => {
+    tauri.label = 'onboarding';
+    tauri.handlers.clear();
+    tauri.targets.clear();
+    tauri.calls.length = 0;
+    tauri.respond = (cmd) => {
+      if (cmd === 'get_app_state') return {
+        settings: { ...structuredClone(defaultSettings), sttEngine: 'deepgram', whisperLanguage: 'hi' },
+        stealth: STEALTH, visibility: {}, apiKeysConfigured: {},
+      };
+      if (cmd === 'get_candidate_profile') return { resumeSummary: '', targetRole: '', jobDescription: '' };
+      if (cmd === 'get_app_logs') return [];
+      if (cmd === 'list_whisper_models') return structuredClone(catalog);
+      return undefined;
+    };
+    target = document.createElement('div');
+    document.body.appendChild(target);
+    app = mount(App, { target });
+    await settle();
+    if (target.textContent?.includes('Skip')) click('Skip');
+    click('Continue');
+    click('Continue');
+  });
+
+  afterEach(async () => {
+    await unmount(app);
+    target.remove();
+    tauri.label = 'pill';
+  });
+
+  it('loads the desktop catalog and offers all four models without starting a download', () => {
+    expect(count('list_whisper_models')).toBe(1);
+    expect(tauri.targets.get('hud:voice-model-progress')).toBe('onboarding');
+    expect(target.querySelectorAll('button[aria-label^="Download "]')).toHaveLength(4);
+    expect(target.textContent).toContain('NVIDIA Nemotron 0.6B');
+    expect(target.textContent).toContain('~662 MB');
+    expect(target.textContent).toContain('English only');
+    expect(target.textContent).toContain('560 ms chunks');
+    expect(target.textContent).toContain('Whisper Large v3 Turbo');
+    expect(target.textContent).not.toMatch(/fastest|instant/i);
+    click('Launch Rustcluely');
+    expect(count('download_whisper_model')).toBe(0);
+    expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
+      .toMatchObject({ sttEngine: 'deepgram', whisperLanguage: 'hi' });
+  });
+
+  it('follows the native catalog and keeps the language if a multilingual model is chosen last', () => {
+    emit('hud:whisper-models-updated', [
+      { ...catalog[0], installed: true },
+      { ...catalog[2], installed: true },
+    ]);
+    flushSync();
+    expect(target.querySelectorAll('button[aria-pressed]')).toHaveLength(2);
+    expect(target.textContent).not.toContain('Whisper Base');
+    click('Select NVIDIA Nemotron 0.6B');
+    click('Select Whisper Small');
+    click('Launch Rustcluely');
+    expect(count('download_whisper_model')).toBe(0);
+    expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
+      .toMatchObject({ sttEngine: 'local_whisper', whisperModel: 'small.q5_0', whisperLanguage: 'hi' });
+  });
+
+  it('downloads Nemotron, shows pause and resume, and saves it as offline English', () => {
+    click('Download NVIDIA Nemotron 0.6B');
+    expect(tauri.calls.find((c) => c.cmd === 'download_whisper_model')?.args)
+      .toEqual({ modelId: nemotron });
+    progress('downloading', 50);
+    expect(target.querySelector('progress')?.value).toBe(50);
+    expect(target.textContent).toContain('331.0 / 662.0 MB');
+    click('Pause');
+    expect(count('pause_whisper_download')).toBe(1);
+    progress('paused', 50);
+    expect(button('Download Whisper Small').disabled).toBe(true);
+    click('Download Whisper Small');
+    expect(count('download_whisper_model')).toBe(1);
+    click('Resume');
+    expect(count('resume_whisper_download')).toBe(1);
+    progress('done', 100);
+    emit('hud:whisper-models-updated', catalog.map((m) => ({ ...m, installed: m.id === nemotron })));
+    flushSync();
+    expect(target.textContent).toContain('Ready');
+    expect(target.querySelector('progress')).toBeNull();
+    expect(button('Select NVIDIA Nemotron 0.6B').getAttribute('aria-pressed')).toBe('true');
+    expect(target.querySelectorAll('button[aria-label^="Download "]')).toHaveLength(3);
+    click('Launch Rustcluely');
+    expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
+      .toMatchObject({ sttEngine: 'local_whisper', whisperModel: nemotron, whisperLanguage: 'en' });
+  });
+
+  it('launches with the working speech engine if the new model is still downloading', () => {
+    click('Select NVIDIA Nemotron 0.6B');
+    click('Download NVIDIA Nemotron 0.6B');
+    progress('downloading', 50);
+    click('Launch Rustcluely');
+    progress('cancelled', 0);
+    expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
+      .toMatchObject({ sttEngine: 'deepgram', whisperLanguage: 'hi' });
+  });
+
+  it.each(['cancelled', 'error'])('retains the previous voice settings after a %s transfer', (status) => {
+    click('Download NVIDIA Nemotron 0.6B');
+    progress(status, 0);
+    click('Launch Rustcluely');
+    expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
+      .toMatchObject({ sttEngine: 'deepgram', whisperLanguage: 'hi' });
+  });
+
+  it('routes progress from a background setup download to the Preferences window', async () => {
+    await unmount(app);
+    tauri.label = 'settings';
+    app = mount(App, { target });
+    await settle();
+    expect(tauri.targets.get('hud:voice-model-progress')).toBe('settings');
+    click('Audio & Whisper');
+    progress('paused', 40);
+    expect(target.querySelector('progress')?.value).toBe(40);
+    expect(button('Select NVIDIA Nemotron 0.6B').disabled).toBe(true);
+    click('Resume');
+    expect(count('resume_whisper_download')).toBe(1);
+    expect(count('download_whisper_model')).toBe(0);
+  });
+
+  it('can continue a transfer from Preferences, cancel it, and retry a failed download', () => {
+    progress('paused', 17);
+    expect(button('Download Whisper Base').disabled).toBe(true);
+    click('Cancel');
+    expect(count('cancel_whisper_download')).toBe(1);
+    progress('cancelled', 0);
+    expect(target.textContent).toContain('Cancelled');
+    click('Download NVIDIA Nemotron 0.6B');
+    progress('error', 0, 'Offline');
+    expect(target.querySelector('[role=alert]')?.textContent).toContain('Offline');
+    click('Retry download for NVIDIA Nemotron 0.6B');
+    expect(count('download_whisper_model')).toBe(2);
   });
 });

@@ -1,5 +1,7 @@
 <script lang="ts">
   import logo from '../assets/rustcluely.svg';
+  import OfflineVoiceModels from '../components/OfflineVoiceModels.svelte';
+  import { selectVoiceModel } from '../lib/voiceModels';
   import ProjectByline from '../components/ProjectByline.svelte';
   import { onDestroy, untrack } from 'svelte';
   import {
@@ -12,8 +14,6 @@
     Info,
     Keyboard,
     Mic,
-    Pause,
-    Play,
     Power,
     RefreshCw,
     RotateCcw,
@@ -973,7 +973,7 @@
                     <Info class="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div class="text-[11px] text-slate-400">Show words while they are spoken (heavier on CPU/GPU)</div>
+                <div class="text-[11px] text-slate-400">Show words as you speak. Whisper uses more CPU with captions on.</div>
               </div>
               <input
                 type="checkbox"
@@ -988,7 +988,7 @@
             </div>
             {#if openInfoKey === 'liveCaptions'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                On: the speech engine re-reads the sentence about every second to show live text. Off: each sentence is transcribed once, when it ends, so a local Whisper model does several times less work. Gemini Live streams all audio either way; Off only hides its live words. Applies the next time you start listening.
+                Live captions update as you speak. Nemotron processes only new audio, while Whisper transcribes the sentence again at each update. Turning captions off reduces the work for Whisper. Gemini Live still streams audio when captions are hidden. Changes apply the next time you start listening.
               </p>
             {/if}
           </div>
@@ -1136,105 +1136,25 @@
             </div>
             {#if openInfoKey === 'whisperModels'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                Download once to turn speech into text locally on your PC. Small (~190 MB) works well on any laptop; Base (~60 MB) is fastest. Nemotron (~662 MB) is English only, runs on the CPU and needs about 0.8 GB of RAM.
+                Download once to transcribe speech on this PC. Select a model to switch to offline voice.
+                Nemotron processes new audio as you speak. Whisper Base has the smallest download.
+                Transcription speed and accuracy depend on your PC, language and audio.
               </p>
             {/if}
-            {#each whisperModels as model (model.id)}
-              <div class="flex items-center justify-between rounded-lg border border-white/10 bg-black/25 px-3 py-2">
-                <div>
-                  <div class="font-mono text-[11px] text-slate-200">
-                    {model.id} <span class="text-slate-400">· ~{model.approxMb} MB</span>
-                  </div>
-                  <div class="text-[10px] text-slate-400">{model.filename}</div>
-                  {#if model.note}
-                    <div class="text-[10px] text-slate-400">{model.note}</div>
-                  {/if}
-                </div>
-                <div class="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onclick={() => {
-                      const next = clonePlain(draft);
-                      next.whisperModel = model.id;
-                      commit(next);
-                    }}
-                    class="rounded px-2 py-1 text-[10px] font-medium cursor-pointer {draft.whisperModel === model.id
-                      ? 'bg-emerald-500/25 text-emerald-200'
-                      : 'bg-white/10 text-slate-300'}"
-                  >
-                    {draft.whisperModel === model.id ? 'Selected' : 'Select'}
-                  </button>
-                  {#if model.installed}
-                    <span class="text-[10px] font-mono text-emerald-300">Ready</span>
-                  {:else}
-                    <button
-                      type="button"
-                      disabled={Boolean(downloadProgress && !downloadProgress.done && downloadProgress.status === 'downloading')}
-                      onclick={() => onDownloadWhisper(model.id)}
-                      class="inline-flex items-center gap-1 rounded bg-cyan-500/20 hover:bg-cyan-500/35 disabled:opacity-45 px-2 py-1 text-[10px] font-medium text-cyan-200 cursor-pointer"
-                    >
-                      <Download class="w-3 h-3" />
-                      Download
-                    </button>
-                  {/if}
-                </div>
-              </div>
-            {/each}
-
-            {#if downloadProgress && (!downloadProgress.done || downloadProgress.status === 'error' || downloadProgress.status === 'cancelled')}
-              <div class="rounded-lg border border-white/10 bg-black/30 p-2.5 space-y-2">
-                <div class="flex items-center justify-between gap-2 text-[10px] font-mono">
-                  <span class={downloadProgress.status === 'error' ? 'text-rose-300' : downloadProgress.status === 'paused' ? 'text-amber-300' : 'text-cyan-300'}>
-                    {#if downloadProgress.status === 'error'}
-                      Download failed ({downloadProgress.modelId}): {downloadProgress.error ?? 'Unknown error'}
-                    {:else if downloadProgress.status === 'cancelled'}
-                      Cancelled {downloadProgress.modelId}
-                    {:else if downloadProgress.status === 'paused'}
-                      Paused {downloadProgress.modelId} · {downloadProgress.percent}%
-                    {:else}
-                      Downloading {downloadProgress.modelId}... {downloadProgress.percent}%
-                      {#if downloadProgress.totalBytes}
-                        ({(downloadProgress.downloadedBytes / 1048576).toFixed(1)} / {(downloadProgress.totalBytes / 1048576).toFixed(1)} MB)
-                      {/if}
-                    {/if}
-                  </span>
-
-                  {#if !downloadProgress.done}
-                    <div class="flex items-center gap-1 shrink-0">
-                      {#if downloadProgress.status === 'paused'}
-                        <button
-                          type="button"
-                          onclick={() => onResumeDownload?.()}
-                          class="inline-flex items-center gap-1 rounded bg-emerald-500/20 hover:bg-emerald-500/35 px-2 py-0.5 text-emerald-200 cursor-pointer"
-                        >
-                          <Play class="w-3 h-3" /> Resume
-                        </button>
-                      {:else}
-                        <button
-                          type="button"
-                          onclick={() => onPauseDownload?.()}
-                          class="inline-flex items-center gap-1 rounded bg-amber-500/20 hover:bg-amber-500/35 px-2 py-0.5 text-amber-200 cursor-pointer"
-                        >
-                          <Pause class="w-3 h-3" /> Pause
-                        </button>
-                      {/if}
-                      <button
-                        type="button"
-                        onclick={() => onCancelDownload?.()}
-                        class="inline-flex items-center gap-1 rounded bg-rose-500/20 hover:bg-rose-500/35 px-2 py-0.5 text-rose-200 cursor-pointer"
-                      >
-                        <X class="w-3 h-3" /> Cancel
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-                {#if !downloadProgress.done}
-                  <div class="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
-                    <div class="h-full {downloadProgress.status === 'paused' ? 'bg-amber-400' : 'bg-cyan-400'} transition-all" style="width: {downloadProgress.percent}%"></div>
-                  </div>
-                {/if}
-              </div>
-            {/if}
+            <OfflineVoiceModels
+              models={whisperModels}
+              selected={draft.sttEngine === 'local_whisper' ? draft.whisperModel : undefined}
+              {downloadProgress}
+              onSelect={(id) => {
+                const next = clonePlain(draft);
+                selectVoiceModel(next, id);
+                commit(next);
+              }}
+              {onDownloadWhisper}
+              {onPauseDownload}
+              {onResumeDownload}
+              {onCancelDownload}
+            />
           </div>
         </div>
       {:else if activeTab === 'skills'}
