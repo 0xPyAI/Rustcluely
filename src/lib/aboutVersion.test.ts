@@ -20,6 +20,7 @@ function mountAboutTab(updateState: AppUpdateState | null) {
       downloadProgress: null,
       profile: { resumeSummary: '', targetRole: '', jobDescription: '' },
       updateState,
+      onCheckForUpdate: vi.fn(),
       onSave: vi.fn(),
       onSaveKey: vi.fn(),
       onDownloadWhisper: vi.fn(),
@@ -53,6 +54,21 @@ describe('About tab version fallback in SettingsDrawer', () => {
     expect(ui.target.textContent).toContain(`Installed version v${packageVersion}.`);
     expect(ui.target.textContent).not.toContain('v2.0.3');
 
+    ui.done();
+  });
+
+  it('shows manual update guidance without repository or update controls in local builds', () => {
+    const ui = mountAboutTab({
+      currentVersion: packageVersion,
+      status: 'disabled',
+      downloadedBytes: 0,
+      percent: 0,
+      canCancel: false,
+    });
+    expect(ui.target.textContent).toContain('running a newer Rustcluely installer');
+    expect(ui.target.textContent).not.toContain('Check for Updates');
+    expect(ui.target.textContent).not.toContain('Check Updates');
+    expect(ui.target.querySelector('button[title="Open Rustcluely on GitHub"]')).toBeNull();
     ui.done();
   });
 

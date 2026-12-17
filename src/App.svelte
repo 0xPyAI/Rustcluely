@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { isTauri } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { writeText } from '@tauri-apps/plugin-clipboard-manager';
   import { createHudClient, defaultSettings } from './stores/app.svelte';
@@ -26,7 +27,6 @@
     WhisperModelSpec,
   } from './lib/types';
   import CommandPill from './windows/CommandPill.svelte';
-  import AnswerDeck from './windows/AnswerDeck.svelte';
   import SnipperOverlay from './windows/SnipperOverlay.svelte';
   import SettingsDrawer from './windows/SettingsDrawer.svelte';
   import Onboarding from './windows/Onboarding.svelte';
@@ -48,6 +48,8 @@
 
   const surface = resolveSurface();
   const hud = createHudClient();
+  const desktop = isTauri();
+  const previewNotice = 'Desktop preview. Open Rustcluely on Windows to use this action.';
 
   let settings = $state<AppSettings>(clonePlain(defaultSettings));
   let stealth = $state<StealthStatus>({
@@ -87,6 +89,7 @@
   let fileDragActive = $state(false);
   let dropFeedback = $state<string | null>(null);
   let collapsePopoversTick = $state(0);
+  let voiceShortcut = $state<string | null>('Alt+R');
   let globalSettingsHotkeyRegistered = $state(false);
   let typerStatus = $state<TyperStatusPayload>({
     state: 'idle',
@@ -128,13 +131,13 @@
   });
 
   $effect(() => {
-    if (surface === 'pill') {
+    if (desktop && surface === 'pill') {
       void hud.setPillBanner(Boolean(dropFeedback)).catch(() => {});
     }
   });
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.isComposing) return;
+    if (!desktop || e.isComposing) return;
     if (!globalSettingsHotkeyRegistered && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ',') {
       e.preventDefault();
       void hud.toggleSettings();
@@ -153,6 +156,21 @@
     dropFeedbackTimer = setTimeout(() => {
       dropFeedback = null;
     }, 6000);
+  }
+
+  // Running Vite alone renders a window without the Tauri bridge. Don't issue
+  // native commands there. In the app, show a failed action in its own window.
+  function runDesktopAction(action: () => Promise<unknown>) {
+    if (!desktop) {
+      showDropFeedback(previewNotice);
+      return;
+    }
+    void action().catch((err) => showDropFeedback(err instanceof Error ? err.message : String(err)));
+  }
+
+  async function saveProviderKey(provider: string, key: string) {
+    if (!desktop) throw new Error(previewNotice);
+    apiKeysConfigured = await hud.setProviderApiKey(provider, key);
   }
 
   function dismissFeedback() {
@@ -291,7 +309,7 @@
   const autoWatchTicks = createSingleFlight();
 
   $effect(() => {
-    if (surface !== 'pill' || !settings.liveWatchEnabled) return;
+    if (!desktop || surface !== 'pill' || !settings.liveWatchEnabled) return;
     const ms = Math.max(1200, settings.liveWatchIntervalMs || 2500);
     const id = setInterval(() => {
       void autoWatchTicks
@@ -322,6 +340,8 @@
   }
 
   onMount(() => {
+    // Browser previews use the URL hash and defaults. There is no native event bridge there.
+    if (!desktop) return dismissFeedback;
     const onWindowFocus = () => {
       void refreshLiveReadiness();
     };
@@ -482,6 +502,7 @@
         const boot = await hud.bootstrap();
         settings = boot.settings;
         stealth = boot.stealth;
+        voiceShortcut = boot.voiceShortcut;
         answerOpen = boot.visibility.answerOpen;
         apiKeysConfigured = boot.apiKeysConfigured;
         syncChatsFromBackend(boot.chats, boot.activeChatId);
@@ -504,12 +525,13 @@
             updateState = st;
           }).catch(() => {});
         }
-      } catch {
-        // Pure browser preview fallback
+      } catch (err) {
+        void hud.logFrontendEvent('ERROR', surface, 'Could not load app state: ' + String(err));
       }
     })();
 
     return () => {
+      dismissFeedback();
       window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onDocumentVisibility);
       window.removeEventListener('error', onWindowError);
@@ -529,6 +551,7 @@
 
   async function saveSettings(next: AppSettings) {
     settings = next;
+    if (!desktop) return;
     try {
       // The backend restarts a running listener when a voice setting changes, for every window.
       stealth = await hud.updateSettings(next);
@@ -579,6 +602,7 @@
 {#if surface === 'pill'}
   <CommandPill
     {settings}
+    {voiceShortcut}
     {stealth}
     {listening}
     {answerOpen}
@@ -588,79 +612,92 @@
     {dropFeedback}
     {collapsePopoversTick}
     {updateState}
-    onSnap={() => void handleSnapAction()}
-    onSnip={() => void handleSnipAction()}
-    onToggleMic={() => void toggleMicListening()}
+    onSnap={() => runDesktopAction(handleSnapAction)}
+    onSnip={() => runDesktopAction(handleSnipAction)}
+    onToggleMic={() => runDesktopAction(toggleMicListening)}
     onCycleAudioMode={(mode: AudioSourceMode) =>
       void saveSettings({ ...settings, audioSourceMode: mode })}
     onSelectSkill={(activeSkill) => void saveSettings({ ...settings, activeSkill })}
     onSelectLanguage={(codingLanguage) => void saveSettings({ ...settings, codingLanguage })}
-    onToggleAnswer={() => {
+    onToggleAnswer={() => runDesktopAction(() => {
       answerOpen = !answerOpen;
-      void (answerOpen ? hud.openAnswerDeck() : hud.closeAnswerDeck());
+      return answerOpen ? hud.openAnswerDeck() : hud.closeAnswerDeck();
+    })}
+    onToggleClickThrough={() => runDesktopAction(() => hud.toggleClickThrough())}
+    onOpenSettings={() => runDesktopAction(() => hud.toggleSettings())}
+    onOpenUpdateSettings={() => runDesktopAction(() => hud.toggleSettings(true, 'about'))}
+    onHideAll={() => runDesktopAction(() => hud.toggleVisibility())}
+    onPopoverStateChange={(open) => {
+      if (desktop) runDesktopAction(() => hud.setPillPopover(open));
     }}
-    onToggleClickThrough={() => void hud.toggleClickThrough()}
-    onOpenSettings={() => void hud.toggleSettings()}
-    onOpenUpdateSettings={() => void hud.toggleSettings(true, 'about')}
-    onHideAll={() => void hud.toggleVisibility()}
-    onPopoverStateChange={(open) => void hud.setPillPopover(open)}
     onDismissFeedback={dismissFeedback}
   />
 {:else if surface === 'answer'}
-  <AnswerDeck
-    {settings}
-    sessions={chatSessions}
-    activeSessionId={activeChatId}
-    {entries}
-    {activeIndex}
-    {liveTranscript}
-    {listening}
-    {voiceBlockedReason}
-    {aiBlockedReason}
-    {fileDragActive}
-    {dropFeedback}
-    onDismissFeedback={dismissFeedback}
-    onSelectSession={(sessionId) => {
-      activeChatId = sessionId;
-      const target = chatSessions.find((s) => s.id === sessionId);
-      activeIndex = Math.max(0, (target?.entries.length ?? 1) - 1);
-      void hud.selectChatSession(sessionId);
-    }}
-    onCreateSession={() => void hud.createChatSession()}
-    onDeleteSession={(sessionId) => void hud.deleteChatSession(sessionId)}
-    onChangeIndex={(idx) => (activeIndex = idx)}
-    onSubmitFollowUp={(prompt) => void handleAskAiPrompt(prompt, 'chat')}
-    onSolveTranscript={(text) => void handleAskAiPrompt(text, 'voice')}
-    onToggleMic={() => void toggleMicListening()}
-    onOpenSettings={() => void hud.toggleSettings(true)}
-    onOpenUrl={(url) => void hud.openExternalUrl(url)}
-    onCopyText={handleCopy}
-    onAutoTypeText={(code) =>
-      void hud.autoTypeText(code).catch((err) => handleTyperError('typer', err))}
-    onStartTapType={(code) =>
-      void hud.startTapType(code).catch((err) => handleTyperError('tap-typer', err))}
-    {typerStatus}
-    {focusFollowupTick}
-    {panicWipeTick}
-    onPauseAutoType={() => void hud.pauseAutoType()}
-    onResumeAutoType={() => void hud.resumeAutoType()}
-    onStopAutoType={() => void hud.cancelAutoType()}
-    onClearHistory={() => void hud.createChatSession()}
-    onClose={() => {
-      answerOpen = false;
-      void hud.closeAnswerDeck();
-    }}
-    onInputFocusChange={(focused) => void hud.setFocusUnlock('answer', focused)}
-  />
+  <!-- Only the answer window needs Markdown and KaTeX. -->
+  {#await import('./windows/AnswerDeck.svelte') then { default: AnswerDeck }}
+    <AnswerDeck
+      {settings}
+      {voiceShortcut}
+      sessions={chatSessions}
+      activeSessionId={activeChatId}
+      {entries}
+      {activeIndex}
+      {liveTranscript}
+      {listening}
+      {voiceBlockedReason}
+      {aiBlockedReason}
+      {fileDragActive}
+      {dropFeedback}
+      onDismissFeedback={dismissFeedback}
+      onSelectSession={(sessionId) => {
+        activeChatId = sessionId;
+        const target = chatSessions.find((s) => s.id === sessionId);
+        activeIndex = Math.max(0, (target?.entries.length ?? 1) - 1);
+        runDesktopAction(() => hud.selectChatSession(sessionId));
+      }}
+      onCreateSession={() => runDesktopAction(() => hud.createChatSession())}
+      onDeleteSession={(sessionId) => runDesktopAction(() => hud.deleteChatSession(sessionId))}
+      onChangeIndex={(idx) => (activeIndex = idx)}
+      onSubmitFollowUp={(prompt) => runDesktopAction(() => handleAskAiPrompt(prompt, 'chat'))}
+      onSolveTranscript={(text) => runDesktopAction(() => handleAskAiPrompt(text, 'voice'))}
+      onToggleMic={() => runDesktopAction(toggleMicListening)}
+      onOpenSettings={() => runDesktopAction(() => hud.toggleSettings(true))}
+      onOpenUrl={(url) => runDesktopAction(() => hud.openExternalUrl(url))}
+      onCopyText={handleCopy}
+      onAutoTypeText={(code) =>
+        void hud.autoTypeText(code).catch((err) => handleTyperError('typer', err))}
+      onStartTapType={(code) =>
+        void hud.startTapType(code).catch((err) => handleTyperError('tap-typer', err))}
+      {typerStatus}
+      {focusFollowupTick}
+      {panicWipeTick}
+      onPauseAutoType={() => void hud.pauseAutoType()}
+      onResumeAutoType={() => void hud.resumeAutoType()}
+      onStopAutoType={() => void hud.cancelAutoType()}
+      onClearHistory={() => runDesktopAction(() => hud.createChatSession())}
+      onClose={() => {
+        answerOpen = false;
+        runDesktopAction(() => hud.closeAnswerDeck());
+      }}
+      onInputFocusChange={(focused) => {
+        if (desktop) runDesktopAction(() => hud.setFocusUnlock('answer', focused));
+      }}
+    />
+  {:catch}
+    <div role="alert" class="hud-surface p-4 text-slate-100">
+      Rustcluely couldn’t open the chat. Restart the app to try again.
+    </div>
+  {/await}
 {:else if surface === 'snipper'}
   <SnipperOverlay
     openTick={snipperOpenTick}
     onConfirmRegion={(rect) => void handleRegionSnip(rect)}
-    onCancel={() => void hud.closeSnipper()}
+    onCancel={() => runDesktopAction(() => hud.closeSnipper())}
   />
 {:else if surface === 'settings'}
   <SettingsDrawer
     {settings}
+    {voiceShortcut}
     {stealth}
     {apiKeysConfigured}
     {whisperModels}
@@ -675,12 +712,11 @@
     onCheckForUpdate={() => void hud.checkForUpdate().then((st) => (updateState = st)).catch(() => {})}
     onInstallUpdate={() => void hud.installAppUpdate().then((st) => (updateState = st)).catch(() => {})}
     onCancelUpdate={() => void hud.cancelAppUpdate().then((st) => (updateState = st)).catch(() => {})}
-    onListModels={(provider, key, baseUrl, advanced) => hud.listProviderModels(provider, key, baseUrl, advanced)}
+    onListModels={desktop ? hud.listProviderModels : undefined}
     onSave={saveSettings}
-    onSaveKey={(provider, key) =>
-      void hud.setProviderApiKey(provider, key).then((keys) => (apiKeysConfigured = keys))}
-    onVerifyKey={(provider, key, baseUrl, advanced) => hud.verifyProviderKey(provider, key, baseUrl, advanced)}
-    onDownloadWhisper={handleDownloadWhisper}
+    onSaveKey={saveProviderKey}
+    onVerifyKey={desktop ? hud.verifyProviderKey : undefined}
+    onDownloadWhisper={(id) => runDesktopAction(() => handleDownloadWhisper(id))}
     onPauseDownload={() => {
       if (downloadProgress) downloadProgress = { ...downloadProgress, status: 'paused' };
       void hud.pauseWhisperDownload();
@@ -698,33 +734,34 @@
       void hud.clearAppLogs();
     }}
     onCopyText={handleCopy}
-    onOpenUrl={(url) => void hud.openExternalUrl(url)}
-    onTestRoute={(route, key) => hud.testAiRoute(route, key)}
+    onOpenUrl={(url) => runDesktopAction(() => hud.openExternalUrl(url))}
+    onTestRoute={desktop ? hud.testAiRoute : undefined}
     onSaveProfile={(nextProfile) => {
       profile = nextProfile;
-      void hud.saveCandidateProfile(nextProfile);
+      runDesktopAction(() => hud.saveCandidateProfile(nextProfile));
     }}
     onResetDefaults={() =>
-      void hud.resetSettingsToDefaults().then((boot) => {
+      runDesktopAction(() => hud.resetSettingsToDefaults().then((boot) => {
         settings = boot.settings;
         stealth = boot.stealth;
         apiKeysConfigured = boot.apiKeysConfigured;
-      })}
-    onRestartOnboarding={() => void hud.restartOnboarding()}
-    onClose={() => void hud.toggleSettings(false)}
-    onQuit={() => void hud.quitApp()}
+      }))}
+    onRestartOnboarding={() => runDesktopAction(() => hud.restartOnboarding())}
+    onClose={() => runDesktopAction(() => hud.toggleSettings(false))}
+    onQuit={() => runDesktopAction(() => hud.quitApp())}
   />
 {:else}
   <Onboarding
     {settings}
+    {voiceShortcut}
     {stealth}
     {apiKeysConfigured}
     {githubStats}
+    notice={dropFeedback}
     resetTick={onboardingResetTick}
-    onSaveKey={(provider, key) =>
-      void hud.setProviderApiKey(provider, key).then((keys) => (apiKeysConfigured = keys))}
-    onVerifyKey={(provider, key) => hud.verifyProviderKey(provider, key)}
-    onOpenUrl={(url) => void hud.openExternalUrl(url)}
-    onFinish={(next) => void hud.completeOnboarding(next)}
+    onSaveKey={saveProviderKey}
+    onVerifyKey={desktop ? hud.verifyProviderKey : undefined}
+    onOpenUrl={(url) => runDesktopAction(() => hud.openExternalUrl(url))}
+    onFinish={(next) => runDesktopAction(() => hud.completeOnboarding(next))}
   />
 {/if}

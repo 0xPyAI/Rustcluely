@@ -1,11 +1,11 @@
 <script lang="ts">
+  import logo from '../assets/rustcluely.svg';
   import { onDestroy } from 'svelte';
   import {
     AlertCircle,
     Camera,
     Crop,
     EyeOff,
-    GripVertical,
     Info,
     MessageSquare,
     Mic,
@@ -23,6 +23,7 @@
 
   interface Props {
     settings: AppSettings;
+    voiceShortcut?: string | null;
     stealth: StealthStatus;
     listening: boolean;
     answerOpen: boolean;
@@ -49,6 +50,7 @@
 
   let {
     settings,
+    voiceShortcut = 'Alt+R',
     stealth,
     listening,
     answerOpen,
@@ -166,12 +168,12 @@
     class="hud-surface h-[40px] w-full rounded-xl px-2 flex items-center justify-between gap-1 text-slate-200 select-none cursor-grab active:cursor-grabbing transition-shadow {settings.stealth.opaqueMode ? 'opaque-mode' : ''} {fileDragActive ? 'ring-1 ring-emerald-400/70' : ''}"
     style={surfaceStyle}
   >
-    <!-- Drag Grip + Stealth LED -->
+    <!-- Drag handle and capture status -->
     <div
-      class="flex items-center gap-1.5 pl-1 pr-1.5 py-1 cursor-grab active:cursor-grabbing shrink-0"
+      class="flex items-center gap-1 pl-0.5 pr-1 py-1 cursor-grab active:cursor-grabbing shrink-0"
       title={dropFeedback ?? stealth.summary}
     >
-      <GripVertical class="w-3.5 h-3.5 text-slate-500 pointer-events-none" />
+      <img src={logo} alt="Rustcluely" draggable="false" class="size-5 pointer-events-none" />
       <span
         class="h-2 w-2 rounded-full pointer-events-none transition-colors {settings.stealth.clickThrough
           ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.75)]'
@@ -233,7 +235,7 @@
             : 'hover:bg-white/10 text-slate-300 cursor-pointer'}"
         title={!listening && voiceBlockedReason
           ? voiceBlockedReason
-          : 'Toggle real-time speech listening (Alt+R)'}
+          : 'Toggle real-time speech listening' + (voiceShortcut ? ' (' + voiceShortcut + ')' : '')}
       >
         {#if listening}
           <Mic class="w-3.5 h-3.5 text-cyan-300 led-pulse" />
@@ -370,7 +372,7 @@
           onHideAll();
         }}
         class="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-slate-100 transition-colors cursor-pointer"
-        title="Hide OpenCluely (Ctrl+Shift+V · Panic clear Ctrl+Alt+Q)"
+        title="Hide Rustcluely (Ctrl+Shift+V · Panic clear Ctrl+Alt+Q)"
       >
         <EyeOff class="w-3.5 h-3.5" />
       </button>

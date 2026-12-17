@@ -1,15 +1,13 @@
-name: Release Windows V2
+name: Release Rustcluely for Windows
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build without publishing a GitHub Release'
-        required: false
-        default: false
+        description: Build packages without publishing a GitHub release
+        default: true
         type: boolean
 
 permissions:
@@ -19,247 +17,98 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '3'
   RUST_BACKTRACE: short
-  GGML_NATIVE: 'OFF'
-  GGML_SSE42: 'ON'
-  GGML_AVX: 'ON'
-  GGML_AVX2: 'ON'
-  GGML_AVX_VNNI: 'OFF'
-  GGML_BMI2: 'OFF'
-  GGML_AVX512: 'OFF'
-  GGML_AVX512_VBMI: 'OFF'
-  GGML_AVX512_VNNI: 'OFF'
-  GGML_AVX512_BF16: 'OFF'
 
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
+      - name: Verify release tag
+        shell: pwsh
+        run: |
+          $ver = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$ver") {
+            throw "Tag $env:GITHUB_REF_NAME does not match package version $ver"
+          }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      - name: Install user-space libclang & Ninja
+      - name: Install libclang and Ninja
         shell: pwsh
         run: |
-          pip install libclang ninja
-          $llvm = python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))"
-          echo "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append
-
+          python -m pip install libclang==18.1.1 ninja
+          $llvm = python -c "import clang, pathlib; print(pathlib.Path(clang.__file__).parent / 'native')"
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          shared-key: portable-avx2-v1
+          shared-key: rustcluely-windows-x64
 
-      # ---------- Sync tag version into package.json + tauri.conf.json + Cargo.toml ----------
-      - name: Determine release version
-        id: version
-        shell: pwsh
-        run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          } else {
-            $ver = (Get-Content package.json | ConvertFrom-Json).version
-          }
-          echo "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-
-      - name: Sync version across manifests
-        shell: pwsh
-        run: |
-          $ver = $env:VERSION
-          node -e "
-            const fs = require('fs');
-            const v = process.env.VERSION;
-            for (const p of ['package.json', 'src-tauri/tauri.conf.json']) {
-              const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-              j.version = v;
-              fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
-            }
-            const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
-            lock.version = v;
-            if (lock.packages && lock.packages['']) lock.packages[''].version = v;
-            fs.writeFileSync('package-lock.json', JSON.stringify(lock, null, 2) + '\n');
-          "
-          $cargo = Get-Content src-tauri/Cargo.toml -Raw
-          $cargo = $cargo -replace '(?m)^version\s*=\s*"[^"]*"', "version = `"$ver`""
-          [System.IO.File]::WriteAllText("$PWD/src-tauri/Cargo.toml", $cargo, [System.Text.UTF8Encoding]::new($false))
-
-      # ---------- Frontend checks ----------
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Svelte check & tests
-        run: |
-          npm run check
-          npm test
-
-      # ---------- Rust checks ----------
-      - name: Cargo format check
-        working-directory: src-tauri
-        run: cargo fmt --all --check
-
-      - name: Cargo clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Cargo tests
-        working-directory: src-tauri
-        run: cargo test
-
-      # ---------- Build ----------
-      # The installer hooks take sherpa-onnx-c-api.dll, onnxruntime.dll and their license
-      # texts from src-tauri/sherpa-onnx; the build stops if they are missing.
-      - name: Fetch the sherpa-onnx runtime DLLs
-        run: npm run fetch:sherpa-onnx
-
-      - name: Build Tauri NSIS installer
-        shell: pwsh
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run desktop:check
+      - name: Build Windows installer
         env:
+          RUSTCLUELY_REPOSITORY: ${{ github.repository }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles nsis
+        run: npm run desktop:build
+      - name: Collect installer, portable ZIP and SHA-256 checksums
+        run: npm run desktop:package
 
-      # ---------- Gather artifacts ----------
-      - name: Collect installer & generate SHA-256 checksums
-        id: artifacts
+      - name: Prepare signed update manifest
+        if: github.ref_type == 'tag' && vars.TAURI_SIGNING_PUBLIC_KEY != ''
         shell: pwsh
         run: |
-          $bundle = "src-tauri/target/release/bundle/nsis"
-          $exe = Get-ChildItem "$bundle/*.exe" | Where-Object { $_.Name -notmatch 'blockmap' } | Select-Object -First 1
-          if (!$exe) { throw "No NSIS .exe found in $bundle" }
-
-          $staging = "release-artifacts"
-          New-Item -ItemType Directory -Force $staging | Out-Null
-          Copy-Item $exe.FullName "$staging/"
-
-          $sigPath = "$($exe.FullName).sig"
-          if (Test-Path $sigPath) {
-            Copy-Item $sigPath "$staging/"
-          }
-
-          # SHA-256 checksums
-          $hashFile = "$staging/SHA256SUMS.txt"
-          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
-          "$hash  $($exe.Name)" | Set-Content $hashFile
-
-          echo "EXE_NAME=$($exe.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "STAGING=$staging" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      # ---------- Categorized changelog ----------
-      - name: Generate categorized changelog
-        id: changelog
-        if: github.ref_type == 'tag'
-        shell: pwsh
-        run: |
-          $prev = git describe --tags --abbrev=0 HEAD~1 2>$null
-          if ($prev) {
-            $log = git log "$prev..HEAD" --pretty=format:"%s" --no-merges
-            $contribRaw = git log "$prev..HEAD" --pretty=format:"%an|%ae`n%(trailers:key=Co-authored-by,valueonly)" --no-merges
-          } else {
-            $log = git log HEAD --pretty=format:"%s" --no-merges -n 40
-            $contribRaw = git log HEAD --pretty=format:"%an|%ae`n%(trailers:key=Co-authored-by,valueonly)" --no-merges -n 40
-          }
-
-          $feat = @(); $fix = @(); $docs = @(); $other = @()
-          foreach ($line in $log) {
-            if ($line -match '^feat') { $feat += "- $line" }
-            elseif ($line -match '^fix') { $fix += "- $line" }
-            elseif ($line -match '^docs|^chore\(readme\)') { $docs += "- $line" }
-            elseif ($line.Trim()) { $other += "- $line" }
-          }
-
-          $seenContribs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-          $contributors = @()
-          foreach ($raw in $contribRaw) {
-            $entry = $raw.Trim()
-            if (-not $entry -or $entry -match '\[bot\]|noreply@anthropic\.com|noreply@openai\.com') { continue }
-            $handle = $null
-            if ($entry -match '(?:\d+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com') {
-              $handle = "@$($Matches[1])"
-            } elseif ($entry -match 'csr\.info\.in@gmail\.com|^CSR\|') {
-              $handle = "@TechyCSR"
-            } elseif ($entry -match 'ypranay56@gmail\.com|^Dev-On-Repeat\|') {
-              $handle = "@Dev-On-Repeat"
-            } elseif ($entry -match '^([^|<]+)') {
-              $name = $Matches[1].Trim()
-              if ($name -match '^[A-Za-z0-9][A-Za-z0-9-]*$') { $handle = "@$name" }
-              elseif ($name) { $handle = $name }
-            }
-            if ($handle -and $seenContribs.Add($handle)) {
-              $contributors += $handle
-            }
-          }
-
-          $lines = @(
-            "## OpenCluely $env:GITHUB_REF_NAME (Windows x64)"
-            ""
-            "**Native Tauri v2 + Rust + Svelte 5 NSIS installer.**"
-            ""
-            "### Installer"
-            "- ``$env:EXE_NAME``"
-            "- Verify: ``Get-FileHash .\$env:EXE_NAME -Algorithm SHA256``"
-            ""
-          )
-          if ($feat) { $lines += @("### Features") + $feat + @("") }
-          if ($fix) { $lines += @("### Fixes") + $fix + @("") }
-          if ($docs) { $lines += @("### Docs") + $docs + @("") }
-          if ($other) { $lines += @("### Other") + $other + @("") }
-          if ($contributors) {
-            $lines += @("### Contributors") + ($contributors | ForEach-Object { "- $_" }) + @("")
-          }
-
-          [System.IO.File]::WriteAllText("$PWD/RELEASE_NOTES.md", ($lines -join "`n"), [System.Text.UTF8Encoding]::new($false))
-
-          $sigFile = "$env:STAGING/$env:EXE_NAME.sig"
-          if (Test-Path $sigFile) {
-            $sig = (Get-Content $sigFile -Raw).Trim()
-            $manifest = @{
-              version   = $env:VERSION
-              notes     = ($lines -join "`n")
-              pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-              platforms = @{
-                "windows-x86_64" = @{
-                  signature = $sig
-                  url       = "https://github.com/TechyCSR/OpenCluely/releases/download/$env:GITHUB_REF_NAME/$env:EXE_NAME"
-                }
+          $exe = "Rustcluely_$($env:VERSION)_x64-setup.exe"
+          $sigPath = "src-tauri/target/release/bundle/nsis/$exe.sig"
+          $signature = (Get-Content -LiteralPath $sigPath -Raw).Trim()
+          if (!$signature) { throw 'Expected a signed NSIS installer.' }
+          Copy-Item -LiteralPath $sigPath -Destination release-artifacts
+          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $manifest = @{
+            version = $env:VERSION
+            notes = "Release notes at $repo/releases/tag/$env:GITHUB_REF_NAME"
+            pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = @{
+              'windows-x86_64' = @{
+                signature = $signature
+                url = "$repo/releases/download/$env:GITHUB_REF_NAME/$exe"
               }
-            } | ConvertTo-Json -Depth 4
-            [System.IO.File]::WriteAllText("$PWD/$env:STAGING/latest.json", $manifest, [System.Text.UTF8Encoding]::new($false))
-          }
+            }
+          } | ConvertTo-Json -Depth 4
+          $manifest | Set-Content -LiteralPath release-artifacts/latest.json -Encoding utf8NoBOM
 
-      # ---------- Upload build artifact (always) ----------
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: opencluely-v2-windows-x64
-          path: ${{ env.STAGING }}/*
+          name: rustcluely-windows-x64
+          path: release-artifacts/*.*
+          if-no-files-found: error
           retention-days: 30
 
-      # ---------- Publish GitHub Release (tag push only, unless dry_run) ----------
-      - name: Publish GitHub Release
+      - name: Publish GitHub release
         if: github.ref_type == 'tag' && !inputs.dry_run
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: 'OpenCluely ${{ github.ref_name }} (Windows x64)'
-          body_path: RELEASE_NOTES.md
-          draft: false
+          name: 'Rustcluely ${{ github.ref_name }} (Windows x64)'
+          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          files: |
-            ${{ env.STAGING }}/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          body: |
+            Run the setup executable or extract the portable ZIP and launch `rustcluely.exe`.
+            Check the downloaded file with `Get-FileHash -Algorithm SHA256` and compare the result with `SHA256SUMS.txt`.
+          files: release-artifacts/*.*
+          fail_on_unmatched_files: true

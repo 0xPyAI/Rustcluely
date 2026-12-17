@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const INTERACTIVE_TAGS = new Set([
@@ -69,6 +69,7 @@ export function isInteractiveDragTarget(
 
 /** Starts native overlay dragging without stealing OS foreground focus on Windows. */
 export async function startNativeWindowDrag(): Promise<void> {
+  if (!isTauri()) return;
   try {
     await invoke('begin_window_drag');
   } catch {

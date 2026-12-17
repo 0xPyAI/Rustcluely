@@ -51,6 +51,7 @@ pub struct AppState {
     pub active_download: AtomicBool,
     pub panic_generation: AtomicU64,
     pub updater: UpdaterRuntime,
+    pub voice_shortcut: Option<&'static str>,
     #[cfg(target_os = "windows")]
     pub typer: WindowsKeyTyper,
 }
@@ -76,6 +77,7 @@ pub struct GitHubRepoStats {
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrapPayload {
     pub os: &'static str,
+    pub voice_shortcut: Option<&'static str>,
     pub settings: AppSettings,
     pub stealth: StealthStatus,
     pub visibility: HudVisibilitySnapshot,
@@ -121,6 +123,7 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         });
     AppBootstrapPayload {
         os: std::env::consts::OS,
+        voice_shortcut: state.voice_shortcut,
         settings,
         stealth,
         visibility: state.coordinator.snapshot(),
@@ -136,29 +139,33 @@ fn get_app_state(_app: AppHandle, state: State<AppState>) -> AppBootstrapPayload
 }
 
 const GITHUB_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-const GITHUB_REPO_API: &str = "https://api.github.com/repos/TechyCSR/OpenCluely";
-const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/TechyCSR/OpenCluely/releases?per_page=100";
 
+/// Only release builds opt into GitHub metadata. A local build has no remote repository.
 #[tauri::command]
-async fn get_github_repo_stats(state: State<'_, AppState>) -> Result<GitHubRepoStats, String> {
+async fn get_github_repo_stats(
+    state: State<'_, AppState>,
+) -> Result<Option<GitHubRepoStats>, String> {
+    let Some(repository) = option_env!("RUSTCLUELY_REPOSITORY").filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let repo_api = format!("https://api.github.com/repos/{repository}");
     if let Ok(cache) = state.github_stats_cache.lock()
         && let Some((fetched_at, ref cached)) = *cache
         && fetched_at.elapsed() < GITHUB_STATS_TTL
     {
-        return Ok(cached.clone());
+        return Ok(Some(cached.clone()));
     }
 
     let client = state.pipeline.http_client.clone();
     let repo_req = client
-        .get(GITHUB_REPO_API)
-        .header("User-Agent", "OpenCluely-App")
+        .get(&repo_api)
+        .header("User-Agent", "Rustcluely-App")
         .header("Accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(6))
         .send();
     let releases_req = client
-        .get(GITHUB_RELEASES_API)
-        .header("User-Agent", "OpenCluely-App")
+        .get(format!("{repo_api}/releases?per_page=100"))
+        .header("User-Agent", "Rustcluely-App")
         .header("Accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(6))
         .send();
@@ -196,12 +203,12 @@ async fn get_github_repo_stats(state: State<'_, AppState>) -> Result<GitHubRepoS
         stars,
         downloads,
         forks,
-        repo_url: "https://github.com/TechyCSR/OpenCluely".to_string(),
+        repo_url: format!("https://github.com/{repository}"),
     };
     if let Ok(mut cache) = state.github_stats_cache.lock() {
         *cache = Some((std::time::Instant::now(), stats.clone()));
     }
-    Ok(stats)
+    Ok(Some(stats))
 }
 
 #[tauri::command]
@@ -1492,7 +1499,7 @@ fn handle_typer_result(app: &AppHandle, err: String, fallback_text: &str) -> Res
     if err.contains("Administrator") {
         let _ = app.clipboard().write_text(fallback_text);
         return Err(
-            "Target window is running as Administrator (Windows UIPI blocks typing from standard apps). Snippet copied to clipboard: press Ctrl+V to paste, or run @OpenCluely V2 as Administrator."
+            "Target window is running as Administrator (Windows UIPI blocks typing from standard apps). Snippet copied to clipboard: press Ctrl+V to paste, or run Rustcluely as Administrator."
                 .to_string(),
         );
     }
@@ -1667,6 +1674,31 @@ fn cancel_app_update(app: AppHandle, state: State<AppState>) -> AppUpdateState {
     state.updater.cancel_download(&app)
 }
 
+// A graphics or recording utility may already own Alt+R. Only register one
+// combination, and tell every window which shortcut Windows actually granted.
+fn choose_voice_shortcut(mut register: impl FnMut(&'static str) -> bool) -> Option<&'static str> {
+    ["Alt+R", "Alt+Shift+M"]
+        .into_iter()
+        .find(|key| register(key))
+}
+
+fn register_voice_shortcut(app: &AppHandle) -> Option<&'static str> {
+    let selected = choose_voice_shortcut(|key| {
+        app.global_shortcut()
+            .on_shortcut(key, |handle, _, event| {
+                if event.state == ShortcutState::Pressed {
+                    let _ = handle.emit("hud:shortcut-mic", ());
+                }
+            })
+            .is_ok()
+    });
+    match selected {
+        Some(shortcut) => info!(shortcut, "registered voice shortcut"),
+        None => warn!("voice shortcuts unavailable, use the microphone button"),
+    }
+    selected
+}
+
 fn register_global_shortcuts(app: &AppHandle) {
     let gs = app.global_shortcut();
     let specs: &[(&str, &str)] = &[
@@ -1675,7 +1707,6 @@ fn register_global_shortcuts(app: &AppHandle) {
         ("Alt+A", "click_through"),
         ("CommandOrControl+Shift+S", "snap"),
         ("CommandOrControl+Shift+A", "snip"),
-        ("Alt+R", "mic_toggle"),
         ("CommandOrControl+Shift+C", "chat_focus"),
         ("CommandOrControl+Comma", "settings"),
     ];
@@ -1733,9 +1764,6 @@ fn register_global_shortcuts(app: &AppHandle) {
                         let _ = app_handle.emit("hud:shortcut-snip", ());
                     }
                 }
-                "mic_toggle" => {
-                    let _ = app_handle.emit("hud:shortcut-mic", ());
-                }
                 "chat_focus" => {
                     let gap = state.settings.lock().map(|s| s.window_gap_px).unwrap_or(10);
                     let _ = state.coordinator.open_answer_deck(app_handle, gap);
@@ -1759,7 +1787,7 @@ fn register_global_shortcuts(app: &AppHandle) {
 
 pub fn run() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "opencluely=info".into());
+        .unwrap_or_else(|_| "rustcluely=info".into());
     tracing_subscriber::registry()
         .with(env_filter)
         .with(tracing_subscriber::fmt::layer())
@@ -1787,16 +1815,21 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // The signing configuration exists only in builds prepared by this project's publisher.
+            let updates_enabled = app.config().plugins.0.contains_key("updater");
+            if updates_enabled {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             let loaded = load_settings(app.handle());
             let profile = load_profile(app.handle());
             let chats = load_chats(app.handle());
             let local_data = app
                 .path()
                 .app_local_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("OpenCluely"));
-            logger::init_log_file(local_data.join("logs").join("opencluely.log"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("Rustcluely"));
+            logger::init_log_file(local_data.join("logs").join("rustcluely.log"));
             let models_dir = local_data.join("models");
 
             let coordinator = WindowCoordinator::default();
@@ -1816,7 +1849,8 @@ pub fn run() {
                 download_control: DownloadControl::default(),
                 active_download: AtomicBool::new(false),
                 panic_generation: AtomicU64::new(0),
-                updater: UpdaterRuntime::new(env!("CARGO_PKG_VERSION")),
+                updater: UpdaterRuntime::new(env!("CARGO_PKG_VERSION"), updates_enabled),
+                voice_shortcut: register_voice_shortcut(app.handle()),
                 #[cfg(target_os = "windows")]
                 typer: WindowsKeyTyper::default(),
             });
@@ -1829,8 +1863,10 @@ pub fn run() {
                 st.coordinator
                     .ensure_startup_surfaces(&startup_handle, &current);
 
-                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                let _ = st.updater.check_for_update(&startup_handle, true).await;
+                if updates_enabled {
+                    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                    let _ = st.updater.check_for_update(&startup_handle, true).await;
+                }
             });
             let whisper_idle = Arc::clone(&app.state::<AppState>().pipeline.whisper);
             let nemotron_idle = Arc::clone(&app.state::<AppState>().pipeline.nemotron);
@@ -1844,7 +1880,7 @@ pub fn run() {
                     nemotron_idle.unload_if_idle();
                 }
             });
-            info!("@OpenCluely V2 HUD & Native Core active");
+            info!("Rustcluely HUD & Native Core active");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1923,12 +1959,30 @@ pub fn run() {
             cancel_app_update
         ])
         .run(tauri::generate_context!())
-        .expect("error while running OpenCluely");
+        .expect("error while running Rustcluely");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_shortcut_uses_one_available_combination_or_the_toolbar() {
+        let mut attempts = Vec::new();
+        assert_eq!(
+            choose_voice_shortcut(|key| {
+                attempts.push(key);
+                true
+            }),
+            Some("Alt+R")
+        );
+        assert_eq!(attempts, ["Alt+R"]);
+        assert_eq!(
+            choose_voice_shortcut(|key| key != "Alt+R"),
+            Some("Alt+Shift+M")
+        );
+        assert_eq!(choose_voice_shortcut(|_| false), None);
+    }
 
     #[test]
     fn links_must_be_web_links() {
@@ -1954,9 +2008,9 @@ mod tests {
     #[test]
     fn web_links_keep_query_parameters_and_shell_metacharacters_intact() {
         assert_eq!(
-            checked_web_url("  https://github.com/TechyCSR/OpenCluely/issues?q=is%3Aopen&page=2 ")
+            checked_web_url("  https://github.com/0xPyAI/Rustcluely/issues?q=is%3Aopen&page=2 ")
                 .as_deref(),
-            Ok("https://github.com/TechyCSR/OpenCluely/issues?q=is%3Aopen&page=2")
+            Ok("https://github.com/0xPyAI/Rustcluely/issues?q=is%3Aopen&page=2")
         );
         assert_eq!(
             checked_web_url("https://example.com/?a=1&calc").as_deref(),

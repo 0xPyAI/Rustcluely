@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn files_complete_needs_every_file_with_its_exact_size() {
-        let dir = std::env::temp_dir().join(format!("opencluely-nemotron-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustcluely-nemotron-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let files = [
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn notice_has_the_nvidia_attribution_and_the_license_link() {
         let dir =
-            std::env::temp_dir().join(format!("opencluely-nemotron-notice-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustcluely-nemotron-notice-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         write_notice(&dir).unwrap();

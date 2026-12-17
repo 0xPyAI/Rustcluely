@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpenCluely",
-  "version": "2.0.7",
-  "identifier": "dev.opencluely.app",
+  "productName": "Rustcluely",
+  "version": "1.0.0",
+  "identifier": "io.github.0xpyai.rustcluely",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "pill",
-        "title": "Terminal",
+        "title": "Rustcluely",
         "url": "index.html",
         "width": 560,
         "height": 48,
@@ -29,7 +29,7 @@
       },
       {
         "label": "answer",
-        "title": "Output",
+        "title": "Rustcluely · Answers",
         "url": "index.html#answer",
         "width": 760,
         "height": 480,
@@ -46,7 +46,7 @@
       },
       {
         "label": "snipper",
-        "title": "Capture",
+        "title": "Rustcluely · Capture",
         "url": "index.html#snipper",
         "width": 800,
         "height": 600,
@@ -61,7 +61,7 @@
       },
       {
         "label": "settings",
-        "title": "Preferences",
+        "title": "Rustcluely · Preferences",
         "url": "index.html#settings",
         "width": 720,
         "height": 560,
@@ -77,7 +77,7 @@
       },
       {
         "label": "onboarding",
-        "title": "Setup",
+        "title": "Rustcluely · Setup",
         "url": "index.html#onboarding",
         "width": 620,
         "height": 560,
@@ -99,9 +99,12 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "createUpdaterArtifacts": true,
-    "publisher": "TechyCSR",
-    "copyright": "MIT License - TechyCSR",
+    "createUpdaterArtifacts": false,
+    "publisher": "0xPyAI",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Desktop AI assistant for code, screen text and voice",
+    "copyright": "Copyright © 2026 0xPyAI and contributors",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -116,15 +119,6 @@
         "installMode": "currentUser",
         "installerHooks": "windows/hooks.nsh"
       }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENCNkRGQjgxRDNGQ0M3QTQKUldTa3gvelRnZnR0eXhyQ0hmYlpvMUVYYmZiS3J2ZXB5Tjk5WHEvYVhtZFcxTWNvczN4STBycy8K",
-      "endpoints": [
-        "https://server.opencluely.techycsr.dev/api/updater/{{target}}/{{arch}}/{{current_version}}",
-        "https://github.com/TechyCSR/OpenCluely/releases/latest/download/latest.json"
-      ]
     }
   }
 }

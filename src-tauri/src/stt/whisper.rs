@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn unload_is_safe_and_non_blocking_when_idle_or_locked() {
-        let dir = std::env::temp_dir().join("opencluely-whisper-unload-test");
+        let dir = std::env::temp_dir().join("rustcluely-whisper-unload-test");
         let engine = WhisperEngine::new(dir.clone());
         engine.unload_if_idle();
         engine.unload();
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn model_list_has_nemotron_as_a_folder_with_its_note() {
         let dir =
-            std::env::temp_dir().join(format!("opencluely-model-list-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustcluely-model-list-{}", std::process::id()));
         let engine = WhisperEngine::new(dir.clone());
         let models = engine.list_models();
         assert_eq!(models.len(), 4);

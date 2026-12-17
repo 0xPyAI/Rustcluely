@@ -18,12 +18,8 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           issue-message: |
-            Thanks for opening your first issue on **OpenCluely**!
-            Please include your OpenCluely version, Windows build, and steps to reproduce (or screenshots/logs if relevant) so we can look into it quickly.
-            For security issues, please follow [SECURITY.md](SECURITY.md) instead of posting details publicly.
+            Thanks for helping improve Rustcluely. Include the Windows and app versions and a short way to reproduce the issue. Redact private data and keys before sharing logs.
+            Please follow the project's `SECURITY.md` to report a vulnerability privately.
           pr-message: |
-            Thanks for opening your first pull request on **OpenCluely**!
-            Quick checklist while we review:
-            - Keep each PR focused on **one bug or one feature** (see [CONTRIBUTING.md](CONTRIBUTING.md)).
-            - Preserve existing global hotkeys, zero-telemetry guarantees, and screen-share stealth (`WS_EX_NOACTIVATE` / `WDA_EXCLUDEFROMCAPTURE`).
-            - Ensure `npm run check`, `npm test`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked` pass.
+            Thanks for contributing to Rustcluely. Include the problem, your change and the checks you ran. For changes to a window, add an example with fictional data.
+            See `CONTRIBUTING.md` for the Windows build and test commands.

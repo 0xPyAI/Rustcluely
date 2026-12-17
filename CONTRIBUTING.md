@@ -1,58 +1,49 @@
-# Contributing to OpenCluely V2
+# Contributing to Rustcluely
 
-Thanks for wanting to make OpenCluely better. Whether you're squashing a tiny bug or tuning the UX, keeping PRs clean makes everyone's life way easier.
+Start with the Windows toolchain in `README.md`. Work on a branch based on `main`. Describe the behavior you want to change, how to reproduce it and the checks you ran.
 
-## The Golden Rules (Read Before Coding)
+## Project layout
 
-1. **One thing per PR.** Fix one bug or add one focused feature at a time. Huge multi-feature mega-PRs are hard to review and usually get sent back to split up.
-2. **Respect existing hotkeys & defaults.** Don't remap global shortcuts (like Panic `Ctrl+Alt+Q`, Hide `Ctrl+Shift+V`, or `Ctrl+Shift+Q` browser quit conflicts) or drop in heavy UI bloat without opening an issue to discuss first.
-3. **Zero telemetry & stealth first.** OpenCluely never phones home silently, steals focus (`WS_EX_NOACTIVATE`), or leaks overlays onto screen shares (`WDA_EXCLUDEFROMCAPTURE`). Any UI change must stay screen-share invisible and non-activating unless explicitly meant to unlock input.
-4. **Keep tests green.** New behavior or bug fixes should ship with unit/UI tests that prove the fix works.
+- `src/windows` contains the toolbar, setup, preferences, screen selection and answer windows.
+- `src/lib` contains shared frontend logic and tests. `src/stores` connects Svelte to Tauri commands and events.
+- `src-tauri/src` contains Windows integration, model routing, audio, OCR, speech recognition, settings, chat storage and the optional updater.
+- `scripts` contains build helpers and runtime verification. The CPU settings shared by Windows builds live in `src-tauri/.cargo/config.toml`.
 
----
+## Run and test
 
-## Local Dev Setup (Windows 10/11 x64)
-
-Make sure you have:
-- **Node.js 22+** and **npm**
-- **Rust (`stable-x86_64-pc-windows-msvc`)**
-- **Visual Studio 2022 Build Tools** (`Desktop development with C++`, Windows SDK, CMake, Ninja)
-- **LLVM (`libclang.dll`)** for `whisper-rs-sys` (`$env:LIBCLANG_PATH` pointing to the folder with `libclang.dll`)
+Run the following from the repository root.
 
 ```powershell
-git clone https://github.com/TechyCSR/OpenCluely.git
-cd OpenCluely
 npm ci
-npm run tauri dev
-```
-
-To build the installer, or to use the Nemotron offline voice model in a debug build, first run
-`npm run fetch:sherpa-onnx`. It puts the sherpa-onnx runtime DLLs and their license texts into `src-tauri/sherpa-onnx`.
-
----
-
-## Checks to Run Before Opening a PR
-
-Run these locally before pushing (CI checks all of them):
-
-```powershell
-# Frontend typecheck, Vitest unit tests, and production bundle
 npm run check
 npm test
 npm run build
-
-# Rust formatting, strict Clippy, and unit tests
-cd src-tauri
-cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test --locked
+npm run desktop:check
 ```
 
----
+`desktop:check` runs rustfmt, Clippy with warnings treated as errors, and the Rust tests with the locked dependencies. Run `npm run desktop:dev` to try native windows, hotkeys and file drops. The Vite preview can show the interface without Windows integration.
 
-## PR Workflow
+For changes to the speech runtime, run `npm run fetch:sherpa-onnx`. The optional Nemotron integration test uses the directory in `NEMOTRON_MODEL_DIR`, including the model's sample WAV. Run `npm run desktop:check -- real_model_gives_the_same_text -- --ignored` to select that test. The separate Gemini Live integration test sends audio to Google and requires explicit test credentials and a suitable sample. Routine checks use simulated responses.
 
-1. Branch off the latest `main` (`git checkout -b fix/your-topic`).
-2. Keep commits clear and focused (`fix(...)`, `feat(...)`, `docs(...)`).
-3. Fill out the PR template honestly: link the issue if there is one and explain *what* broke and *how* you tested it.
-4. Maintainer (`@TechyCSR`) will review, approve CI if needed, and merge cleanly.
+Check changed windows at their sizes in `src-tauri/tauri.conf.json`. Use fictional content for screenshots and fixtures. Describe changes to data storage, network requests, keyboard shortcuts or hardware requirements in your pull request.
+
+## Prepare a Windows release
+
+1. Set the same version in the npm and Cargo manifests and lockfiles and in `src-tauri/tauri.conf.json`. The frontend suite checks for drift.
+2. Run `npm run desktop:build` and `npm run desktop:package`. Test the installer and portable archive on Windows. Keep build output and signing files out of Git.
+3. In a published repository, the release workflow validates a tag of the form `v<version>`. A manual run defaults to a dry run. A tag push publishes to the repository that runs the workflow.
+
+### Optional signed updates
+
+Local builds ship with automatic updates disabled. To opt in, configure all of the following for the publisher's own repository.
+
+| Value | Source |
+| --- | --- |
+| `RUSTCLUELY_REPOSITORY` | The workflow uses the current GitHub `owner/repository` pair |
+| `TAURI_SIGNING_PUBLIC_KEY` | Repository variable containing the Tauri updater public key |
+| `TAURI_SIGNING_PRIVATE_KEY` | Repository secret containing the matching private key |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Repository secret for an encrypted signing key |
+
+The build embeds the public key and constructs the update URL for this repository. The workflow attaches the installer signature and `latest.json` for a signed tag. The update signature is separate from Windows Authenticode signing. Keep the private key in a protected backup and use the same signing identity for future releases.
+
+Providing a repository name also enables GitHub star and download statistics. Omit it for builds without GitHub integration.

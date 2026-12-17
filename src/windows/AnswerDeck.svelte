@@ -1,4 +1,7 @@
 <script lang="ts">
+  import 'katex/dist/katex.min.css';
+  import logo from '../assets/rustcluely.svg';
+  import ProjectByline from '../components/ProjectByline.svelte';
   import { untrack } from 'svelte';
   import {
     AlertCircle,
@@ -18,7 +21,6 @@
     Play,
     Plus,
     Settings,
-    Sparkles,
     Square,
     Trash2,
     X,
@@ -31,6 +33,7 @@
 
   interface Props {
     settings: AppSettings;
+    voiceShortcut?: string | null;
     sessions?: ChatSession[];
     activeSessionId?: string;
     entries: AnswerEntry[];
@@ -67,6 +70,7 @@
 
   let {
     settings,
+    voiceShortcut = 'Alt+R',
     sessions = [],
     activeSessionId = '',
     entries,
@@ -320,7 +324,7 @@
     >
       <div class="flex items-center gap-2 min-w-0">
         <GripHorizontal class="w-3.5 h-3.5 text-slate-500 shrink-0 pointer-events-none" />
-        <Sparkles class="w-3.5 h-3.5 text-emerald-400 shrink-0 pointer-events-none" />
+        <img src={logo} alt="Rustcluely" draggable="false" class="size-5 shrink-0 pointer-events-none" />
 
         <div class="flex items-center gap-0.5 rounded-md border border-white/10 bg-black/30 px-1 py-0.5 shrink-0">
           <button
@@ -604,9 +608,10 @@
       >
         {#if renderedEntries.length === 0}
           <div class="h-full flex flex-col items-center justify-center text-center gap-2 text-slate-400">
-            <p class="text-xs font-medium text-slate-300">{activeChat?.title ?? 'Chat'} Ready</p>
-            <p class="text-[11px] max-w-sm text-slate-400 leading-relaxed">
-              Saved chats stay stored until you delete them. Switch chats anytime with <span class="font-mono text-slate-200">&lt; &gt;</span>. Whatever chat is open receives your Screen, Snip, Voice, Drop, and Follow-up questions.
+            <img src={logo} alt="" draggable="false" class="size-11 mb-1" />
+            <h2 class="text-sm font-semibold text-slate-200">Ask Rustcluely</h2>
+            <p class="text-xs max-w-xs text-slate-400 leading-relaxed">
+              Type a question, drop a file or press <kbd class="font-mono text-orange-200">Ctrl+Shift+A</kbd> to select part of your screen.
             </p>
           </div>
         {:else}
@@ -781,9 +786,8 @@
               : 'text-slate-400 hover:bg-white/10 hover:text-slate-200 cursor-pointer'}"
           title={!listening && voiceBlockedReason
             ? voiceBlockedReason
-            : listening
-              ? 'Stop voice listening (Alt+R)'
-              : 'Voice input into chat (Alt+R)'}
+            : (listening ? 'Stop voice listening' : 'Voice input into chat') +
+              (voiceShortcut ? ' (' + voiceShortcut + ')' : '')}
         >
           {#if listening}
             <Mic class="w-3.5 h-3.5 text-cyan-300" />
@@ -800,10 +804,12 @@
           onfocus={() => onInputFocusChange(true)}
           onblur={() => onInputFocusChange(false)}
           placeholder={aiBlockedReason
-            ? 'AI API key not set. Configure in Settings...'
+            ? 'Choose an AI provider in Preferences.'
             : listening
-              ? 'Listening... speak or type follow-up in this session...'
-              : 'Ask follow-up in same session (text or mic)...'}
+              ? 'Listening… Speak or type your question.'
+              : renderedEntries.length
+                ? 'Ask a follow-up…'
+                : 'Ask a question…'}
           class="flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 outline-none select-text"
         />
 
@@ -823,22 +829,7 @@
 
       <div class="flex items-center justify-between px-1 text-[10px] text-slate-500">
         <span>Active mode: <span class="text-slate-400 font-mono">{settings.activeSkill}</span></span>
-        <div class="flex items-center gap-2.5">
-          <button
-            type="button"
-            onclick={() => onOpenUrl?.('https://techycsr.dev')}
-            class="hover:text-emerald-300 transition-colors cursor-pointer"
-          >
-            @TechyCSR
-          </button>
-          <button
-            type="button"
-            onclick={() => onOpenUrl?.('https://x.com/OpenCluely')}
-            class="hover:text-emerald-300 transition-colors cursor-pointer"
-          >
-            X @OpenCluely
-          </button>
-        </div>
+        <ProjectByline {onOpenUrl} />
       </div>
     </div>
   </div>

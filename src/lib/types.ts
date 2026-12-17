@@ -222,6 +222,7 @@ export interface TyperStatusPayload {
 }
 
 export type AppUpdateStatus =
+  | 'disabled'
   | 'idle'
   | 'checking'
   | 'available'

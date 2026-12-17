@@ -5,7 +5,7 @@ use windows::Win32::Security::Credentials::{
 };
 use windows::core::{HSTRING, PWSTR};
 
-const CREDENTIAL_PREFIX: &str = "OpenCluely:BYOK:";
+const CREDENTIAL_PREFIX: &str = "Rustcluely:BYOK:";
 
 fn target_name(provider: &str) -> String {
     format!(
@@ -23,7 +23,7 @@ pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
 
     let target = HSTRING::from(target_name(provider));
     let mut secret_bytes = trimmed.as_bytes().to_vec();
-    let user = HSTRING::from("opencluely-local-user");
+    let user = HSTRING::from("rustcluely-local-user");
 
     let cred = CREDENTIALW {
         Flags: Default::default(),
@@ -99,6 +99,12 @@ pub fn redact_sensitive_tokens(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_scoped_to_rustcluely() {
+        assert_eq!(target_name(" Gemini "), "Rustcluely:BYOK:gemini");
+        assert_ne!(target_name("gemini"), target_name("groq"));
+    }
 
     #[test]
     fn redact_sensitive_tokens_masks_provider_secrets() {

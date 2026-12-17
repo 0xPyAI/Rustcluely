@@ -1,5 +1,5 @@
 name: Feature Request
-description: Pitch an idea or improvement for OpenCluely V2
+description: Pitch an idea or improvement for Rustcluely
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -14,11 +14,11 @@ body:
     id: proposal
     attributes:
       label: What should it do?
-      description: Describe how you picture it working in the HUD / Settings.
+      description: Describe how you picture it working in the toolbar or Preferences.
     validations:
       required: true
   - type: textarea
     id: context
     attributes:
       label: Extra context (Optional)
-      description: Mockups, links, or notes on shortcuts / stealth compatibility.
+      description: Include relevant shortcuts or a sketch with sample data.

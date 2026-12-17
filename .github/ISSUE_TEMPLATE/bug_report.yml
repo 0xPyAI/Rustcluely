@@ -1,18 +1,18 @@
 name: Bug Report
-description: Report something broken, crashing, or behaving weirdly in OpenCluely V2
+description: Report a crash or unexpected behavior in Rustcluely
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Help us fix this fast! Check **Preferences -> Guide & Logs** for sanitized error messages before posting.
+        For security reports, follow `SECURITY.md`. Remove secrets, private conversations and identifying details before sharing logs or screenshots.
   - type: input
     id: version
     attributes:
-      label: OpenCluely Version
-      description: Found in Preferences -> About (e.g. v2.0.4)
-      placeholder: v2.0.4
+      label: Rustcluely Version
+      description: Found in Preferences -> About (e.g. v1.0.0)
+      placeholder: v1.0.0
     validations:
       required: true
   - type: input
@@ -34,7 +34,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Open OpenCluely and set provider to...
+        1. Open Rustcluely and set provider to...
         2. Press Ctrl+Shift+S...
         3. See error...
     validations:
@@ -48,5 +48,5 @@ body:
     id: logs
     attributes:
       label: Logs / Screenshots (Optional)
-      description: Paste relevant lines from Preferences -> Guide & Logs (keys are automatically redacted, but still double-check before posting).
+      description: Use only relevant, redacted lines from Preferences → Guide & Logs.
       render: text

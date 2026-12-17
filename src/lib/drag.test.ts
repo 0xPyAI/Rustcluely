@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import { handleDragRegionMouseDown, isInteractiveDragTarget } from './drag';
+import { handleDragRegionMouseDown, isInteractiveDragTarget, startNativeWindowDrag } from './drag';
+
+it('allows browser previews without a native window bridge', async () => {
+  await expect(startNativeWindowDrag()).resolves.toBeUndefined();
+});
 
 describe('isInteractiveDragTarget', () => {
   it('blocks dragging for buttons, SVG icons inside buttons, inputs, and data-no-drag subtrees', () => {
@@ -28,7 +32,7 @@ describe('isInteractiveDragTarget', () => {
     const header = document.createElement('div');
     const gripSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     const title = document.createElement('span');
-    title.textContent = 'OpenCluely Deck';
+    title.textContent = 'Rustcluely Deck';
     header.append(gripSvg, title);
 
     expect(isInteractiveDragTarget(header, header)).toBe(false);

@@ -23,3 +23,8 @@ src-tauri/sherpa-onnx/
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Local builds and signing files
+release-artifacts/
+*.key.pub
+*.sig

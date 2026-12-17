@@ -1,27 +1,9 @@
-# Security Policy
+# Reporting a Rustcluely vulnerability
 
-OpenCluely handles local screen captures, microphone/loopback audio, **Windows Credential Manager** API keys, and signed app updates, so security and user privacy are non-negotiable.
+Please keep vulnerability details, private recordings and credentials out of public issues.
 
-## Supported Versions
+If the repository has private vulnerability reporting enabled, use **Security → Report a vulnerability**. Otherwise, request a private channel from the maintainer, **0xPyAI** at <https://github.com/0xPyAI>. A public request for contact should omit the technical details.
 
-| Version | Supported | Notes |
-| :--- | :--- | :--- |
-| **`2.0.x` (Latest on `main`)** | ✅ Yes | Active security fixes + signed auto-updates (`v2.0.4+`) |
-| `<= 2.0.3` / `v1` (`v1` branch) | ❌ No | Please upgrade to the latest release |
+In your private report include the Rustcluely version, Windows build, affected feature, impact and a minimal example using synthetic data. Indicate whether you used a local model, a cloud service or a custom endpoint.
 
----
-
-## Reporting a Vulnerability (Please Don't Drop It in Public Issues)
-
-If you find a security bug, such as:
-- HTML/Markdown XSS or UI injection inside the Answer Deck
-- API key leakage in logs, requests, or settings files
-- Auto-updater signature bypass (`Minisign` / `server.opencluely.techycsr.dev`)
-- Screen-capture / stealth leaks or privilege issues
-
-**Report it privately:**
-1. **Preferred:** Open a private report via GitHub Security Advisories:
-   [Report a Vulnerability](https://github.com/TechyCSR/OpenCluely/security/advisories/new)
-2. **Or email directly:** `csr.info.in@gmail.com` with clear repro steps, affected version, and proof of concept.
-
-We'll acknowledge reports within a few days, validate the root cause, ship a patch + release cleanly, and credit you if you want!
+Before sharing logs, remove API keys, endpoint credentials, profile data, prompt text, audio and screenshots of unrelated applications. If a real key was exposed, revoke it with the provider and replace the saved key in Preferences.

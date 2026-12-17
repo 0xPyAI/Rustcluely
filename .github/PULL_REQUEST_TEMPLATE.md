@@ -1,15 +1,12 @@
-## What does this PR do?
+## What changed in Rustcluely?
 
-<!-- Quick 1–2 sentence summary of the bug fixed or feature added -->
+<!-- What problem does this address? Link the related issue if there is one. -->
 
-## Related Issue
+## How did you test it?
 
-<!-- Link any issue (e.g. Fixes #123), or write N/A -->
+- [ ] Ran `npm run check`, `npm test` and `npm run build`
+- [ ] Ran `npm run desktop:check` for native changes
+- [ ] Covered the behavior with a test or documented how to reproduce it
+- [ ] Removed personal data and secrets from examples, screenshots and logs
 
-## Checklist
-
-- [ ] Focused on **one** bug or feature (no unrelated refactors or shortcut remaps)
-- [ ] Preserves screen-share invisibility (`WDA_EXCLUDEFROMCAPTURE`), non-focus mode, and local-first zero-telemetry behavior
-- [ ] Ran `npm run check`, `npm test`, and `npm run build` cleanly
-- [ ] Ran `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked` cleanly
-- [ ] Added or updated tests covering the change
+<!-- Mention changes to storage, network requests, keyboard shortcuts or supported hardware. -->

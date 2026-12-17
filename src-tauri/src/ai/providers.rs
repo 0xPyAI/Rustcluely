@@ -210,8 +210,8 @@ fn openai_chat_request(
     }
     if provider == LlmProviderId::Openrouter {
         builder = builder
-            .header("HTTP-Referer", "https://github.com/TechyCSR/OpenCluely")
-            .header("X-Title", "OpenCluely");
+            .header("HTTP-Referer", env!("CARGO_PKG_HOMEPAGE"))
+            .header("X-Title", "Rustcluely");
     }
     Ok(builder)
 }

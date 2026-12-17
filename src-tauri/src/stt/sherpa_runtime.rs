@@ -1,6 +1,6 @@
 //! The sherpa-onnx C API, loaded at run time.
 //!
-//! The exe does not import `sherpa-onnx-c-api.dll` or `onnxruntime.dll`, so OpenCluely starts
+//! The exe does not import `sherpa-onnx-c-api.dll` or `onnxruntime.dll`, so Rustcluely starts
 //! without them; only a sherpa-onnx speech model needs them. The first use loads both by full
 //! path from the folder that `runtime_dir` gives. `onnxruntime.dll` comes first, so that
 //! `sherpa-onnx-c-api.dll` binds to this copy and never to an older one of Windows (System32 can
@@ -19,7 +19,7 @@ pub const SHERPA_DLL: &str = "sherpa-onnx-c-api.dll";
 /// The sherpa-onnx version of the declarations in [`ffi`].
 pub const SHERPA_VERSION: &str = "2.0.4";
 /// Error when the runtime files are not in the exe folder.
-pub const RUNTIME_MISSING: &str = "sherpa-onnx runtime files are missing. Reinstall OpenCluely.";
+pub const RUNTIME_MISSING: &str = "sherpa-onnx runtime files are missing. Reinstall Rustcluely.";
 
 const SAMPLE_RATE: i32 = 16_000;
 /// Largest piece of audio for one call (1 minute), so the sample count always fits in an i32.
@@ -263,7 +263,7 @@ macro_rules! sherpa_function {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, ffi::$name>(f)
             }),
             None => Err(format!(
-                "sherpa-onnx runtime file `{SHERPA_DLL}` has no function `{}`. Reinstall OpenCluely.",
+                "sherpa-onnx runtime file `{SHERPA_DLL}` has no function `{}`. Reinstall Rustcluely.",
                 stringify!($name)
             )),
         }
@@ -277,8 +277,8 @@ fn check_version(found: Option<&str>) -> Result<(), String> {
     match found {
         Some(SHERPA_VERSION) => Ok(()),
         found => Err(format!(
-            "sherpa-onnx runtime file `{SHERPA_DLL}` has version {}, but OpenCluely needs \
-             {SHERPA_VERSION}. Reinstall OpenCluely.",
+            "sherpa-onnx runtime file `{SHERPA_DLL}` has version {}, but Rustcluely needs \
+             {SHERPA_VERSION}. Reinstall Rustcluely.",
             found.filter(|v| !v.is_empty()).unwrap_or("unknown")
         )),
     }
@@ -310,7 +310,7 @@ impl SherpaApi {
         {
             return Err(format!(
                 "Another onnxruntime.dll ({}) is already loaded, so sherpa-onnx cannot start. \
-                 Restart OpenCluely.",
+                 Restart Rustcluely.",
                 loaded.display()
             ));
         }
@@ -320,7 +320,7 @@ impl SherpaApi {
             unsafe { LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
                 .map_err(|e| {
                     format!(
-                        "sherpa-onnx runtime file `{}` could not be loaded ({e}). Reinstall OpenCluely.",
+                        "sherpa-onnx runtime file `{}` could not be loaded ({e}). Reinstall Rustcluely.",
                         path.display()
                     )
                 })
@@ -561,7 +561,7 @@ mod tests {
     use std::fs;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("opencluely-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustcluely-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -593,7 +593,7 @@ mod tests {
             err.contains("could not be loaded") || err.contains("already loaded"),
             "{err}"
         );
-        assert!(err.ends_with("OpenCluely."), "{err}");
+        assert!(err.ends_with("Rustcluely."), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -607,10 +607,10 @@ mod tests {
         ] {
             let err = check_version(found).unwrap_err();
             assert!(
-                err.contains(&format!("has version {shown}, but OpenCluely needs 2.0.4")),
+                err.contains(&format!("has version {shown}, but Rustcluely needs 2.0.4")),
                 "{err}"
             );
-            assert!(err.ends_with("Reinstall OpenCluely."), "{err}");
+            assert!(err.ends_with("Reinstall Rustcluely."), "{err}");
         }
     }
 }

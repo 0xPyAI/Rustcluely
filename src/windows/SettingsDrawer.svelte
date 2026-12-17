@@ -1,4 +1,6 @@
 <script lang="ts">
+  import logo from '../assets/rustcluely.svg';
+  import ProjectByline from '../components/ProjectByline.svelte';
   import { onDestroy, untrack } from 'svelte';
   import {
     BookOpen,
@@ -21,7 +23,7 @@
     Trash2,
     X,
   } from 'lucide-svelte';
-  import { version as packageVersion } from '../../package.json';
+  import { author, version as packageVersion } from '../../package.json';
   import DropdownMenu from '../components/DropdownMenu.svelte';
   import ModelPicker from '../components/ModelPicker.svelte';
   import { clonePlain } from '../lib/clone';
@@ -39,7 +41,7 @@
   import {
     BUILTIN_SKILLS,
     CODING_LANGUAGES,
-    GLOBAL_SHORTCUTS,
+    globalShortcuts,
     PROVIDER_PRESETS,
   } from '../lib/catalog';
   import type {
@@ -61,6 +63,7 @@
 
   interface Props {
     settings: AppSettings;
+    voiceShortcut?: string | null;
     stealth: StealthStatus;
     apiKeysConfigured: Record<string, boolean>;
     whisperModels: WhisperModelSpec[];
@@ -73,7 +76,7 @@
     fileDragActive?: boolean;
     dropFeedback?: string | null;
     onSave: (next: AppSettings) => void;
-    onSaveKey: (provider: string, key: string) => void;
+    onSaveKey: (provider: string, key: string) => void | Promise<void>;
     /** `advanced` is passed only for the Custom route: its Advanced values as the form shows them. */
     onVerifyKey?: (
       provider: LlmProviderId,
@@ -110,6 +113,7 @@
 
   let {
     settings,
+    voiceShortcut = 'Alt+R',
     stealth,
     apiKeysConfigured,
     whisperModels,
@@ -280,14 +284,21 @@
     }
   });
 
-  function saveKeyInput(provider: string, label: string) {
+  async function saveKeyInput(provider: string, label: string) {
     const raw = (keyInputs[provider] ?? '').trim();
     if (!raw) {
       keyStatusError = true;
       keyStatus = `Enter a valid ${label} key before clicking Save`;
       return;
     }
-    onSaveKey(provider, raw);
+    try {
+      await onSaveKey(provider, raw);
+    } catch (err) {
+      keyStatusError = true;
+      keyStatus = err instanceof Error ? err.message : String(err);
+      return;
+    }
+    if (keyInputs[provider]?.trim() !== raw) return;
     keyInputs[provider] = '';
     keyStatusError = false;
     keyStatus = `Saved ${label} key in Windows Credential Manager`;
@@ -310,8 +321,8 @@
           : await onVerifyKey(provider, typed, baseUrl);
       verified = true;
       if (typed) {
-        onSaveKey(provider, typed);
-        keyInputs[provider] = '';
+        await onSaveKey(provider, typed);
+        if (keyInputs[provider]?.trim() === typed) keyInputs[provider] = '';
       }
       keyStatusError = false;
       keyStatus = okMsg;
@@ -322,11 +333,14 @@
     try {
       const routeOk = await testRoute(provider, typed);
       if (!verified && routeOk && typed) {
-        onSaveKey(provider, typed);
-        keyInputs[provider] = '';
+        await onSaveKey(provider, typed);
+        if (keyInputs[provider]?.trim() === typed) keyInputs[provider] = '';
         keyStatusError = false;
         keyStatus = `${label} chat verified and key saved`;
       }
+    } catch (err) {
+      keyStatusError = true;
+      keyStatus = err instanceof Error ? err.message : String(err);
     } finally {
       verifyingProvider = null;
     }
@@ -391,22 +405,24 @@
       class="px-4 py-3 border-b border-white/10 bg-white/[0.03] flex items-center justify-between select-none cursor-grab active:cursor-grabbing shrink-0"
     >
       <div class="flex items-center gap-2 min-w-0">
-        <span class="h-2.5 w-2.5 rounded-full bg-emerald-400 shrink-0 pointer-events-none"></span>
+        <img src={logo} alt="Rustcluely" draggable="false" class="size-5 shrink-0 pointer-events-none" />
         <h1 class="text-xs font-semibold tracking-wide uppercase text-slate-200 pointer-events-none shrink-0">
           Preferences
         </h1>
         <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-slate-300 pointer-events-none shrink-0">
-          {stealth.captureExcluded ? 'Invisible on Share' : 'Visible on Share'}
+          {stealth.captureExcluded ? 'Capture filter on' : 'Capture filter off'}
         </span>
-        <button
-          type="button"
-          onclick={() => onOpenUrl?.(githubStats?.repoUrl ?? 'https://github.com/TechyCSR/OpenCluely')}
-          class="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 px-2 py-0.5 text-[10px] font-mono text-amber-200 transition-colors cursor-pointer shrink-0"
-          title="Star TechyCSR/OpenCluely on GitHub"
-        >
-          <Star class="w-3 h-3 text-amber-300 fill-amber-300" />
-          <span>{githubStats ? githubStats.stars.toLocaleString() : 'GitHub'}</span>
-        </button>
+        {#if githubStats}
+          <button
+            type="button"
+            onclick={() => onOpenUrl?.(githubStats.repoUrl)}
+            class="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 px-2 py-0.5 text-[10px] font-mono text-amber-200 transition-colors cursor-pointer shrink-0"
+            title="Open Rustcluely on GitHub"
+          >
+            <Star class="w-3 h-3 text-amber-300 fill-amber-300" />
+            <span>{githubStats.stars.toLocaleString()}</span>
+          </button>
+        {/if}
       </div>
 
       <div class="flex items-center gap-1.5">
@@ -438,7 +454,7 @@
           <span class="inline-flex items-center rounded-lg bg-emerald-500/15 border border-emerald-400/30 px-2 py-1 text-[10px] font-mono text-emerald-200 shrink-0">
             Installing...
           </span>
-        {:else if onCheckForUpdate}
+        {:else if onCheckForUpdate && updateState && updateState.status !== 'disabled'}
           <button
             type="button"
             disabled={updateState?.status === 'checking'}
@@ -448,7 +464,7 @@
               ? (updateState.error ?? 'Update check failed. Click to retry')
               : updateState?.status === 'up_to_date'
                 ? `On latest version (v${updateState.currentVersion}). Click to check again`
-                : 'Check for the latest OpenCluely version'}
+                : 'Check for the latest Rustcluely version'}
           >
             <RefreshCw class="w-3 h-3 {updateState?.status === 'checking' ? 'animate-spin' : ''}" />
             <span>
@@ -536,7 +552,7 @@
             if (tab.id === 'logs') onRefreshLogs?.();
           }}
           class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer shrink-0 {activeTab === tab.id
-            ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
+            ? 'bg-orange-500/15 text-orange-200 border border-orange-400/30'
             : 'text-slate-400 hover:text-slate-100 hover:bg-white/5'}"
         >
           <Icon class="w-3.5 h-3.5" />
@@ -1231,7 +1247,7 @@
                   <Info class="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div class="text-[11px] text-slate-400">Tailors how OpenCluely formats solutions</div>
+              <div class="text-[11px] text-slate-400">Tailors how Rustcluely formats solutions</div>
             </div>
             <DropdownMenu
               compact={false}
@@ -1430,7 +1446,7 @@
             </div>
             {#if openInfoKey === 'trimIndent'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                VS Code, LeetCode, and online editors auto-indent after Enter. When ON, OpenCluely clears the editor's guessed indent on each newline and types the snippet's exact spaces so Python dedents and brace languages stay aligned.
+                VS Code, LeetCode, and online editors auto-indent after Enter. When ON, Rustcluely clears the editor's guessed indent on each newline and types the snippet's exact spaces so Python dedents and brace languages stay aligned.
               </p>
             {/if}
           </div>
@@ -1533,7 +1549,7 @@
                       <Info class="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div class="text-[11px] text-slate-400">Invisible on Zoom, Teams, Meet, Discord & OBS</div>
+                  <div class="text-[11px] text-slate-400">Ask Windows to exclude the overlay from supported captures</div>
                 </div>
                 <input
                   type="checkbox"
@@ -1548,7 +1564,7 @@
               </div>
               {#if openInfoKey === 'hideShare'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  You see OpenCluely normally on your monitor, while anyone watching your screen share or recording sees only your desktop behind it.
+                  Some capture tools can still show the overlay. Check a preview before sharing sensitive content.
                 </p>
               {/if}
             </div>
@@ -1577,7 +1593,7 @@
               </div>
               {#if openInfoKey === 'solidMode'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Switches the frosted glass look to a crisp dark solid panel while keeping screen-share invisibility enabled.
+                  Uses a solid background for easier reading. The screen capture filter has its own setting.
                 </p>
               {/if}
             </div>
@@ -1586,12 +1602,12 @@
               <div class="flex items-center justify-between">
                 <div>
                   <div class="flex items-center gap-1.5 font-medium">
-                    <span>Never Steal Keyboard Focus</span>
+                    <span>Keep Keyboard Focus</span>
                     <button type="button" onclick={() => toggleInfo('keepFocus')} class="text-slate-400 hover:text-emerald-300 cursor-pointer" title="What does this do?">
                       <Info class="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div class="text-[11px] text-slate-400">Prevents "tab switched" browser alerts when clicking buttons</div>
+                  <div class="text-[11px] text-slate-400">Keep your editor active when you use the toolbar</div>
                 </div>
                 <input
                   type="checkbox"
@@ -1606,7 +1622,7 @@
               </div>
               {#if openInfoKey === 'keepFocus'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Keeps your active browser or editor selected when you click toolbar buttons, so sites don't notice you clicked another window.
+                  Keep typing in the active app after using a toolbar button. Click a text field to focus Rustcluely.
                 </p>
               {/if}
             </div>
@@ -1635,7 +1651,7 @@
               </div>
               {#if openInfoKey === 'clickThrough'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Lets you click buttons behind OpenCluely without moving it. Press Alt+A anytime to turn clicks back on. Settings stays clickable.
+                  Lets you click buttons behind Rustcluely without moving it. Press Alt+A anytime to turn clicks back on. Settings stays clickable.
                 </p>
               {/if}
             </div>
@@ -1676,7 +1692,7 @@
               Global Shortcuts
             </div>
             <div class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
-              {#each GLOBAL_SHORTCUTS as sc (sc.keys)}
+              {#each globalShortcuts(voiceShortcut) as sc (sc.keys)}
                 <div class="flex items-center justify-between">
                   <span class="text-slate-300">{sc.action}</span>
                   <kbd class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-emerald-200">{sc.keys}</kbd>
@@ -1689,15 +1705,15 @@
         <div class="space-y-3">
           <div class="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-2">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
-              Quick Start (0 to 10 Workflow)
+              Getting started with Rustcluely
             </div>
             <ol class="list-decimal list-inside space-y-1 text-[11px] text-slate-300 leading-relaxed">
-              <li><strong class="text-white">Set an AI Key</strong> in <em>AI Models</em> (Gemini <span class="font-mono">AIza...</span>, Groq <span class="font-mono">gsk_...</span>, OpenRouter, or offline Ollama) and click <strong class="text-white">Test</strong>.</li>
-              <li><strong class="text-white">Pick Answer Style & Language</strong> directly on the floating toolbar; drag empty spaces on the toolbar to move it anywhere.</li>
-              <li><strong class="text-white">Whole Screen (<kbd class="font-mono">Ctrl+Shift+S</kbd>)</strong> or <strong class="text-white">Select Area (<kbd class="font-mono">Ctrl+Shift+A</kbd>)</strong>: opens Answer Box with loading indicator and puts clean comment-free code in the right Code Sidebar.</li>
-              <li><strong class="text-white">Live Voice & Mic Chat (<kbd class="font-mono">Alt+R</kbd> or Mic icon in Chat)</strong>: opens Answer Box with live captions & voice dictation in the same session.</li>
-              <li><strong class="text-white">One Connected Session</strong>: screen, snips, voice, dropped files, and follow-ups stay in the selected chat until deleted; switch chats with <strong class="text-white">&lt; &gt;</strong>.</li>
-              <li><strong class="text-white">Auto-Type Controls</strong>: click <strong class="text-white">Type</strong> in the Code Sidebar and control it with <strong class="text-white">Play / Pause / End</strong> (or <kbd class="font-mono">Esc</kbd>).</li>
+              <li>Enable a provider under <strong class="text-white">AI Models</strong>. Enter your key if needed, then click <strong class="text-white">Test</strong>.</li>
+              <li>Pick a skill and language on the toolbar. Drag the Rustcluely icon to move it.</li>
+              <li>Press <kbd class="font-mono">Ctrl+Shift+A</kbd> to select an area or <kbd class="font-mono">Ctrl+Shift+S</kbd> to capture a screen.</li>
+              <li>Set up a speech model in <strong class="text-white">Audio & Whisper</strong>. Use the microphone button{#if voiceShortcut} or press <kbd class="font-mono">{voiceShortcut}</kbd>{/if} to start or stop listening.</li>
+              <li>Press <kbd class="font-mono">Ctrl+Shift+C</kbd> to ask a question in the current chat. Use the arrows to switch chats.</li>
+              <li>Copy a code block from the sidebar or choose <strong class="text-white">Type</strong> to enter it in an editor. Press <kbd class="font-mono">Esc</kbd> to stop.</li>
             </ol>
           </div>
 
@@ -1796,17 +1812,14 @@
         </div>
       {:else}
         <div class="space-y-3.5">
-          <!-- @OpenCluely V2 App Card -->
-          <div class="rounded-2xl border border-emerald-400/20 bg-gradient-to-br from-emerald-500/12 via-white/[0.02] to-cyan-500/10 p-4 space-y-3">
+          <div class="rounded-2xl border border-orange-400/20 bg-gradient-to-br from-orange-500/12 via-white/[0.02] to-amber-500/5 p-4 space-y-3">
             <div class="flex items-start justify-between gap-3 flex-wrap">
               <div class="flex items-center gap-3">
-                <div class="h-10 w-10 rounded-xl bg-emerald-500/20 border border-emerald-400/35 flex items-center justify-center shrink-0">
-                  <Sparkles class="w-5 h-5 text-emerald-300" />
-                </div>
+                <img src={logo} alt="" draggable="false" class="size-12 shrink-0" />
                 <div>
                   <div class="flex items-center gap-2">
-                    <h2 class="text-sm font-semibold text-white">@OpenCluely V2</h2>
-                    <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200">
+                    <h2 class="text-sm font-semibold text-white">Rustcluely</h2>
+                    <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-200">
                       v{updateState?.currentVersion ?? packageVersion}
                     </span>
                     <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-slate-300">
@@ -1814,7 +1827,7 @@
                     </span>
                   </div>
                   <p class="text-[11px] text-slate-300 mt-0.5">
-                    100% private, screen-share invisible desktop AI copilot with zero telemetry or cloud accounts.
+                    A desktop assistant for code, screen text and voice.
                   </p>
                 </div>
               </div>
@@ -1840,10 +1853,10 @@
 
             <div class="grid grid-cols-2 gap-2 text-[11px] text-slate-300">
               <div class="rounded-lg border border-white/10 bg-black/25 px-3 py-2">
-                <span class="font-medium text-white">Invisible Overlay:</span> Hidden from Zoom, Meet, Teams, Discord & OBS without stealing window focus.
+                <span class="font-medium text-white">Local tools</span><br />Read screen text with Windows OCR and transcribe audio with Whisper or Nemotron.
               </div>
               <div class="rounded-lg border border-white/10 bg-black/25 px-3 py-2">
-                <span class="font-medium text-white">Offline Voice & Screen:</span> Local Whisper audio + fast Windows OCR + Code Sidebar & Play/Pause typing.
+                <span class="font-medium text-white">Your AI provider</span><br />Use a local model with Ollama or send prompts to the providers you enable.
               </div>
             </div>
           </div>
@@ -1854,7 +1867,10 @@
               <div>
                 <div class="text-xs font-semibold text-white">App Updates</div>
                 <div class="text-[11px] text-slate-400">
-                  {#if updateState?.status === 'available'}
+                  {#if updateState?.status === 'disabled'}
+                    Installed version <span class="font-mono text-slate-200">v{updateState.currentVersion}</span>.
+                    Update this local build by running a newer Rustcluely installer.
+                  {:else if updateState?.status === 'available'}
                     New version <span class="font-mono text-emerald-300">v{updateState.availableVersion}</span> is ready to install.
                   {:else if updateState?.status === 'downloading'}
                     Downloading <span class="font-mono text-emerald-300">v{updateState.availableVersion}</span> ({updateState.percent}% · {(updateState.downloadedBytes / (1024 * 1024)).toFixed(1)}{updateState.totalBytes ? ` / ${(updateState.totalBytes / (1024 * 1024)).toFixed(1)}` : ''} MB)
@@ -1892,7 +1908,7 @@
                     Cancel Download
                   </button>
                 {/if}
-                {#if onCheckForUpdate}
+                {#if onCheckForUpdate && updateState && updateState.status !== 'disabled'}
                   <button
                     type="button"
                     disabled={updateState?.status === 'checking' || updateState?.status === 'downloading' || updateState?.status === 'installing'}
@@ -1922,59 +1938,24 @@
             {/if}
           </div>
 
-          <!-- Author Card (@TechyCSR) -->
-          <div class="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-2.5">
-            <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-3">
+            <div class="flex items-center justify-between gap-3">
               <div>
-                <div class="text-[10px] font-mono uppercase tracking-wider text-emerald-300">Author & Maintainer</div>
-                <div class="text-sm font-semibold text-white mt-0.5">@TechyCSR</div>
+                <h3 class="text-xs font-semibold text-white">Project</h3>
+                <p class="text-[11px] text-slate-300 mt-1">Maintained by @{author} · MIT license</p>
               </div>
-              <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-white/10 text-slate-300">Open Source Creator</span>
-            </div>
-            <p class="text-[11px] text-slate-300 leading-relaxed">
-              Built & maintained by <strong class="text-white">@TechyCSR</strong>. Focused on fast, private, local-first desktop AI tools built in Rust, Tauri, and Svelte.
-            </p>
-            <div class="flex items-center gap-2 flex-wrap pt-0.5">
               <button
                 type="button"
-                onclick={() => onOpenUrl?.('https://techycsr.dev')}
-                class="rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 px-3 py-1.5 text-[11px] font-medium text-emerald-100 cursor-pointer"
-              >
-                Website · techycsr.dev
-              </button>
-              <button
-                type="button"
-                onclick={() => onOpenUrl?.('https://github.com/TechyCSR')}
+                onclick={() => onOpenUrl?.('https://github.com/' + author)}
                 class="rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-[11px] font-medium text-slate-100 cursor-pointer"
               >
-                GitHub · @TechyCSR
-              </button>
-              <button
-                type="button"
-                onclick={() => onOpenUrl?.('https://github.com/TechyCSR/OpenCluely')}
-                class="rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-[11px] font-medium text-slate-100 cursor-pointer"
-              >
-                OpenCluely Repo
-              </button>
-              <button
-                type="button"
-                onclick={() => onOpenUrl?.('https://x.com/OpenCluely')}
-                class="rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-[11px] font-medium text-slate-100 cursor-pointer"
-              >
-                X · @OpenCluely
+                GitHub · @{author}
               </button>
             </div>
-          </div>
-
-          <!-- Windows Compatibility Notes -->
-          <div class="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-1.5 text-[11px] text-slate-400">
-            <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-300">Windows Notes</div>
-            <p>
-              <strong class="text-slate-200">Administrator Windows:</strong> Windows blocks standard apps from auto-typing into apps running as Administrator. If blocked, OpenCluely copies your snippet to clipboard automatically so you can press <kbd class="font-mono text-slate-200">Ctrl+V</kbd>.
-            </p>
-            <p>
-              <strong class="text-slate-200">SmartScreen on Direct Downloads:</strong> Unsigned public builds show <em>More info → Run anyway</em> on first install until signed with an Authenticode certificate.
-            </p>
+            <div class="border-t border-white/10 pt-2.5 text-[11px] leading-relaxed text-slate-400">
+              <p>Rustcluely stores your chats, settings and profile on this PC. Windows Credential Manager holds your API keys.</p>
+              <p class="mt-1">If Windows blocks typing into an elevated app, Rustcluely copies the snippet for you to paste with <kbd class="font-mono text-slate-200">Ctrl+V</kbd>.</p>
+            </div>
           </div>
         </div>
       {/if}
@@ -1982,23 +1963,8 @@
 
     <!-- Footer -->
     <div class="px-4 py-2 border-t border-white/10 bg-black/25 flex items-center justify-between text-[10px] text-slate-500 shrink-0">
-      <span>@OpenCluely V2 · 100% Local & Private</span>
-      <div class="flex items-center gap-3">
-        <button
-          type="button"
-          onclick={() => onOpenUrl?.('https://techycsr.dev')}
-          class="hover:text-emerald-300 transition-colors cursor-pointer"
-        >
-          @TechyCSR
-        </button>
-        <button
-          type="button"
-          onclick={() => onOpenUrl?.('https://x.com/OpenCluely')}
-          class="hover:text-emerald-300 transition-colors cursor-pointer"
-        >
-          X @OpenCluely
-        </button>
-      </div>
+      <ProjectByline {onOpenUrl} />
+      <span class="font-mono text-slate-400">v{updateState?.currentVersion ?? packageVersion}</span>
     </div>
   </div>
 </div>

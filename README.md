@@ -1,196 +1,77 @@
-<div align="center">
+<img src="src/assets/rustcluely.svg" alt="" width="76" height="76">
 
-# OpenCluely V2
+# Rustcluely
 
-**Your invisible, zero-BS, local-first AI desktop copilot.**
+Rustcluely is a Windows desktop assistant for asking questions about code, screen content and conversations. Select an area of the screen, drop a file into chat or dictate a question. Follow up in the same conversation while you work.
 
-Rebuilt from the ground up in **Tauri v2, Rust, and Svelte 5**. It stays tiny (~6 MB), vanishes on Zoom, Google Meet, Microsoft Teams, Discord, and OBS, hears your mic + call audio offline, reads your screen in milliseconds, splits clean code into its own sidebar, types solutions smoothly into editors, and auto-updates cleanly inside the app.
+Built with Rust, Tauri 2 and Svelte 5. Maintained by **0xPyAI** at <https://github.com/0xPyAI>.
 
-<p>
-  <a href="https://github.com/TechyCSR/OpenCluely/stargazers"><img src="https://img.shields.io/github/stars/TechyCSR/OpenCluely?style=for-the-badge&color=111111&labelColor=000000" alt="GitHub Stars" /></a>
-  <a href="https://github.com/TechyCSR/OpenCluely/releases/latest"><img src="https://img.shields.io/github/v/release/TechyCSR/OpenCluely?style=for-the-badge&label=Latest&color=111111&labelColor=000000" alt="Latest release" /></a>
-  <a href="https://github.com/TechyCSR/OpenCluely/releases"><img src="https://img.shields.io/github/downloads/TechyCSR/OpenCluely/total?style=for-the-badge&color=111111&labelColor=000000" alt="Total Downloads" /></a>
-  <a href="https://github.com/TechyCSR/OpenCluely/network/members"><img src="https://img.shields.io/github/forks/TechyCSR/OpenCluely?style=for-the-badge&color=111111&labelColor=000000" alt="Forks" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-111111?style=for-the-badge&labelColor=000000" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-111111?style=for-the-badge&labelColor=000000" alt="Platform Windows x64" />
-</p>
+## Get started
 
-<a href="https://opencluely.techycsr.dev"><b>Website</b></a> &nbsp;|&nbsp;
-<a href="#download"><b>Download</b></a> &nbsp;|&nbsp;
-<a href="#whats-new-in-v2"><b>What's New in V2</b></a> &nbsp;|&nbsp;
-<a href="#keyboard-shortcuts"><b>Shortcuts</b></a> &nbsp;|&nbsp;
-<a href="#build-from-source"><b>Build From Source</b></a> &nbsp;|&nbsp;
-<a href="CONTRIBUTING.md"><b>Contributing</b></a> &nbsp;|&nbsp;
-<a href="https://x.com/OpenCluely"><b>X (OpenCluely)</b></a>
+Use Windows 10 or 11 on an x64 PC with an AVX2-capable CPU and Microsoft Edge WebView2.
 
-</div>
+1. Run the **Rustcluely** setup executable for a per-user installation. For a portable copy, extract the entire ZIP and open `rustcluely.exe` with its DLLs alongside it. The installer can download WebView2 if needed.
+2. In **Setup**, choose an AI provider. Select **Local Ollama** if you already run a model on this PC. For a hosted model, enter your own API key and use **Test**.
+3. Press **Ctrl+,** to open **Preferences**. Under **AI Models**, check the model name, endpoint and enabled fallback providers. Under **Audio & Whisper**, download a voice model if you plan to use offline transcription.
+4. Press **Ctrl+Shift+C** and try a question such as “Why does this Rust function need a lifetime?” Drop in the source file or use **Ctrl+Shift+A** to select the code.
 
----
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+C` | Open chat |
+| `Ctrl+Shift+A` | Select a screen region |
+| `Ctrl+Shift+S` | Capture the full screen |
+| `Alt+R` | Start or stop listening. If the key is taken, Rustcluely tries `Alt+Shift+M`. The toolbar shows the active shortcut. |
+| `Ctrl+,` | Open or close Preferences |
+| `Ctrl+Shift+V` | Show or hide Rustcluely |
+| `Esc` | Cancel a screen selection or stop automatic typing |
 
-## Demo
+## Choose where data goes
 
-https://github.com/user-attachments/assets/896a7140-1e85-405d-bfbe-e05c9f3a816b
+- **Answers** can come from local Ollama, an OpenAI-compatible endpoint, Google Gemini, Groq, OpenRouter, OpenAI or Anthropic. A request can include previous turns, a profile, files, images, recognized text and transcripts. Enabled fallback routes may also receive the request.
+- **Voice** can run locally through Whisper or the English Nemotron streaming model. Cloud choices include Groq Whisper, Deepgram, Azure and Gemini Live. A cloud speech engine receives audio.
+- **Screen capture** supports Windows OCR and image-capable models. Check your capture settings before sharing sensitive content. Only capture material and conversations you have permission to use.
+- **Local processing** requires a local answer model, local speech recognition and no enabled cloud fallbacks. Check that your endpoints point to this PC. Download the models first. A local transcription engine alone does not keep AI requests local.
 
----
+Rustcluely has its own Windows application ID and starts with a new profile. Portable and installed copies use the same Windows user data.
 
-## What It Is
+| Data | Location |
+| --- | --- |
+| Settings, chats, profile and custom skills | `%APPDATA%\io.github.0xpyai.rustcluely\` |
+| Local speech models | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\models\` |
+| Log | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\logs\rustcluely.log` |
+| Provider API keys | Windows Credential Manager, under `Rustcluely:BYOK:` |
 
-**OpenCluely V2** is a free, private, open-source AI desktop sidekick for coding interviews, live debugging, meetings, and everyday dev work. It floats quietly over your apps while staying invisible on Zoom, Google Meet, Microsoft Teams, Discord, and OBS.
+Settings, chat history and profile files are plain text. Use the API key field for secrets. Custom endpoint URLs, extra headers and request options are stored in `settings.json`.
 
-No logins, no subscriptions, no background tracking. Your API keys stay encrypted inside **Windows Credential Manager**, chats stay on your own drive until you wipe them, and prompts go straight from your PC to whichever AI provider you pick (or stay 100% offline with Ollama + Whisper).
+## Build from source
 
----
+Install Node.js 22.12+ with npm, stable Rust 1.92+ with Clippy and rustfmt, CMake, Ninja and WebView2. Choose the toolchain that matches `rustc -vV`.
 
-## What's New in V2
+- For **MSVC**, install the Visual Studio C++ desktop build tools and Windows SDK. Use a developer shell with `LIBCLANG_PATH` set to the directory containing `libclang.dll`.
+- For **GNU**, install WinLibs x64 with MinGW-w64 headers and add its `bin` directory to `PATH`. Set `LIBCLANG_PATH` or install `uv` so the build command can obtain libclang in an isolated environment.
 
-Compared to the [v1 Electron edition (`v1` branch)](https://github.com/TechyCSR/OpenCluely/tree/v1), **V2** is a native **Rust + Tauri v2** rebuild:
-
-| Area | OpenCluely v1 ([`v1`](https://github.com/TechyCSR/OpenCluely/tree/v1)) | **OpenCluely V2** |
-| :--- | :--- | :--- |
-| **Desktop Runtime** | Heavy Electron + Chromium bundle | **Tauri v2 + Rust + Svelte 5** (~6 MB installer) |
-| **Screen-Share Stealth** | Basic content protection | **Windows Capture Hiding (`WDA_EXCLUDEFROMCAPTURE`) + Non-Focus Mode (`WS_EX_NOACTIVATE`)** |
-| **Audio & Voice** | Python Whisper CLI / Azure | **Dual Capture (Mic + Speaker Loopback) + Silero VAD v5 + built-in `whisper.cpp`** |
-| **Screen Reading** | Full JPEG upload only | **Cursor-Monitor Snap + Region Snip + Instant Windows OCR + Vision Fallback** |
-| **AI Providers (BYOK)** | Gemini primary | **7 Providers With Auto Failover** (Gemini, Groq, OpenRouter, OpenAI, Claude, Ollama, Custom) |
-| **Code Workflow** | Inline Markdown blocks | **Dedicated Code Sidebar (Comment-Free) + Auto-Type (`Play` / `Pause` / `End`) + Tap-to-Type** |
-| **Chat & Updates** | In-memory single view, manual updates | **Saved Multi-Chat Sessions (`chats.json`) + Signed In-App Auto-Updater (`v2.0.4+`)** |
-| **Setup & Runtime** | Required Node/Python setup | **Self-contained C++ runtime, silent WebView2 check, bundled Inter font** |
-
----
-
-## Core Highlights
-
-- **Invisible on Screen Share & Focus-Safe:** Hides from Zoom, Teams, Meet, Discord, and OBS. Buttons never steal keyboard focus so standard browsers don't fire random *"tab switched"* alerts. Even if you hide the overlay (`Ctrl+Shift+V`) and relaunch the app shortcut, single-instance relaunch brings your HUD right back cleanly.
-- **Offline Dual Audio + Smart Captions:** Listens to your mic and speaker loopback together on Windows. Local Whisper models (`Base`, `Small`, `Large v3 Turbo`) and NVIDIA `Nemotron Speech Streaming EN 0.6B` (English only, run by sherpa-onnx) run on CPU with Pause/Resume/Cancel downloads and $0 voice bills, plus automatic trailing-sentence drain when you stop (`Alt+R`).
-- **Gemini Live Real-Time Voice (Optional):** Pick **Gemini Live (Real-Time)** in **Settings -> Audio & Whisper** to stream audio to Google's `gemini-3.5-transcribe-live` model with your existing Gemini key. Captions update while people speak, your mic and the speaker audio each get their own session (so labels stay correct), short pauses join into one question, and sessions renew before Google's 10-minute limit.
-- **Cursor-Monitor Snap, Region Snip & Live Watch:** Hit `Ctrl+Shift+S` to snap the monitor under your cursor (or `Ctrl+Shift+A` to drag a region). Windows OCR reads text in milliseconds before falling back to vision for diagrams. Need hands-free tracking? Toggle **Live Watch** for automatic interval checks.
-- **Clean Code Sidebar, Auto-Type & Tap-to-Type:** Moves code blocks into a right-hand sidebar stripped of comments. Use humanized **Auto-Type** (with live countdown + `Play`, `Pause`, `End`/`Esc`), or flip on **Tap-to-Type** *(Experimental)* to type one character of the solution per key tap at your own pace. Administrator windows blocked by UIPI fall back to auto-clipboard + `Ctrl+V`.
-- **Saved Multi-Chat Sessions (`< >`):** Every Snap, Snip, Voice turn, Dropped File, and follow-up lands in your active chat. Hop between chats with `< >`, start `+ New Chat`, or wipe an active session anytime.
-- **Drag-and-Drop Solving & Profile Context:** Drop screenshots (`.png`, `.jpg`, `.webp`) or code/text files straight onto the pill or Answer Box, or drop a `.txt`/`.md` resume in Preferences to tailor behavioral answers.
-- **Signed In-App Auto-Updater (`v2.0.4+`):** Checks quietly after startup and keeps a **Check Updates** button right in the Settings header and **Preferences -> About**. When a new version drops, a subtle `i` icon lights up on the pill and an **Install** button shows in Settings (verified with Minisign + rollout control at `server.opencluely.techycsr.dev`, with cancellable downloads and zero settings/key loss across updates).
-- **Guide, Logs & Honest UI:** Filterable live logs (`ALL`, `ERROR`, `WARN`, `INFO`) in **Preferences -> Guide & Logs**, plain-English `(i)` tooltips across settings, one-click **Reset Defaults**, and live repo stats in **About**.
-
----
-
-## Download
-
-| Platform | Installer | Status & Notes |
-| :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | [OpenCluely V2 Setup `.exe`](https://github.com/TechyCSR/OpenCluely/releases/latest) | **NSIS Installer (~6 MB):** Self-contained runtime, silent WebView2 check, preserves existing settings on upgrade, and includes signed in-app updates from `v2.0.4+`. |
-| **macOS & Linux** | Available in `v1` | V2 installers currently target Windows x64. For macOS and Linux Electron builds, check the [`v1` branch](https://github.com/TechyCSR/OpenCluely/tree/v1). |
-
-> **First-Time Windows SmartScreen Notice:** Direct unsigned GitHub builds show *"Windows protected your PC -> More info -> Run anyway"* until signed with an Authenticode cert. Every release includes `SHA256SUMS.txt` + `.sig` for verification.
-
----
-
-## Quick Flow
-
-1. **Setup Wizard:** First launch opens the Onboarding walkthrough: check screen-share invisibility, drop in an AI key (**Google Gemini**, **Groq**, **OpenRouter**, **OpenAI**, **Claude**, or local **Ollama**) and hit **Test**, then pick your default offline Whisper model.
-2. **Snap (`Ctrl+Shift+S`) or Snip (`Ctrl+Shift+A`):** Captures your problem and opens the Answer Box with streaming explanations on the left and clean code in the **Code Sidebar** on the right.
-3. **Live Voice (`Alt+R`):** Captures mic + speaker audio with live captions so you can solve spoken questions straight in the active chat.
-4. **Stay in Context (`< >`):** Follow-ups, voice turns, files, and screenshots stay grouped per chat session.
-5. **Type Cleanly:** Hit **Type** (or enable **Tap** when turned on in Settings) and steer anytime with `Play` / `Pause` / `End` or `Esc`. Typing waits while you hold `Ctrl`, `Alt` or `Win`, so no typed key becomes a shortcut.
-
----
-
-## Keyboard Shortcuts
-
-| Action | Shortcut | Description |
-| :--- | :--- | :--- |
-| **Snap Screen** | `Ctrl + Shift + S` | Capture the whole monitor under your cursor and solve |
-| **Snip Area** | `Ctrl + Shift + A` | Drag across any region on your cursor's monitor to solve |
-| **Toggle Voice** | `Alt + R` | Start / stop dual mic + speaker transcription (drains trailing speech) |
-| **Open / Focus Chat** | `Ctrl + Shift + C` | Open the Answer & Code Sidebar window and focus follow-up input |
-| **Click-Through Mode** | `Alt + A` | Let mouse clicks pass straight through the floating Toolbar & Answer Box |
-| **Show / Hide Overlay** | `Ctrl + Shift + V` | Instantly hide or restore all OpenCluely windows |
-| **Preferences** | `Ctrl + ,` | Open / close Preferences (`Models`, `Audio`, `Skills`, `Stealth`, `Logs`, `About`) |
-| **Panic Clear** | `Ctrl + Alt + Q` | Immediately hide overlay, stop audio/typing/Auto-Watch, and wipe active session state |
-| **Stop Action** | `Esc` | Abort Auto-Type / Tap-to-Type immediately or cancel an active region snip |
-
----
-
-## Build From Source
-
-### Prerequisites (Windows 10 / 11 x64)
-
-- **Node.js 22+** and **npm**
-- **Rust (`stable-x86_64-pc-windows-msvc`)** via [rustup.rs](https://rustup.rs)
-- **Visual Studio 2022 Build Tools** (`Desktop development with C++`, Windows 10/11 SDK, CMake, Ninja)
-- **LLVM (`libclang.dll`)** for `whisper-rs-sys` bindgen (`$env:LIBCLANG_PATH` set to the folder containing `libclang.dll`)
-
-### Run Checks & Dev Mode
+Run these commands from the project root in PowerShell.
 
 ```powershell
-git clone https://github.com/TechyCSR/OpenCluely.git
-cd OpenCluely
 npm ci
+npm run fetch:sherpa-onnx
+npm run desktop:dev
+```
 
-# Frontend typechecks & Vitest suite
+Fetching the speech runtime is optional for development without Nemotron. The release build fetches the two runtime DLLs and their license files and verifies their SHA-256 hashes.
+
+```powershell
 npm run check
 npm test
-npm run build
-
-# Rust formatting, strict Clippy, and unit tests (from VS Developer prompt or with LIBCLANG_PATH + Ninja set)
-cd src-tauri
-cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test --locked
-cd ..
-
-# Launch live desktop dev mode
-npm run tauri dev
+npm run desktop:check
+npm run desktop:build
+npm run desktop:package
 ```
 
-### Build Local Windows NSIS Setup `.exe`
+The last command places the installer, portable ZIP and `SHA256SUMS.txt` in `release-artifacts`. Run `release-artifacts\portable\rustcluely.exe` to try the app without installing it. Local builds have no update feed. See `CONTRIBUTING.md` for release signing and `SECURITY.md` for private reporting.
 
-Because release artifacts enable updater signing (`createUpdaterArtifacts: true`), pass an inline config override when building unsigned installers locally without `TAURI_SIGNING_PRIVATE_KEY`. The installer also ships the sherpa-onnx runtime DLLs of the Nemotron voice model and their license texts, so fetch them first:
+## Credits and license
 
-```powershell
-npm run fetch:sherpa-onnx
-npx tauri build --bundles nsis -c '{"bundle":{"createUpdaterArtifacts":false}}'
-```
+Rustcluely is based on OpenCluely 2.0.7 by TechyCSR and its contributors. The original copyright and the MIT terms are preserved in `LICENSE`. The earlier UI drew inspiration from Vysper by varun-singhh at <https://github.com/varun-singhh/Vysper>.
 
-*(For portable CPU compatibility matching release CI, also set `$env:GGML_NATIVE="OFF"; $env:GGML_AVX512="OFF"` before building.)*
-
-Output installer lands at:
-`src-tauri/target/release/bundle/nsis/OpenCluely_<version>_x64-setup.exe`
-
----
-
-## Contributing & Security
-
-- Wanna contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) first: keep PRs focused to one bug/feature at a time and follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- Found a security issue? Check [SECURITY.md](SECURITY.md) to report it privately instead of posting in public issues.
-
----
-
-## Privacy & Ethics
-
-OpenCluely collects zero analytics, sends zero background telemetry, and requires zero accounts. Audio capture, VAD, Whisper transcription, Windows OCR, chat storage (`chats.json`), and settings (`settings.json`) stay strictly on your local disk, and API keys stay encrypted by **Windows Credential Manager**.
-
-OpenCluely is built for learning, interview prep, and personal productivity. You are responsible for following the rules of any platform, employer, or assessment you join.
-
----
-
-## License
-
-Released under the [MIT License](LICENSE) | Copyright © 2025–2026 **@TechyCSR**.
-
----
-
-## Acknowledgments
-
-- [Tauri v2](https://tauri.app/), [whisper.cpp](https://github.com/ggerganov/whisper.cpp) & [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) for the native Rust & offline speech core
-- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and NVIDIA [Nemotron Speech Streaming EN 0.6B](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b) for the streaming English voice model
-- Google Gemini, Groq, OpenRouter, OpenAI, Anthropic, and Ollama for inference backends
-- [Vysper by varun-singhh](https://github.com/varun-singhh/Vysper) for original v1 UI and stealth inspiration
-
----
-
-<div align="center">
-
-Built & maintained by **[@TechyCSR](https://techycsr.dev)** · **[GitHub](https://github.com/TechyCSR)** · **[X (OpenCluely)](https://x.com/OpenCluely)**
-
-If **OpenCluely V2** helped you out, drop a star ⭐
-
-</div>
+Local speech uses whisper.cpp through whisper-rs, sherpa-onnx and ONNX Runtime. The packaged runtime includes its license texts and third-party notices. Downloaded models have their own licenses.

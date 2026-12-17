@@ -26,6 +26,7 @@ import type {
 } from '../lib/types';
 
 export interface AppBootstrapPayload {
+  voiceShortcut: string | null;
   os: string;
   settings: AppSettings;
   stealth: StealthStatus;
@@ -88,8 +89,8 @@ export function createHudClient() {
     async bootstrap(): Promise<AppBootstrapPayload> {
       return invoke<AppBootstrapPayload>('get_app_state');
     },
-    async getGitHubStats(): Promise<GitHubRepoStats> {
-      return invoke<GitHubRepoStats>('get_github_repo_stats');
+    async getGitHubStats(): Promise<GitHubRepoStats | null> {
+      return invoke<GitHubRepoStats | null>('get_github_repo_stats');
     },
     async updateSettings(next: AppSettings): Promise<StealthStatus> {
       return invoke<StealthStatus>('update_settings', { next });
@@ -238,7 +239,8 @@ export function createHudClient() {
       return invoke('clear_app_logs');
     },
     async logFrontendEvent(level: string, source: string, message: string): Promise<void> {
-      return invoke('log_frontend_event', { level, source, message });
+      // The global rejection handler calls this too. Never turn a logging failure into a loop.
+      await invoke('log_frontend_event', { level, source, message }).catch(() => {});
     },
     async openExternalUrl(url: string): Promise<void> {
       return invoke('open_external_url', { url });

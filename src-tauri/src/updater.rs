@@ -53,9 +53,13 @@ pub struct UpdaterRuntime {
 }
 
 impl UpdaterRuntime {
-    pub fn new(current_version: impl Into<String>) -> Self {
+    pub fn new(current_version: impl Into<String>, enabled: bool) -> Self {
+        let mut state = AppUpdateState::initial(current_version);
+        if !enabled {
+            state.status = "disabled";
+        }
         Self {
-            state: Mutex::new(AppUpdateState::initial(current_version)),
+            state: Mutex::new(state),
             pending_update: Mutex::new(None),
             cancel_tx: Mutex::new(None),
             stop_requests: AtomicU64::new(0),
@@ -83,14 +87,17 @@ impl UpdaterRuntime {
         snapshot
     }
 
-    /// Atomically transitions into `next_status` unless an active check, download, or install is
-    /// already running. Returns `Some(busy_snapshot)` if busy, or `None` once acquired.
+    /// A local build has no updater plugin. Reject both checks and installs before
+    /// touching the plugin, including requests made directly through the IPC commands.
     fn try_begin_transition<F>(&self, app: &AppHandle, mutate: F) -> Option<AppUpdateState>
     where
         F: FnOnce(&mut AppUpdateState),
     {
         let acquired = if let Ok(mut guard) = self.state.lock() {
-            if matches!(guard.status, "checking" | "downloading" | "installing") {
+            if matches!(
+                guard.status,
+                "disabled" | "checking" | "downloading" | "installing"
+            ) {
                 return Some(guard.clone());
             }
             mutate(&mut guard);
@@ -154,7 +161,7 @@ impl UpdaterRuntime {
                 if let Ok(mut slot) = self.pending_update.lock() {
                     *slot = Some(update);
                 }
-                info!(version = %version, "new OpenCluely release available");
+                info!(version = %version, "new Rustcluely release available");
                 self.update_and_emit(app, |s| {
                     s.status = "available";
                     s.available_version = Some(version);
@@ -457,6 +464,14 @@ pub fn format_check_error(err: &UpdaterError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_builds_have_no_update_channel() {
+        let local = UpdaterRuntime::new("1.0.0", false).snapshot();
+        assert_eq!(local.status, "disabled");
+        assert_eq!(local.current_version, "1.0.0");
+        assert_eq!(UpdaterRuntime::new("1.0.0", true).snapshot().status, "idle");
+    }
 
     #[test]
     fn percent_computation_handles_zero_and_caps_at_100() {

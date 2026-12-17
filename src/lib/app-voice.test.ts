@@ -10,6 +10,7 @@ const tauri = vi.hoisted(() => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
+  isTauri: () => true,
   invoke: async (cmd: string, args?: Record<string, unknown>) => {
     tauri.calls.push({ cmd, args });
     return tauri.respond(cmd, args);
@@ -70,6 +71,7 @@ describe('pill voice listener', () => {
         case 'get_app_state':
           return {
             os: 'windows',
+            voiceShortcut: 'Alt+R',
             settings: structuredClone(backendSettings),
             stealth: STEALTH,
             visibility: {
@@ -115,6 +117,30 @@ describe('pill voice listener', () => {
     mic!.click();
     await settle();
   }
+
+  it.each([
+    ['Alt+Shift+M', 'Toggle real-time speech listening (Alt+Shift+M)'],
+    [null, 'Toggle real-time speech listening'],
+  ])('shows only the registered voice shortcut (%s)', async (voiceShortcut, expected) => {
+    await unmount(app);
+    const respond = tauri.respond;
+    tauri.respond = (cmd) => cmd === 'get_app_state'
+      ? { ...(respond(cmd) as object), voiceShortcut }
+      : respond(cmd);
+    app = mount(App, { target });
+    await settle();
+    expect(target.querySelector('button[title="' + expected + '"]')).not.toBeNull();
+    expect(target.querySelector('button[title="' + MIC_TITLE + '"]')).toBeNull();
+  });
+
+  it('does not report a failed log request as another unhandled rejection', async () => {
+    tauri.respond = (cmd) => {
+      if (cmd === 'log_frontend_event') throw new Error('IPC unavailable');
+    };
+    window.dispatchEvent(new ErrorEvent('error', { message: 'test error' }));
+    await settle();
+    expect(count('log_frontend_event')).toBe(1);
+  });
 
   it('stays LIVE after an audio error while the backend still records', async () => {
     await clickMic();
