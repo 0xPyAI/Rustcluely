@@ -126,6 +126,7 @@ export interface AnswerEntry {
 }
 
 export interface ChatSession {
+  profileFields?: ProfileSelection;
   id: string;
   title: string;
   createdAt: number;
@@ -134,6 +135,7 @@ export interface ChatSession {
 }
 
 export interface ChatStorePayload {
+  revision?: number;
   sessions: ChatSession[];
   activeSessionId: string;
 }
@@ -164,7 +166,30 @@ export interface StreamDelta {
   latencyMs?: number;
 }
 
+export interface BenchmarkResult {
+  modelId: WhisperModelId;
+  sample: string;
+  reference: string;
+  transcript: string;
+  cpu: string;
+  language: string;
+  liveCaptions: boolean;
+  durationMs: number;
+  warmUpMs: number;
+  captionMs: number | null;
+  updates: number;
+  finalMs: number;
+  wordErrorRate: number;
+}
+
+export interface ChatPreview {
+  destinations: string[];
+  history: { role: string; text: string }[];
+  system: string;
+}
+
 export interface WhisperModelSpec {
+  repairFiles?: string[];
   id: WhisperModelId;
   filename: string;
   url: string;
@@ -180,7 +205,7 @@ export interface ModelDownloadProgress {
   totalBytes?: number;
   percent: number;
   done: boolean;
-  status: 'downloading' | 'paused' | 'cancelled' | 'error' | 'done';
+  status: 'downloading' | 'verifying' | 'paused' | 'cancelled' | 'error' | 'done';
   error?: string | null;
 }
 
@@ -191,6 +216,8 @@ export interface LogEntry {
   source: string;
   message: string;
 }
+
+export type ProfileSelection = Record<keyof CandidateProfile, boolean>;
 
 export interface CandidateProfile {
   resumeSummary: string;
@@ -244,7 +271,27 @@ export interface AppUpdateState {
   canCancel: boolean;
 }
 
+export type ImagePolicy = 'ask' | 'text_only' | 'allow';
+export interface ShortcutStatus {
+  id: string;
+  requested: string;
+  registered: string | null;
+  error?: string | null;
+}
+
+export interface ImageReview {
+  requestId: string;
+  sessionId: string;
+  image: string;
+  destinations: string[];
+  profile: CandidateProfile;
+  prompt: string;
+}
+
 export interface AppSettings {
+  localOnly: boolean;
+  imagePolicy: ImagePolicy;
+  shortcuts: Record<string,string>;
   codingLanguage: string;
   activeSkill: string;
   audioSourceMode: AudioSourceMode;

@@ -30,10 +30,18 @@ export function checkVoiceReadiness(
   apiKeysConfigured: Record<string, boolean>,
   whisperModels: WhisperModelSpec[]
 ): FeatureReadiness {
-  switch (settings.sttEngine) {
+  switch (settings.localOnly ? 'local_whisper' : settings.sttEngine) {
     case 'local_whisper': {
       if (whisperModels.length > 0) {
         const spec = whisperModels.find((m) => m.id === settings.whisperModel);
+        if (!spec?.installed && spec?.repairFiles?.length) {
+          return {
+            ready: false,
+            shortReason: 'Voice model needs repair',
+            message: `Voice model (${settings.whisperModel}) failed verification. Open Settings -> Audio & Whisper and choose Repair.`,
+            needsSettings: true,
+          };
+        }
         if (!spec?.installed) {
           return {
             ready: false,
@@ -97,25 +105,42 @@ export function checkVoiceReadiness(
   }
 }
 
-const AI_KEY_PROVIDERS: LlmProviderId[] = [
-  'gemini',
-  'groq',
-  'openrouter',
-  'openai',
-  'anthropic',
-];
+export function isLocalRoute(route: AppSettings['routes'][number]) {
+  if (route.provider !== 'ollama' && route.provider !== 'custom') return false;
+  const raw = route.baseUrl?.trim() || (route.provider === 'ollama' ? 'http://127.0.0.1:11434' : '');
+  try {
+    const url = new URL(raw);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+      (url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname));
+  } catch { return false; }
+}
 
-/** Checks whether ANY AI provider key is configured or Ollama/custom endpoint is active. */
+export function availableRoutes(settings: AppSettings, keys: Record<string, boolean>) {
+  return settings.routes.filter((r) => {
+    if (!r.enabled || !r.model.trim() || (settings.localOnly && !isLocalRoute(r))) return false;
+    if (r.provider === 'custom' || r.provider === 'ollama') {
+      const base = r.baseUrl?.trim();
+      if (!base) return r.provider === 'ollama';
+      try {
+        const url = new URL(base);
+        return ['http:', 'https:'].includes(url.protocol) &&
+          (r.provider !== 'custom' || url.hostname.replace(/\.+$/, '') !== 'api.example.com');
+      } catch { return false; }
+    }
+    return Boolean(keys[r.provider]);
+  });
+}
+
 export function checkAiReadiness(
   settings: AppSettings,
   apiKeysConfigured: Record<string, boolean>
 ): FeatureReadiness {
-  if (AI_KEY_PROVIDERS.some((p) => Boolean(apiKeysConfigured[p]))) {
-    return READY_STATUS;
-  }
-
-  const enabled = settings.routes.filter((r) => r.enabled);
-  const candidates = enabled.length > 0 ? enabled : settings.routes;
+  if (availableRoutes(settings, apiKeysConfigured).length) return READY_STATUS;
+  if (settings.localOnly) return {
+    ready: false, shortReason: 'Local model needed', needsSettings: true,
+    message: 'Local only is on. Enable Ollama or a Custom endpoint on this PC in Preferences → AI Models.',
+  };
+  const candidates = settings.routes.filter((r) => r.enabled);
   if (candidates.length === 0) {
     return {
       ready: false,
@@ -125,18 +150,16 @@ export function checkAiReadiness(
     };
   }
 
-  const hasLocalRoute = enabled.some((route) => {
-    if (route.provider === 'ollama') return true;
-    if (route.provider === 'custom') {
-      const base = route.baseUrl?.trim() ?? '';
-      return base.length > 0 && base !== 'https://api.example.com/v1';
-    }
-    return false;
-  });
-
-  if (hasLocalRoute) return READY_STATUS;
-
-  const primary = PROVIDER_LABELS[candidates[0].provider] ?? candidates[0].provider;
+  const route = candidates[0];
+  const primary = PROVIDER_LABELS[route.provider] ?? route.provider;
+  if (!route.model.trim()) return {
+    ready: false, shortReason: primary + ' model missing', needsSettings: true,
+    message: 'Set a model name for ' + primary + ' in Settings -> AI Models.',
+  };
+  if (route.provider === 'custom' || route.provider === 'ollama') return {
+    ready: false, shortReason: primary + ' Base URL missing or invalid', needsSettings: true,
+    message: 'Set a valid ' + primary + ' Base URL in Settings -> AI Models.',
+  };
   return {
     ready: false,
     shortReason: `${primary} API key not set`,

@@ -580,6 +580,7 @@ impl WindowsKeyTyper {
         &self,
         text: &str,
         trim_auto_indent: bool,
+        expected_gen: u64,
         mut on_progress: F,
     ) -> Result<(), String>
     where
@@ -594,7 +595,9 @@ impl WindowsKeyTyper {
         let _session_guard = TAP_SESSION_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let expected_gen = self.reset();
+        if self.is_stopped(expected_gen) {
+            return Ok(());
+        }
         clear_swallowed_vks();
 
         let (sig_tx, sig_rx) = mpsc::sync_channel::<()>(128);

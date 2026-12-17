@@ -136,25 +136,6 @@ export const PROVIDER_PRESETS: readonly ProviderPresetMeta[] = [
   },
 ];
 
-export interface ShortcutMeta {
-  keys: string;
-  action: string;
-}
-
-export function globalShortcuts(voiceShortcut: string | null): readonly ShortcutMeta[] {
-  return [
-    { keys: 'Ctrl+Shift+S', action: 'Snap full screen & solve' },
-    { keys: 'Ctrl+Shift+A', action: 'Snip screen area & solve' },
-    { keys: 'Ctrl+Shift+V', action: 'Hide / show Rustcluely' },
-    { keys: 'Alt+A', action: 'Click through overlay toggle' },
-    { keys: voiceShortcut ?? 'Mic button', action: 'Start / stop voice listening' },
-    { keys: 'Ctrl+Shift+C', action: 'Open Answer & Chat box' },
-    { keys: 'Ctrl+,', action: 'Open / close Settings' },
-    { keys: 'Ctrl+Alt+Q', action: 'Hide everything & clear session' },
-    { keys: 'Esc', action: 'Stop auto-typing or cancel snip' },
-  ];
-}
-
 export function findSkill(skillId: string): SkillMeta {
   return BUILTIN_SKILLS.find((s) => s.id === skillId) ?? BUILTIN_SKILLS[0];
 }

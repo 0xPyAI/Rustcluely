@@ -41,86 +41,125 @@ fn provider_label(id: LlmProviderId) -> &'static str {
     }
 }
 
-/// True when the route has what it needs to run: a stored key for a cloud provider, or a real
-/// Base URL for Custom (never the placeholder). Ollama needs nothing.
+/// Only configured routes with a model may receive a question.
 fn route_is_usable<F>(route: &ProviderRoute, has_key: &F) -> bool
 where
     F: Fn(LlmProviderId) -> bool,
 {
+    if route.model.trim().is_empty() {
+        return false;
+    }
     match route.provider {
-        LlmProviderId::Ollama => true,
+        LlmProviderId::Ollama => route
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none_or(|base| {
+                reqwest::Url::parse(base)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            }),
         LlmProviderId::Custom => custom_base_url(route.base_url.as_deref()).is_some(),
         other => has_key(other),
     }
 }
 
-/// Picks the routes to try, in order. Only active routes that can run are used, so a route
-/// with "Active" off never gets prompts while an active route can answer. When no active route
-/// can run, cloud routes that are not active but have a stored key are a silent backup, so a
-/// stored key never fails needlessly. Ollama and Custom routes run only when active.
+/// Credentials never imply consent. Disabled routes cannot receive requests or retries.
 pub fn select_candidate_routes_with<F>(routes: &[ProviderRoute], has_key: F) -> Vec<ProviderRoute>
 where
     F: Fn(LlmProviderId) -> bool,
 {
-    let active: Vec<ProviderRoute> = routes
+    routes
         .iter()
         .filter(|r| r.enabled && route_is_usable(r, &has_key))
         .cloned()
-        .collect();
-    if !active.is_empty() {
-        return active;
-    }
-    let mut backup: Vec<ProviderRoute> = Vec::new();
-    for route in routes {
-        if !route.enabled
-            && !matches!(
-                route.provider,
-                LlmProviderId::Ollama | LlmProviderId::Custom
-            )
-            && has_key(route.provider)
-            && !backup.iter().any(|o| o.provider == route.provider)
-        {
-            backup.push(route.clone());
-        }
-    }
-    backup
+        .collect()
 }
 
-fn route_has_credentials_with<F>(route: &ProviderRoute, has_key: &F) -> bool
-where
-    F: Fn(LlmProviderId) -> bool,
-{
-    match route.provider {
-        LlmProviderId::Ollama | LlmProviderId::Custom => {
-            route.enabled && route_is_usable(route, has_key)
-        }
-        other => has_key(other),
+pub fn local_endpoint(provider: LlmProviderId, base_url: Option<&str>) -> bool {
+    let raw = match provider {
+        LlmProviderId::Ollama => base_url
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("http://127.0.0.1:11434"),
+        LlmProviderId::Custom => custom_base_url(base_url).unwrap_or_default(),
+        _ => return false,
+    };
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
     }
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
+}
+
+/// Review uses the same filtered candidates as failover, without exposing URL
+/// credentials, query strings or any provider secrets.
+pub fn destinations(routes: &[ProviderRoute]) -> Vec<String> {
+    select_candidate_routes_with(routes, |p| load_api_key(provider_name(p)).is_some())
+        .into_iter()
+        .map(|route| {
+            let url = crate::ai::providers::endpoint_for_provider(
+                route.provider,
+                route.base_url.as_deref(),
+                &route.model,
+            );
+            let origin = reqwest::Url::parse(&url)
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|_| "invalid address".into());
+            format!(
+                "{} · {} · {origin}",
+                provider_label(route.provider),
+                route.model
+            )
+        })
+        .collect()
 }
 
 pub fn ai_routes_readiness_error_with<F>(routes: &[ProviderRoute], has_key: F) -> Option<String>
 where
     F: Fn(LlmProviderId) -> bool,
 {
-    if routes.is_empty() {
+    if !routes.iter().any(|route| route.enabled) {
         return Some(
             "No AI provider enabled. Enable a model in Settings -> AI Models.".to_string(),
         );
     }
     if routes
         .iter()
-        .any(|route| route_has_credentials_with(route, &has_key))
+        .any(|route| route.enabled && route_is_usable(route, &has_key))
     {
         return None;
     }
     let primary_route = routes.iter().find(|r| r.enabled).unwrap_or(&routes[0]);
     let primary = provider_label(primary_route.provider);
+    if primary_route.model.trim().is_empty() {
+        return Some(format!(
+            "Set a model name for {primary} in Settings -> AI Models."
+        ));
+    }
+    if matches!(
+        primary_route.provider,
+        LlmProviderId::Ollama | LlmProviderId::Custom
+    ) {
+        return Some(format!(
+            "Set a valid {primary} Base URL in Settings -> AI Models."
+        ));
+    }
     Some(format!(
         "AI API key not set ({primary}). Open Settings -> AI Models to add a key or enable Ollama."
     ))
 }
 
-/// Returns an actionable setup error only when NO configured provider key or active local endpoint exists.
+/// Readiness uses the same enabled routes as request dispatch.
 pub fn ai_routes_readiness_error(routes: &[ProviderRoute]) -> Option<String> {
     ai_routes_readiness_error_with(routes, |p| load_api_key(provider_name(p)).is_some())
 }
@@ -131,6 +170,7 @@ pub async fn run_with_failover<F>(
     routes: &[ProviderRoute],
     request_id: &str,
     req: &InferenceRequest,
+    job: &crate::work::Job,
     mut emit: F,
 ) -> Result<(), String>
 where
@@ -145,8 +185,13 @@ where
     let mut errors = Vec::new();
 
     for route in candidates {
+        job.check()?;
         let p_name = provider_name(route.provider);
-        let key = load_api_key(p_name);
+        let key = if route.provider == LlmProviderId::Ollama {
+            None
+        } else {
+            load_api_key(p_name)
+        };
         if key.is_none()
             && route.provider != LlmProviderId::Ollama
             && route.provider != LlmProviderId::Custom
@@ -170,6 +215,7 @@ where
             latency_ms: None,
         });
 
+        job.check()?;
         let result = stream_provider_response(
             client,
             route.provider,
@@ -273,6 +319,170 @@ mod tests {
         }
     }
 
+    fn sample_request() -> InferenceRequest {
+        InferenceRequest {
+            system_prompt: "Only role allowed".into(),
+            history: vec![],
+            user_prompt: "sample-question".into(),
+            image_jpeg: None,
+        }
+    }
+
+    async fn local_route(enabled: bool) -> (ProviderRoute, tokio::net::TcpListener) {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        (route(LlmProviderId::Ollama, Some(&base), enabled), socket)
+    }
+
+    async fn reply(socket: &tokio::net::TcpListener, status: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(4), socket.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut buffer = [0u8; 8192];
+        let mut received = String::new();
+        while !received.contains("sample-question") {
+            let n = conn.read(&mut buffer).await.unwrap();
+            assert_ne!(n, 0);
+            received.push_str(&String::from_utf8_lossy(&buffer[..n]));
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(response.as_bytes()).await.unwrap();
+        received
+    }
+
+    #[tokio::test]
+    async fn profile_consent_controls_the_primary_and_fallback_wire_bodies() {
+        use crate::skills::profile::{CandidateProfile, ProfileSelection};
+        let profile = CandidateProfile {
+            resume_summary: "resume-test-marker".into(),
+            target_role: "role-test-marker".into(),
+            job_description: "job-test-marker".into(),
+        };
+        let client = crate::pipeline::local_client(std::time::Duration::from_secs(4)).unwrap();
+        for bits in 0..8 {
+            let selected = ProfileSelection {
+                resume_summary: bits & 1 != 0,
+                target_role: bits & 2 != 0,
+                job_description: bits & 4 != 0,
+            };
+            let mut payload = sample_request();
+            payload.system_prompt = crate::skills::loader::resolve_system_prompt(
+                None,
+                "behavioral",
+                "python",
+                Some(&profile.selected(selected).to_prompt_context()),
+            );
+            let (primary, first) = local_route(true).await;
+            let (fallback, second) = local_route(true).await;
+            let routes = [primary, fallback];
+            let job = crate::work::Work::default().background().unwrap();
+            let (result, one, two) = tokio::join!(
+                run_with_failover(&client, &routes, "id", &payload, &job, |_| {}),
+                reply(&first, "503 Service Unavailable", "{}"),
+                reply(
+                    &second,
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"ok"}}]}"#
+                )
+            );
+            result.unwrap();
+            for body in [one, two] {
+                assert_eq!(
+                    body.contains(&profile.resume_summary),
+                    selected.resume_summary
+                );
+                assert_eq!(body.contains(&profile.target_role), selected.target_role);
+                assert_eq!(
+                    body.contains(&profile.job_description),
+                    selected.job_description
+                );
+                assert!(!body.contains("image_url"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_destination_and_redirect_receive_zero_requests_but_enabled_fallback_runs() {
+        let (primary, first) = local_route(true).await;
+        let (blocked, second) = local_route(false).await;
+        let (fallback, third) = local_route(true).await;
+        let redirect = format!(
+            "307 Temporary Redirect\r\nLocation: {}/chat",
+            blocked.base_url.as_deref().unwrap()
+        );
+        let client = crate::pipeline::local_client(std::time::Duration::from_secs(4)).unwrap();
+        let job = crate::work::Work::default().background().unwrap();
+        let mut answer = String::new();
+        let routes = [primary, blocked, fallback];
+        let payload = sample_request();
+        let run = run_with_failover(&client, &routes, "id", &payload, &job, |delta| {
+            if let Some(text) = delta.text {
+                answer.push_str(&text);
+            }
+        });
+        let (result, one, two) = tokio::join!(
+            run,
+            reply(&first, &redirect, "{}"),
+            reply(
+                &third,
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#
+            )
+        );
+        result.unwrap();
+        assert_eq!(answer, "ok");
+        for body in [one, two] {
+            assert!(body.contains("Only role allowed"));
+            assert!(!body.contains("image_url"));
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), second.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pausing_a_delayed_request_stops_before_the_next_route() {
+        let (primary, first) = local_route(true).await;
+        let (fallback, second) = local_route(true).await;
+        let work = crate::work::Work::default();
+        let job = work.begin("delayed", Some("A")).unwrap();
+        let client = crate::pipeline::local_client(std::time::Duration::from_secs(4)).unwrap();
+        let routes = [primary, fallback];
+        let payload = sample_request();
+        let run = job.run(run_with_failover(
+            &client,
+            &routes,
+            "delayed",
+            &payload,
+            &job,
+            |_| {},
+        ));
+        let (result, ()) = tokio::join!(run, async {
+            let (connection, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(4), first.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            work.set_paused(true);
+            drop(connection);
+            work.set_paused(false);
+        });
+        assert_eq!(result.unwrap_err(), crate::work::STOPPED);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), second.accept())
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn select_candidate_routes_uses_only_active_routes_that_can_run() {
         let routes = vec![
@@ -286,15 +496,39 @@ mod tests {
     }
 
     #[test]
-    fn select_candidate_routes_with_falls_back_to_stored_key_route() {
+    fn disabled_stored_key_is_never_a_fallback() {
         let routes = vec![
             route(LlmProviderId::Gemini, None, false),
             route(LlmProviderId::Groq, None, true),
         ];
-        // The active Groq route has no key, so the stored Gemini key is the silent backup.
-        let picked = select_candidate_routes_with(&routes, |p| p == LlmProviderId::Gemini);
-        assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].provider, LlmProviderId::Gemini);
+        let only_disabled = |p| p == LlmProviderId::Gemini;
+        assert!(select_candidate_routes_with(&routes, only_disabled).is_empty());
+        assert!(ai_routes_readiness_error_with(&routes, only_disabled).is_some());
+    }
+
+    #[test]
+    fn local_mode_requires_a_loopback_endpoint() {
+        for base in [
+            "http://localhost:11434",
+            "http://127.0.0.1:8000/v1",
+            "http://[::1]:1234",
+        ] {
+            assert!(local_endpoint(LlmProviderId::Custom, Some(base)));
+        }
+        for base in [
+            "http://localhost.example.org",
+            "http://localhost@outside.example",
+            "file:///tmp/a",
+            "https://192.168.1.1",
+            "",
+        ] {
+            assert!(!local_endpoint(LlmProviderId::Custom, Some(base)));
+        }
+        assert!(!local_endpoint(
+            LlmProviderId::Gemini,
+            Some("http://localhost")
+        ));
+        assert!(local_endpoint(LlmProviderId::Ollama, None));
     }
 
     #[test]
@@ -307,10 +541,7 @@ mod tests {
         // No route active and no key: nothing may run (before, every route was tried,
         // including the Custom placeholder https://api.example.com/v1).
         assert!(select_candidate_routes_with(&all_off, |_| false).is_empty());
-        // A stored key used as backup never pulls in the inactive Ollama or Custom routes.
-        let picked = select_candidate_routes_with(&all_off, |p| p == LlmProviderId::Openai);
-        assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].provider, LlmProviderId::Openai);
+        assert!(select_candidate_routes_with(&all_off, |_| true).is_empty());
 
         // An active Custom route with the placeholder or an empty URL is skipped.
         let routes = vec![
@@ -348,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_error_allows_any_stored_key_even_if_another_route_enabled() {
+    fn readiness_ignores_disabled_cloud_routes() {
         let routes = vec![
             ProviderRoute {
                 provider: LlmProviderId::Gemini,
@@ -365,10 +596,36 @@ mod tests {
                 advanced: CustomAdvanced::default(),
             },
         ];
-        assert_eq!(
-            ai_routes_readiness_error_with(&routes, |p| p == LlmProviderId::Gemini),
-            None
-        );
+        assert!(ai_routes_readiness_error_with(&routes, |p| p == LlmProviderId::Gemini).is_some());
+    }
+
+    #[test]
+    fn missing_model_and_invalid_endpoints_do_not_receive_requests() {
+        let mut missing = route(LlmProviderId::Gemini, None, true);
+        missing.model = " ".to_string();
+        for (candidate, guidance) in [
+            (missing, "model name"),
+            (
+                route(LlmProviderId::Ollama, Some("bad-address"), true),
+                "Base URL",
+            ),
+            (
+                route(
+                    LlmProviderId::Custom,
+                    Some("https://API.EXAMPLE.COM/v1/"),
+                    true,
+                ),
+                "Base URL",
+            ),
+        ] {
+            let routes = [candidate];
+            assert!(select_candidate_routes_with(&routes, |_| true).is_empty());
+            assert!(
+                ai_routes_readiness_error_with(&routes, |_| true)
+                    .unwrap()
+                    .contains(guidance)
+            );
+        }
     }
 
     #[test]
@@ -391,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn select_candidate_routes_with_does_not_duplicate_when_all_disabled() {
+    fn disabling_all_routes_disables_inference() {
         let routes = vec![ProviderRoute {
             provider: LlmProviderId::Gemini,
             model: "gemini-2.5-flash".to_string(),
@@ -400,7 +657,7 @@ mod tests {
             advanced: CustomAdvanced::default(),
         }];
         let picked = select_candidate_routes_with(&routes, |p| p == LlmProviderId::Gemini);
-        assert_eq!(picked.len(), 1);
+        assert!(picked.is_empty());
     }
 
     #[test]

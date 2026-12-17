@@ -1,3 +1,4 @@
+pub mod audio_queue;
 pub mod macos;
 pub mod traits;
 pub mod windows;

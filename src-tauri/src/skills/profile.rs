@@ -11,7 +11,36 @@ pub struct CandidateProfile {
     pub job_description: String,
 }
 
+/// Only field choices are stored in a chat, never a copy of the profile.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProfileSelection {
+    pub resume_summary: bool,
+    pub target_role: bool,
+    pub job_description: bool,
+}
+
 impl CandidateProfile {
+    pub fn selected(&self, fields: ProfileSelection) -> Self {
+        Self {
+            resume_summary: if fields.resume_summary {
+                self.resume_summary.clone()
+            } else {
+                String::new()
+            },
+            target_role: if fields.target_role {
+                self.target_role.clone()
+            } else {
+                String::new()
+            },
+            job_description: if fields.job_description {
+                self.job_description.clone()
+            } else {
+                String::new()
+            },
+        }
+    }
+
     pub fn to_prompt_context(&self) -> String {
         let mut parts = Vec::new();
         if !self.target_role.trim().is_empty() {
@@ -58,6 +87,29 @@ pub fn save_profile(app: &AppHandle, profile: &CandidateProfile) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_context_defaults_off_and_only_uses_selected_fields() {
+        let profile = CandidateProfile {
+            resume_summary: "resume".into(),
+            target_role: "role".into(),
+            job_description: "job".into(),
+        };
+        assert!(
+            profile
+                .selected(ProfileSelection::default())
+                .to_prompt_context()
+                .is_empty()
+        );
+        let fields = ProfileSelection {
+            target_role: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            profile.selected(fields).to_prompt_context(),
+            "Target Role: role"
+        );
+    }
 
     #[test]
     fn legacy_profile_json_without_job_description_loads_cleanly() {

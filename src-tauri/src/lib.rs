@@ -3,10 +3,15 @@ pub mod config;
 pub mod logger;
 pub mod pipeline;
 pub mod platform;
+mod shortcuts;
 pub mod skills;
 pub mod stt;
 pub mod updater;
 pub mod window_coordinator;
+mod work;
+use config::settings::ImagePolicy;
+use skills::profile::ProfileSelection;
+use work::{Job, Work};
 
 use ai::providers::verify_provider_api_key;
 use ai::router::{StreamDelta, ai_routes_readiness_error};
@@ -23,7 +28,7 @@ use skills::loader::save_custom_skill;
 use skills::profile::{CandidateProfile, load_profile, save_profile};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use stt::whisper::{DownloadControl, ModelDownloadProgress, WhisperModelSpec};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
@@ -38,6 +43,10 @@ use platform::windows::typer::WindowsKeyTyper;
 
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
+    work: Work,
+    lifecycle: Mutex<()>,
+    storage_warning: Mutex<Option<String>>,
+    purge_pending: AtomicBool,
     pub profile: Mutex<CandidateProfile>,
     pub chats: Mutex<ChatStore>,
     pub github_stats_cache: Mutex<Option<(std::time::Instant, GitHubRepoStats)>>,
@@ -45,11 +54,78 @@ pub struct AppState {
     pub pipeline: Arc<PipelineRuntime>,
     pub download_control: DownloadControl,
     pub active_download: AtomicBool,
-    pub panic_generation: AtomicU64,
+    active_benchmark: AtomicBool,
     pub updater: UpdaterRuntime,
-    pub voice_shortcut: Option<&'static str>,
+    shortcuts: Mutex<Vec<shortcuts::Status>>,
     #[cfg(target_os = "windows")]
     pub typer: WindowsKeyTyper,
+}
+
+impl AppState {
+    fn effective(&self) -> Result<AppSettings, String> {
+        Ok(self
+            .settings
+            .lock()
+            .map_err(|_| "Settings unavailable.")?
+            .effective())
+    }
+
+    fn network(&self) -> Result<Job, String> {
+        let job = self.work.background()?;
+        if self.effective()?.local_only {
+            return Err("Local only is on. Network access is disabled.".into());
+        }
+        Ok(job)
+    }
+
+    fn provider_client(
+        &self,
+        provider: LlmProviderId,
+        base: Option<&str>,
+    ) -> Result<(Job, &reqwest::Client), String> {
+        let job = self.work.background()?;
+        let local = ai::router::local_endpoint(provider, base);
+        if !local && self.effective()?.local_only {
+            return Err("Local only is on. Choose a loopback endpoint.".into());
+        }
+        Ok((
+            job,
+            if local {
+                &self.pipeline.local_client
+            } else {
+                &self.pipeline.http_client
+            },
+        ))
+    }
+
+    fn begin_answer(
+        &self,
+        id: &str,
+        session: Option<String>,
+    ) -> Result<(Job, String, AppSettings), String> {
+        let (job, target) = {
+            let chats = self.chats.lock().map_err(|_| "Chat storage unavailable.")?;
+            let target = session.unwrap_or_else(|| chats.active_session_id.clone());
+            let chat = chats
+                .sessions
+                .iter()
+                .find(|s| s.id == target)
+                .ok_or("Chat no longer exists.")?;
+            if chat.entries.iter().any(|e| e.id == id) {
+                return Err("Duplicate request.".into());
+            }
+            (self.work.begin(id, Some(&target))?, target)
+        };
+        let settings = self.effective()?;
+        if let Some(err) = ai_routes_readiness_error(&settings.routes) {
+            return Err(if settings.local_only {
+                "Local only is on. Enable Ollama or a Custom endpoint on this PC.".to_string()
+            } else {
+                err
+            });
+        }
+        Ok((job, target, settings))
+    }
 }
 
 struct ActiveFlagGuard<'a>(&'a AtomicBool);
@@ -72,14 +148,18 @@ pub struct GitHubRepoStats {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrapPayload {
+    pub paused: bool,
+    pub storage_warning: Option<String>,
     pub os: &'static str,
-    pub voice_shortcut: Option<&'static str>,
+    pub voice_shortcut: Option<String>,
+    pub shortcut_status: Vec<shortcuts::Status>,
     pub settings: AppSettings,
     pub stealth: StealthStatus,
     pub visibility: HudVisibilitySnapshot,
     pub api_keys_configured: HashMap<String, bool>,
     pub chats: Vec<ChatSession>,
     pub active_chat_id: String,
+    pub chat_revision: u64,
 }
 
 fn key_presence_map() -> HashMap<String, bool> {
@@ -109,23 +189,39 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
     stealth.non_activating = settings.stealth.non_activating;
     stealth.capture_excluded = settings.stealth.exclude_from_capture;
     stealth.layered_stripped = settings.stealth.opaque_mode || !settings.stealth.click_through;
-    let (chats, active_chat_id) = state
+    let (chats, active_chat_id, chat_revision) = state
         .chats
         .lock()
-        .map(|c| (c.sessions.clone(), c.active_session_id.clone()))
+        .map(|c| (c.sessions.clone(), c.active_session_id.clone(), c.revision))
         .unwrap_or_else(|_| {
             let def = ChatStore::default();
-            (def.sessions, def.active_session_id)
+            (def.sessions, def.active_session_id, def.revision)
         });
+    let shortcut_status = state
+        .shortcuts
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
     AppBootstrapPayload {
+        paused: state.work.paused(),
+        storage_warning: state
+            .storage_warning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
         os: std::env::consts::OS,
-        voice_shortcut: state.voice_shortcut,
+        voice_shortcut: shortcut_status
+            .iter()
+            .find(|s| s.id == "voice")
+            .and_then(|s| s.registered.clone()),
+        shortcut_status,
         settings,
         stealth,
         visibility: state.coordinator.snapshot(),
         api_keys_configured: key_presence_map(),
         chats,
         active_chat_id,
+        chat_revision,
     }
 }
 
@@ -142,6 +238,9 @@ async fn get_github_repo_stats(
     state: State<'_, AppState>,
 ) -> Result<Option<GitHubRepoStats>, String> {
     let Some(repository) = option_env!("RUSTCLUELY_REPOSITORY").filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(job) = state.network() else {
         return Ok(None);
     };
     let repo_api = format!("https://api.github.com/repos/{repository}");
@@ -166,7 +265,9 @@ async fn get_github_repo_stats(
         .timeout(std::time::Duration::from_secs(6))
         .send();
 
-    let (repo_res, releases_res) = tokio::join!(repo_req, releases_req);
+    let (repo_res, releases_res) = job
+        .run(async { Ok(tokio::join!(repo_req, releases_req)) })
+        .await?;
     let repo_resp = repo_res.map_err(|e| format!("GitHub repo request failed: {e}"))?;
     if !repo_resp.status().is_success() {
         return Err(format!("GitHub repo HTTP {}", repo_resp.status()));
@@ -216,14 +317,7 @@ fn reset_settings_to_defaults(
         onboarding_completed: true,
         ..Default::default()
     };
-    save_settings(&app, &next)?;
-    {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        *guard = next.clone();
-    }
+    replace_settings(&app, &state, &next)?;
     let _ = state
         .coordinator
         .apply_stealth_to_all(&app, &next.stealth)?;
@@ -258,21 +352,59 @@ fn restart_onboarding(app: AppHandle, state: State<AppState>) -> Result<(), Stri
     Ok(())
 }
 
+fn replace_settings(
+    app: &AppHandle,
+    state: &AppState,
+    next: &AppSettings,
+) -> Result<AppSettings, String> {
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
+    if next.live_watch_enabled {
+        state.work.ready()?;
+    }
+    ai::custom_request::check_routes(&next.routes)?;
+    let prev = {
+        let mut guard = state.settings.lock().map_err(|_| "Settings unavailable.")?;
+        save_settings(app, next)?;
+        if guard.local_only != next.local_only
+            || guard.image_policy != next.image_policy
+            || guard.routes != next.routes
+        {
+            if next.local_only && !guard.local_only {
+                state.work.cancel_all();
+            } else {
+                state.work.cancel_answers();
+            }
+        }
+        if next.local_only && !guard.local_only {
+            state.download_control.cancel();
+            let _ = state.updater.cancel_download(app);
+        }
+        std::mem::replace(&mut *guard, next.clone())
+    };
+    if prev.shortcuts != next.shortcuts {
+        register_global_shortcuts(app);
+    }
+    if prev.restores_cloud_voice(next) {
+        // Lifting a network restriction is not consent to upload a running
+        // microphone. Require a fresh start with the restored cloud engine.
+        let _ = state.pipeline.abort_listening();
+        let _ = app.emit("hud:listening-changed", false);
+    } else if prev.listener_settings_differ(next) {
+        restart_listener_with(app, state, &next.effective());
+    }
+    Ok(prev)
+}
+
 #[tauri::command]
 fn update_settings(
     app: AppHandle,
     state: State<AppState>,
     next: AppSettings,
 ) -> Result<StealthStatus, String> {
-    ai::custom_request::check_routes(&next.routes)?;
-    save_settings(&app, &next)?;
-    let prev = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        std::mem::replace(&mut *guard, next.clone())
-    };
+    let prev = replace_settings(&app, &state, &next)?;
     let stealth = if stealth_hw_changed(&prev.stealth, &next.stealth) {
         state
             .coordinator
@@ -285,9 +417,6 @@ fn update_settings(
         status
     };
     let _ = app.emit("hud:settings-updated", &next);
-    if prev.listener_settings_differ(&next) {
-        restart_listener_with(&app, &state, &next);
-    }
     Ok(stealth)
 }
 
@@ -295,10 +424,12 @@ fn update_settings(
 /// (engine, model, language, audio source, pause time, live captions) restarts it with the new
 /// settings.
 fn restart_listener_with(app: &AppHandle, state: &AppState, next: &AppSettings) {
-    if !state.pipeline.is_listening() {
+    let restart = state.pipeline.is_listening() && !state.work.paused();
+    // A graceful Stop may still be draining queued speech on a previous engine.
+    let _ = state.pipeline.abort_listening();
+    if !restart {
         return;
     }
-    // start_listening stops the old listener first (its trailing speech still drains).
     match state.pipeline.start_listening(app.clone(), next.clone()) {
         Ok(()) => info!("live audio listening restarted with new voice settings"),
         Err(err) => {
@@ -316,7 +447,47 @@ fn set_provider_api_key(
     provider: String,
     api_key: String,
 ) -> Result<HashMap<String, bool>, String> {
+    if api_key.trim().is_empty() || !key_presence_map().contains_key(&provider) {
+        return Err("Enter a key for a known provider. Use Remove saved key to delete one.".into());
+    }
     secrets::store_api_key(&provider, &api_key)?;
+    let status = key_presence_map();
+    let _ = app.emit("hud:keys-updated", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+fn remove_provider_api_key(
+    app: AppHandle,
+    state: State<AppState>,
+    provider: String,
+) -> Result<HashMap<String, bool>, String> {
+    if !key_presence_map().contains_key(&provider) {
+        return Err("Unknown provider.".into());
+    }
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
+    secrets::delete_api_key(&provider)?;
+    state.work.cancel_answers();
+    let settings = state.effective()?;
+    let voice_key = match settings.stt_engine {
+        config::settings::SttEngineMode::LocalWhisper => false,
+        mode => match provider.as_str() {
+            "gemini" => matches!(mode, config::settings::SttEngineMode::GeminiLive),
+            "groq" => matches!(mode, config::settings::SttEngineMode::GroqWhisper),
+            "deepgram" => matches!(mode, config::settings::SttEngineMode::Deepgram),
+            "azure_speech" | "azure_region" => {
+                matches!(mode, config::settings::SttEngineMode::AzureRest)
+            }
+            _ => false,
+        },
+    };
+    if voice_key {
+        let _ = state.pipeline.abort_listening();
+        let _ = app.emit("hud:listening-changed", false);
+    }
     let status = key_presence_map();
     let _ = app.emit("hud:keys-updated", &status);
     Ok(status)
@@ -348,15 +519,44 @@ fn stop_auto_watch(app: &AppHandle, state: &AppState) {
     let _ = app.emit("hud:settings-updated", &updated);
 }
 
+/// Serialize start and pause so that an in-progress start cannot re-arm capture
+/// after the user has paused it. Resume only clears the gate.
+fn privacy_pause(app: &AppHandle, state: &AppState, paused: bool) -> Result<(), String> {
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
+    state.work.set_paused(paused);
+    if paused {
+        let _ = state.pipeline.abort_listening();
+        let _ = app.emit("hud:listening-changed", false);
+        stop_auto_watch(app, state);
+        if let Ok(settings) = state.effective() {
+            let _ = state.coordinator.close_snipper(app, &settings.stealth);
+        }
+        #[cfg(target_os = "windows")]
+        state.typer.cancel();
+        state.download_control.cancel();
+        let _ = state.updater.cancel_download(app);
+    }
+    let _ = app.emit("hud:privacy-paused", paused);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_privacy_pause(app: AppHandle, state: State<AppState>, paused: bool) -> Result<(), String> {
+    privacy_pause(&app, &state, paused)
+}
+
 fn execute_panic_wipe(app: &AppHandle, state: &AppState) -> Result<HudVisibilitySnapshot, String> {
-    state.panic_generation.fetch_add(1, Ordering::SeqCst);
+    state.work.cancel_all();
     // Drop queued audio instead of the graceful drain, which can send speech to a cloud STT.
     let _ = state.pipeline.abort_listening();
     stop_auto_watch(app, state);
     state.pipeline.clear_history();
     if let Ok(mut chats) = state.chats.lock() {
         chats.reset_all_sessions();
-        let _ = save_chats(app, &chats);
+        persist_chats(app, state, &chats, true);
         let _ = app.emit("hud:chats-updated", &*chats);
     }
     #[cfg(target_os = "windows")]
@@ -419,7 +619,12 @@ fn close_answer_deck(app: AppHandle, state: State<AppState>) -> Result<(), Strin
 
 #[tauri::command]
 fn open_snipper(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
+    state.work.ready()?;
+    let settings = state.effective()?;
     if let Some(err) = ai_routes_readiness_error(&settings.routes) {
         return Err(err);
     }
@@ -509,10 +714,7 @@ fn complete_onboarding(
     ai::custom_request::check_routes(&next.routes)?;
     let mut final_settings = next;
     final_settings.onboarding_completed = true;
-    save_settings(&app, &final_settings)?;
-    if let Ok(mut guard) = state.settings.lock() {
-        *guard = final_settings.clone();
-    }
+    replace_settings(&app, &state, &final_settings)?;
     state.coordinator.set_window_visible(
         &app,
         "onboarding",
@@ -529,11 +731,15 @@ fn complete_onboarding(
 
 #[tauri::command]
 fn start_listening(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let settings = state
-        .settings
+    let _guard = state
+        .lifecycle
         .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .clone();
+        .map_err(|_| "Controls unavailable.")?;
+    state.work.ready()?;
+    if state.active_benchmark.load(Ordering::Acquire) {
+        return Err("Wait for the voice sample to finish.".into());
+    }
+    let settings = state.effective()?;
     state
         .pipeline
         .start_listening(app.clone(), settings.clone())?;
@@ -550,10 +756,86 @@ fn start_listening(app: AppHandle, state: State<AppState>) -> Result<(), String>
 
 #[tauri::command]
 fn stop_listening(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
     state.pipeline.stop_listening()?;
     let _ = app.emit("hud:listening-changed", false);
     info!("live audio listening stopped");
     Ok(())
+}
+
+/// Called while the chat lock is held. A failed deletion must still purge old
+/// backup copies when the next save succeeds.
+fn persist_chats(app: &AppHandle, state: &AppState, chats: &ChatStore, purge: bool) {
+    let purge = purge || state.purge_pending.load(Ordering::Acquire);
+    let warning = save_chats(app, chats, purge).err();
+    state
+        .purge_pending
+        .store(purge && warning.is_some(), Ordering::Release);
+    let mut current = state
+        .storage_warning
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *current != warning {
+        *current = warning;
+        let _ = app.emit("hud:storage-warning", &*current);
+    }
+}
+
+#[tauri::command]
+fn retry_chat_save(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let chats = state
+        .chats
+        .lock()
+        .map_err(|_| "Chat storage is unavailable.")?;
+    persist_chats(&app, &state, &chats, false);
+    match state
+        .storage_warning
+        .lock()
+        .map_err(|_| "Chat storage is unavailable.")?
+        .clone()
+    {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+fn set_chat_profile(
+    app: AppHandle,
+    state: State<AppState>,
+    session_id: String,
+    fields: ProfileSelection,
+) -> Result<ChatStore, String> {
+    let mut chats = state
+        .chats
+        .lock()
+        .map_err(|_| "Chat storage is unavailable.")?;
+    let chat = chats
+        .sessions
+        .iter_mut()
+        .find(|c| c.id == session_id)
+        .ok_or("Chat no longer exists.")?;
+    if chat.profile_fields != fields {
+        state.work.cancel_chat(&session_id);
+        chat.profile_fields = fields;
+        chats.revision += 1;
+        persist_chats(&app, &state, &chats, false);
+        let _ = app.emit("hud:chats-updated", &*chats);
+    }
+    Ok(chats.clone())
+}
+
+#[tauri::command]
+fn stop_answer(state: State<AppState>, request_id: String) {
+    state.work.cancel(&request_id);
+}
+
+#[tauri::command]
+fn review_image(state: State<AppState>, request_id: String, allow: bool) -> Result<(), String> {
+    state.work.decide(&request_id, allow)
 }
 
 fn sync_active_chat_history(state: &AppState, store: &ChatStore) {
@@ -574,7 +856,7 @@ fn create_chat_session(app: AppHandle, state: State<AppState>) -> Result<ChatSto
             .lock()
             .map_err(|_| "chats lock poisoned".to_string())?;
         guard.create_session();
-        save_chats(&app, &guard)?;
+        persist_chats(&app, &state, &guard, false);
         switch_active_chat_history(&state, &guard);
         guard.clone()
     };
@@ -595,7 +877,7 @@ fn select_chat_session(
             .lock()
             .map_err(|_| "chats lock poisoned".to_string())?;
         guard.select_session(&session_id)?;
-        save_chats(&app, &guard)?;
+        persist_chats(&app, &state, &guard, false);
         switch_active_chat_history(&state, &guard);
         guard.clone()
     };
@@ -615,7 +897,8 @@ fn delete_chat_session(
             .lock()
             .map_err(|_| "chats lock poisoned".to_string())?;
         guard.delete_session(&session_id)?;
-        save_chats(&app, &guard)?;
+        state.work.cancel_chat(&session_id);
+        persist_chats(&app, &state, &guard, true);
         switch_active_chat_history(&state, &guard);
         guard.clone()
     };
@@ -629,7 +912,7 @@ fn clear_session_history(app: AppHandle, state: State<AppState>) {
     // Starts a fresh active chat while keeping previous stored chats accessible via < >.
     if let Ok(mut guard) = state.chats.lock() {
         guard.create_session();
-        let _ = save_chats(&app, &guard);
+        persist_chats(&app, &state, &guard, false);
         switch_active_chat_history(&state, &guard);
         let _ = app.emit("hud:chats-updated", &*guard);
     } else {
@@ -657,7 +940,7 @@ fn emit_loading_answer_card(
     preview_prompt: &str,
 ) {
     if let Ok(mut chats) = state.chats.lock() {
-        chats.upsert_entry_init(
+        if !chats.upsert_entry_init(
             session_id,
             StoredAnswerEntry {
                 id: request_id.to_string(),
@@ -674,7 +957,9 @@ fn emit_loading_answer_card(
                 error: None,
                 created_at: now_ms(),
             },
-        );
+        ) {
+            return;
+        }
         let _ = app.emit("hud:chats-updated", &*chats);
     }
     let _ = state
@@ -698,6 +983,9 @@ fn emit_answer_error_delta(
     err: &str,
 ) {
     if let Ok(mut chats) = state.chats.lock() {
+        if !chats.sessions.iter().any(|s| s.id == session_id) {
+            return;
+        }
         chats.finalize_entry(
             session_id,
             request_id,
@@ -707,7 +995,7 @@ fn emit_answer_error_delta(
             None,
             Some(err.to_string()),
         );
-        let _ = save_chats(app, &chats);
+        persist_chats(app, state, &chats, false);
         let _ = app.emit("hud:chats-updated", &*chats);
     }
     let delta = StreamDelta {
@@ -739,20 +1027,97 @@ struct StreamDispatchRequest {
     image_jpeg: Option<Vec<u8>>,
 }
 
-async fn dispatch_answer_prompt(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    req: StreamDispatchRequest,
-) -> Result<(), String> {
-    let start_panic_gen = state.panic_generation.load(Ordering::Acquire);
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+#[tauri::command]
+fn preview_chat_context(
+    app: AppHandle,
+    state: State<AppState>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let settings = state.effective()?;
+    let (fields, history) = {
+        let chats = state.chats.lock().map_err(|_| "Chat unavailable.")?;
+        let chat = chats
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .ok_or("Chat no longer exists.")?;
+        (chat.profile_fields, chats.history_messages_for(&session_id))
+    };
     let profile = state
         .profile
         .lock()
-        .map_err(|_| "profile lock poisoned".to_string())?
-        .clone();
+        .map_err(|_| "Profile unavailable.")?
+        .selected(fields);
+    let system = skills::loader::resolve_system_prompt(
+        Some(&app),
+        &settings.active_skill,
+        &settings.coding_language,
+        Some(&profile.to_prompt_context()),
+    );
+    let history: Vec<_> = history
+        .iter()
+        .map(|m| serde_json::json!({"role":m.role,"text":m.text}))
+        .collect();
+    Ok(
+        serde_json::json!({"system":system,"history":history,"destinations":ai::router::destinations(&settings.routes)}),
+    )
+}
 
-    let history_for_session = if let Ok(mut chats) = state.chats.lock() {
+async fn approve_image(
+    app: &AppHandle,
+    job: &Job,
+    req: &StreamDispatchRequest,
+    settings: &AppSettings,
+    profile: &CandidateProfile,
+) -> Result<(), String> {
+    use base64::Engine;
+    let Some(jpeg) = &req.image_jpeg else {
+        return Ok(());
+    };
+    match settings.image_policy {
+        ImagePolicy::TextOnly => return Err("Text only is on. No image was sent.".into()),
+        ImagePolicy::Allow => return job.check(),
+        ImagePolicy::Ask => {}
+    }
+    let response = job.review()?;
+    let payload = serde_json::json!({
+        "sessionId":req.session_id,"requestId":req.request_id,"profile":profile,"prompt":req.prompt,
+        "image":format!("data:image/jpeg;base64,{}",base64::engine::general_purpose::STANDARD.encode(jpeg)),
+        "destinations":ai::router::destinations(&settings.routes),
+    });
+    app.emit_to("answer", "hud:image-review", payload)
+        .map_err(|_| "Image preview unavailable. Nothing sent.")?;
+    let result = job
+        .run(async {
+            match tokio::time::timeout(std::time::Duration::from_secs(90), response).await {
+                Ok(Ok(true)) => Ok(()),
+                Ok(Ok(false)) => Err("Image declined. Nothing sent.".into()),
+                _ => Err("Image approval expired. Nothing sent.".into()),
+            }
+        })
+        .await;
+    let _ = app.emit_to("answer", "hud:image-review-closed", &req.request_id);
+    result
+}
+
+async fn dispatch_answer_prompt(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    job: &Job,
+    req: StreamDispatchRequest,
+) -> Result<(), String> {
+    let mut settings = state.effective()?;
+    settings.routes = ai::router::select_candidate_routes_with(&settings.routes, |p| {
+        secrets::load_api_key(ai::router::provider_name(p)).is_some()
+    });
+    let (history_for_session, fields) = {
+        let mut chats = state.chats.lock().map_err(|_| "Chat unavailable.")?;
+        let fields = chats
+            .sessions
+            .iter()
+            .find(|s| s.id == req.session_id)
+            .ok_or("Chat no longer exists.")?
+            .profile_fields;
         let hist = chats.history_messages_for(&req.session_id);
         chats.upsert_entry_init(
             &req.session_id,
@@ -774,18 +1139,18 @@ async fn dispatch_answer_prompt(
             },
         );
         let _ = app.emit("hud:chats-updated", &*chats);
-        hist
-    } else {
-        state.pipeline.snapshot_history()
+        (hist, fields)
     };
-
-    if state.panic_generation.load(Ordering::Acquire) != start_panic_gen {
-        return Err("Cancelled by panic wipe".to_string());
+    let profile = state
+        .profile
+        .lock()
+        .map_err(|_| "Profile unavailable.")?
+        .selected(fields);
+    if job.check().is_ok() {
+        let _ = state
+            .coordinator
+            .open_answer_deck_if_visible(app, settings.window_gap_px);
     }
-    // Auto-Watch ticks and answers that finish capture after a Hide must not show the deck.
-    state
-        .coordinator
-        .open_answer_deck_if_visible(app, settings.window_gap_px)?;
 
     let mut init_payload = serde_json::json!({
         "sessionId": req.session_id,
@@ -807,9 +1172,10 @@ async fn dispatch_answer_prompt(
     let mut last_error: Option<String> = None;
     let mut partial_answer = String::new();
 
-    let stream_res = state
-        .pipeline
-        .run_prompt_with_stream(
+    let stream_res = async {
+        job.check()?;
+        approve_image(app, job, &req, &settings, &profile).await?;
+        job.run(state.pipeline.run_prompt_with_stream(
             app,
             &settings,
             &profile,
@@ -819,13 +1185,9 @@ async fn dispatch_answer_prompt(
                 image_jpeg: req.image_jpeg,
                 history_override: Some(history_for_session),
             },
+            job,
             |delta| {
-                if app
-                    .state::<AppState>()
-                    .panic_generation
-                    .load(Ordering::Acquire)
-                    != start_panic_gen
-                {
+                if job.check().is_err() {
                     return;
                 }
                 if delta.provider.is_some() {
@@ -854,12 +1216,10 @@ async fn dispatch_answer_prompt(
                     },
                 );
             },
-        )
-        .await;
-
-    if state.panic_generation.load(Ordering::Acquire) != start_panic_gen {
-        return Err("Cancelled by panic wipe".to_string());
+        ))
+        .await
     }
+    .await;
 
     let (final_content, final_error) = match &stream_res {
         Ok(answer) => (Some(answer.clone()), None),
@@ -871,6 +1231,9 @@ async fn dispatch_answer_prompt(
     };
 
     if let Ok(mut chats) = state.chats.lock() {
+        if !chats.sessions.iter().any(|c| c.id == target_session_id) {
+            return Err(work::STOPPED.into());
+        }
         chats.finalize_entry(
             &target_session_id,
             &request_id_copy,
@@ -880,7 +1243,7 @@ async fn dispatch_answer_prompt(
             final_content,
             final_error,
         );
-        let _ = save_chats(app, &chats);
+        persist_chats(app, state, &chats, false);
         sync_active_chat_history(state, &chats);
         let _ = app.emit("hud:chats-updated", &*chats);
     }
@@ -893,17 +1256,14 @@ async fn capture_and_solve(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
+    session_id: Option<String>,
     rect: Option<CaptureRect>,
     custom_prompt: Option<String>,
     skip_if_unchanged: bool,
 ) -> Result<CaptureSummary, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .clone();
-    if let Some(err) = ai_routes_readiness_error(&settings.routes) {
-        return Err(err);
+    let (job, target_session_id, settings) = state.begin_answer(&request_id, session_id)?;
+    if skip_if_unchanged && !settings.live_watch_enabled {
+        return Err("Auto-Watch is off.".into());
     }
     let (scale, origin_override) = if rect.is_some() {
         app.get_webview_window("snipper")
@@ -927,13 +1287,6 @@ async fn capture_and_solve(
         (s, None)
     };
 
-    let panic_gen = state.panic_generation.load(Ordering::Acquire);
-    let target_session_id = state
-        .chats
-        .lock()
-        .map(|c| c.active_session_id.clone())
-        .unwrap_or_default();
-
     let source_kind = if rect.is_some() { "snip" } else { "screen" };
     if !skip_if_unchanged {
         let initial_preview = if rect.is_some() {
@@ -954,22 +1307,26 @@ async fn capture_and_solve(
 
     let pipeline = Arc::clone(&state.pipeline);
     let settings_for_cap = settings.clone();
-    let capture_res = tokio::task::spawn_blocking(move || {
-        pipeline.capture_screen_for_solve(
-            scale,
-            rect,
-            origin_override,
-            &settings_for_cap,
-            skip_if_unchanged,
-        )
-    })
-    .await
-    .map_err(|e| format!("capture worker panicked: {e}"))
-    .and_then(|r| r);
-
-    if state.panic_generation.load(Ordering::Acquire) != panic_gen {
-        return Err("Cancelled by panic wipe".to_string());
-    }
+    let stop = job.signal();
+    let capture_res = job
+        .run(async {
+            tokio::task::spawn_blocking(move || {
+                if *stop.borrow() {
+                    return Err(work::STOPPED.into());
+                }
+                pipeline.capture_screen_for_solve(
+                    scale,
+                    rect,
+                    origin_override,
+                    &settings_for_cap,
+                    skip_if_unchanged,
+                )
+            })
+            .await
+            .map_err(|e| format!("capture worker panicked: {e}"))
+            .and_then(|r| r)
+        })
+        .await;
 
     let (summary, base_prompt, jpeg) = match capture_res {
         Ok(val) => val,
@@ -982,6 +1339,13 @@ async fn capture_and_solve(
         }
     };
 
+    if skip_if_unchanged && jpeg.is_some() && settings.image_policy != ImagePolicy::Allow {
+        let _ = app.emit("hud:watch-image-skipped", ());
+        return Ok(CaptureSummary {
+            skipped_unchanged: true,
+            ..summary
+        });
+    }
     if summary.skipped_unchanged {
         return Ok(summary);
     }
@@ -994,6 +1358,7 @@ async fn capture_and_solve(
     if let Err(err) = dispatch_answer_prompt(
         &app,
         &state,
+        &job,
         StreamDispatchRequest {
             session_id: target_session_id,
             request_id: request_id.clone(),
@@ -1018,21 +1383,15 @@ async fn ask_ai_prompt(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
+    session_id: Option<String>,
     prompt: String,
     source: Option<String>,
 ) -> Result<(), String> {
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    if let Some(err) = ai_routes_readiness_error(&settings.routes) {
-        return Err(err);
-    }
-    let target_session_id = state
-        .chats
-        .lock()
-        .map(|c| c.active_session_id.clone())
-        .unwrap_or_default();
+    let (job, target_session_id, _) = state.begin_answer(&request_id, session_id)?;
     dispatch_answer_prompt(
         &app,
         &state,
+        &job,
         StreamDispatchRequest {
             session_id: target_session_id,
             request_id,
@@ -1051,18 +1410,10 @@ async fn solve_dropped_file(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
+    session_id: Option<String>,
     path: String,
 ) -> Result<(), String> {
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    if let Some(err) = ai_routes_readiness_error(&settings.routes) {
-        return Err(err);
-    }
-    let panic_gen = state.panic_generation.load(Ordering::Acquire);
-    let target_session_id = state
-        .chats
-        .lock()
-        .map(|c| c.active_session_id.clone())
-        .unwrap_or_default();
+    let (job, target_session_id, settings) = state.begin_answer(&request_id, session_id)?;
     emit_loading_answer_card(
         &app,
         &state,
@@ -1074,16 +1425,20 @@ async fn solve_dropped_file(
     );
     let pipeline = Arc::clone(&state.pipeline);
     let drop_path = PathBuf::from(path);
-    let prepared = tokio::task::spawn_blocking(move || {
-        pipeline.prepare_dropped_file_for_solve(&drop_path, &settings)
-    })
-    .await
-    .map_err(|e| format!("drop worker panicked: {e}"))
-    .and_then(|r| r);
-
-    if state.panic_generation.load(Ordering::Acquire) != panic_gen {
-        return Err("Cancelled by panic wipe".to_string());
-    }
+    let stop = job.signal();
+    let prepared = job
+        .run(async {
+            tokio::task::spawn_blocking(move || {
+                if *stop.borrow() {
+                    return Err(work::STOPPED.into());
+                }
+                pipeline.prepare_dropped_file_for_solve(&drop_path, &settings)
+            })
+            .await
+            .map_err(|e| format!("drop worker panicked: {e}"))
+            .and_then(|r| r)
+        })
+        .await;
 
     let prepared = match prepared {
         Ok(p) => p,
@@ -1097,6 +1452,7 @@ async fn solve_dropped_file(
     dispatch_answer_prompt(
         &app,
         &state,
+        &job,
         StreamDispatchRequest {
             session_id: target_session_id,
             request_id,
@@ -1116,8 +1472,40 @@ fn read_dropped_text(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn list_whisper_models(state: State<AppState>) -> Vec<WhisperModelSpec> {
-    state.pipeline.whisper.list_models()
+async fn benchmark_voice_model(
+    state: State<'_, AppState>,
+    model_id: WhisperModelId,
+) -> Result<stt::benchmark::Measurement, String> {
+    let job = state.work.background()?;
+    let live = {
+        let _guard = state
+            .lifecycle
+            .lock()
+            .map_err(|_| "Voice controls unavailable.")?;
+        if state.pipeline.is_listening() || state.pipeline.is_draining() {
+            return Err(
+                "Stop listening and wait for the last voice turn before trying a sample.".into(),
+            );
+        }
+        let live = state.effective()?.live_captions;
+        if state.active_benchmark.swap(true, Ordering::AcqRel) {
+            return Err("A voice sample is already running.".into());
+        }
+        live
+    };
+    let _flag = ActiveFlagGuard(&state.active_benchmark);
+    let dir = state.pipeline.models_dir.clone();
+    tokio::task::spawn_blocking(move || stt::benchmark::measure(&dir, model_id, live, &job))
+        .await
+        .map_err(|e| format!("Voice sample failed. {e}"))?
+}
+
+#[tauri::command]
+async fn list_whisper_models(state: State<'_, AppState>) -> Result<Vec<WhisperModelSpec>, String> {
+    let engine = state.pipeline.whisper.clone();
+    tokio::task::spawn_blocking(move || engine.list_models())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1126,6 +1514,7 @@ async fn download_whisper_model(
     state: State<'_, AppState>,
     model_id: WhisperModelId,
 ) -> Result<String, String> {
+    let job = state.network()?;
     if state
         .active_download
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1139,10 +1528,8 @@ async fn download_whisper_model(
     // Send changes in whole percentages and state rather than an IPC event per network chunk.
     let mut last_progress: Option<ModelDownloadProgress> = None;
     info!(?model_id, "starting offline voice model download");
-    let path = state
-        .pipeline
-        .whisper
-        .download_model(
+    let path = job
+        .run(state.pipeline.whisper.download_model(
             &state.pipeline.download_client,
             model_id,
             &state.download_control,
@@ -1159,8 +1546,23 @@ async fn download_whisper_model(
                 }
                 last_progress = Some(prog);
             },
-        )
-        .await?;
+        ))
+        .await;
+    // A privacy cancellation drops the download future before its own final
+    // event. Clear progress in both windows, including the one that did not
+    // invoke this command.
+    if matches!(&path, Err(err) if err == work::STOPPED) {
+        state.download_control.cancel();
+        if let Some(mut progress) = last_progress {
+            progress.done = true;
+            progress.status = "cancelled".into();
+            progress.error = None;
+            for window in ["settings", "onboarding"] {
+                let _ = app.emit_to(window, "hud:voice-model-progress", &progress);
+            }
+        }
+    }
+    let path = path?;
     info!(?model_id, path = %path.display(), "offline voice model download complete");
     let _ = app.emit(
         "hud:whisper-models-updated",
@@ -1199,7 +1601,9 @@ async fn test_ai_route(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| secrets::load_api_key(ai::router::provider_name(route.provider)));
-    ai::route_test::test_route(&state.pipeline.http_client, &route, key.as_deref()).await
+    let (job, client) = state.provider_client(route.provider, route.base_url.as_deref())?;
+    job.run(ai::route_test::test_route(client, &route, key.as_deref()))
+        .await
 }
 
 #[tauri::command]
@@ -1225,13 +1629,14 @@ async fn verify_provider_key(
         .or_else(|| secrets::load_api_key(provider_str))
         .unwrap_or_default();
 
-    verify_provider_api_key(
-        &state.pipeline.http_client,
+    let (job, client) = state.provider_client(provider, base_url.as_deref())?;
+    job.run(verify_provider_api_key(
+        client,
         provider,
         base_url.as_deref(),
         &effective_key,
         &advanced.unwrap_or_default(),
-    )
+    ))
     .await
 }
 
@@ -1327,13 +1732,14 @@ async fn list_provider_models(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| secrets::load_api_key(ai::router::provider_name(provider)));
-    ai::model_list::list_provider_models(
-        &state.pipeline.http_client,
+    let (job, client) = state.provider_client(provider, base_url.as_deref())?;
+    job.run(ai::model_list::list_provider_models(
+        client,
         provider,
         base_url.as_deref(),
         key.as_deref(),
         &advanced.unwrap_or_default(),
-    )
+    ))
     .await
 }
 
@@ -1349,9 +1755,17 @@ fn save_candidate_profile(
     profile: CandidateProfile,
 ) -> Result<(), String> {
     save_profile(&app, &profile)?;
+    if let Ok(chats) = state.chats.lock() {
+        for chat in &chats.sessions {
+            if chat.profile_fields != ProfileSelection::default() {
+                state.work.cancel_chat(&chat.id);
+            }
+        }
+    }
     if let Ok(mut guard) = state.profile.lock() {
         *guard = profile;
     }
+    let _ = app.emit("hud:profile-changed", ());
     Ok(())
 }
 
@@ -1397,7 +1811,14 @@ async fn auto_type_text(
         let typer = state.typer.clone();
         let app_handle = app.clone();
         let text_for_fallback = text.clone();
-        let expected_gen = typer.reset();
+        let expected_gen = {
+            let _guard = state
+                .lifecycle
+                .lock()
+                .map_err(|_| "Controls unavailable.")?;
+            state.work.ready()?;
+            typer.reset()
+        };
 
         if delay_secs > 0 {
             let mut aborted = false;
@@ -1527,18 +1948,31 @@ async fn start_tap_type(
         let typer = state.typer.clone();
         let app_handle = app.clone();
         let text_for_fallback = text.clone();
+        let expected_gen = {
+            let _guard = state
+                .lifecycle
+                .lock()
+                .map_err(|_| "Controls unavailable.")?;
+            state.work.ready()?;
+            typer.reset()
+        };
         let res = tokio::task::spawn_blocking(move || {
-            typer.run_tap_session(&text, trim_indent, |state_str, typed_chars, total_chars| {
-                let _ = app_handle.emit(
-                    "hud:typer-state",
-                    TyperStateEvent {
-                        state: state_str,
-                        typed_chars,
-                        total_chars,
-                        remaining_secs: None,
-                    },
-                );
-            })
+            typer.run_tap_session(
+                &text,
+                trim_indent,
+                expected_gen,
+                |state_str, typed_chars, total_chars| {
+                    let _ = app_handle.emit(
+                        "hud:typer-state",
+                        TyperStateEvent {
+                            state: state_str,
+                            typed_chars,
+                            total_chars,
+                            remaining_secs: None,
+                        },
+                    );
+                },
+            )
         })
         .await
         .map_err(|e| format!("tap-typer task error: {e}"))?;
@@ -1635,7 +2069,9 @@ async fn check_for_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppUpdateState, String> {
-    Ok(state.updater.check_for_update(&app, false).await)
+    let job = state.network()?;
+    job.run(async { Ok(state.updater.check_for_update(&app, false).await) })
+        .await
 }
 
 #[tauri::command]
@@ -1644,6 +2080,7 @@ async fn install_app_update(
     state: State<'_, AppState>,
 ) -> Result<AppUpdateState, String> {
     let pipeline = Arc::clone(&state.pipeline);
+    let _job = state.network()?;
     let install_attempted = AtomicBool::new(false);
     let result = state
         .updater
@@ -1671,51 +2108,33 @@ fn cancel_app_update(app: AppHandle, state: State<AppState>) -> AppUpdateState {
     state.updater.cancel_download(&app)
 }
 
-// A graphics or recording utility may already own Alt+R. Only register one
-// combination, and tell every window which shortcut Windows actually granted.
-fn choose_voice_shortcut(mut register: impl FnMut(&'static str) -> bool) -> Option<&'static str> {
-    ["Alt+R", "Alt+Shift+M"]
-        .into_iter()
-        .find(|key| register(key))
-}
-
-fn register_voice_shortcut(app: &AppHandle) -> Option<&'static str> {
-    let selected = choose_voice_shortcut(|key| {
-        app.global_shortcut()
-            .on_shortcut(key, |handle, _, event| {
-                if event.state == ShortcutState::Pressed {
-                    let _ = handle.emit("hud:shortcut-mic", ());
-                }
-            })
-            .is_ok()
-    });
-    match selected {
-        Some(shortcut) => info!(shortcut, "registered voice shortcut"),
-        None => warn!("voice shortcuts unavailable, use the microphone button"),
-    }
-    selected
-}
-
 fn register_global_shortcuts(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let keys = state
+        .settings
+        .lock()
+        .map(|s| s.shortcuts.clone())
+        .unwrap_or_default();
     let gs = app.global_shortcut();
-    let specs: &[(&str, &str)] = &[
-        ("CommandOrControl+Shift+V", "visibility"),
-        ("CommandOrControl+Alt+Q", "panic"),
-        ("Alt+A", "click_through"),
-        ("CommandOrControl+Shift+S", "snap"),
-        ("CommandOrControl+Shift+A", "snip"),
-        ("CommandOrControl+Shift+C", "chat_focus"),
-        ("CommandOrControl+Comma", "settings"),
-    ];
-
-    for (accelerator, action) in specs {
-        let action_name = (*action).to_string();
-        if let Err(err) = gs.on_shortcut(*accelerator, move |app_handle, _shortcut, event| {
+    if let Err(err) = gs.unregister_all() {
+        warn!(error=%err, "Windows could not release the old shortcuts");
+    }
+    let next = shortcuts::bind(&keys, |action, shortcut| {
+        gs.on_shortcut(shortcut, move |app_handle, pressed, event| {
             if event.state != ShortcutState::Pressed {
                 return;
             }
             let state = app_handle.state::<AppState>();
-            match action_name.as_str() {
+            if state.work.paused() && matches!(action, "voice" | "snap" | "snip") {
+                return;
+            }
+            match action {
+                "voice" => {
+                    let _ = app_handle.emit("hud:shortcut-mic", ());
+                }
+                "pause" => {
+                    let _ = privacy_pause(app_handle, &state, !state.work.paused());
+                }
                 "visibility" => {
                     let stealth = state
                         .settings
@@ -1730,7 +2149,9 @@ fn register_global_shortcuts(app: &AppHandle) {
                     // Windows reports AltGr as Ctrl+Alt, and AltGr+Q types "@" on German
                     // layouts: type the character instead of wiping the session.
                     #[cfg(windows)]
-                    if platform::windows::altgr::retype_altgr_q() {
+                    if pressed.key == tauri_plugin_global_shortcut::Code::KeyQ
+                        && platform::windows::altgr::retype_altgr_q()
+                    {
                         return;
                     }
                     let _ = execute_panic_wipe(app_handle, &state);
@@ -1751,13 +2172,11 @@ fn register_global_shortcuts(app: &AppHandle) {
                     let _ = app_handle.emit("hud:shortcut-snap", ());
                 }
                 "snip" => {
-                    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-                    if let Some(err) = ai_routes_readiness_error(&settings.routes) {
-                        let _ = app_handle.emit_to("pill", "hud:feature-error", &err);
+                    if let Err(error) =
+                        open_snipper(app_handle.clone(), app_handle.state::<AppState>())
+                    {
+                        let _ = app_handle.emit_to("pill", "hud:feature-error", &error);
                     } else {
-                        let _ = state
-                            .coordinator
-                            .open_snipper(app_handle, &settings.stealth);
                         let _ = app_handle.emit("hud:shortcut-snip", ());
                     }
                 }
@@ -1771,15 +2190,18 @@ fn register_global_shortcuts(app: &AppHandle) {
                 }
                 _ => {}
             }
-        }) {
-            warn!(shortcut = %accelerator, error = %err, "failed registering global shortcut");
-            if *action == "settings" {
-                SETTINGS_HOTKEY_REGISTERED.store(false, Ordering::Release);
-            }
-        } else if *action == "settings" {
-            SETTINGS_HOTKEY_REGISTERED.store(true, Ordering::Release);
-        }
-    }
+        })
+        .map_err(|_| {
+            "Windows could not register this shortcut. Try another combination.".to_string()
+        })
+    });
+    SETTINGS_HOTKEY_REGISTERED.store(
+        next.iter()
+            .any(|s| s.id == "settings" && s.registered.is_some()),
+        Ordering::Release,
+    );
+    *state.shortcuts.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    let _ = app.emit("hud:shortcuts-changed", &next);
 }
 
 pub fn run() {
@@ -1821,7 +2243,7 @@ pub fn run() {
             }
             let loaded = load_settings(app.handle());
             let profile = load_profile(app.handle());
-            let chats = load_chats(app.handle());
+            let (chats, storage_warning) = load_chats(app.handle());
             let local_data = app
                 .path()
                 .app_local_data_dir()
@@ -1838,6 +2260,10 @@ pub fn run() {
             pipeline.set_history(chats.active_history_messages());
             app.manage(AppState {
                 settings: Mutex::new(loaded),
+                work: Work::default(),
+                lifecycle: Mutex::new(()),
+                storage_warning: Mutex::new(storage_warning),
+                purge_pending: AtomicBool::new(false),
                 profile: Mutex::new(profile),
                 chats: Mutex::new(chats),
                 github_stats_cache: Mutex::new(None),
@@ -1845,9 +2271,9 @@ pub fn run() {
                 pipeline,
                 download_control: DownloadControl::default(),
                 active_download: AtomicBool::new(false),
-                panic_generation: AtomicU64::new(0),
+                active_benchmark: AtomicBool::new(false),
                 updater: UpdaterRuntime::new(env!("CARGO_PKG_VERSION"), updates_enabled),
-                voice_shortcut: register_voice_shortcut(app.handle()),
+                shortcuts: Mutex::new(Vec::new()),
                 #[cfg(target_os = "windows")]
                 typer: WindowsKeyTyper::default(),
             });
@@ -1862,7 +2288,13 @@ pub fn run() {
 
                 if updates_enabled {
                     tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                    let _ = st.updater.check_for_update(&startup_handle, true).await;
+                    if let Ok(job) = st.network() {
+                        let _ = job
+                            .run(async {
+                                Ok(st.updater.check_for_update(&startup_handle, true).await)
+                            })
+                            .await;
+                    }
                 }
             });
             let whisper_idle = Arc::clone(&app.state::<AppState>().pipeline.whisper);
@@ -1900,6 +2332,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
+            retry_chat_save,
+            remove_provider_api_key,
+            set_chat_profile,
+            preview_chat_context,
+            stop_answer,
+            review_image,
+            set_privacy_pause,
             get_github_repo_stats,
             update_settings,
             reset_settings_to_defaults,
@@ -1930,6 +2369,7 @@ pub fn run() {
             solve_dropped_file,
             read_dropped_text,
             list_whisper_models,
+            benchmark_voice_model,
             download_whisper_model,
             pause_whisper_download,
             resume_whisper_download,
@@ -1962,24 +2402,6 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn voice_shortcut_uses_one_available_combination_or_the_toolbar() {
-        let mut attempts = Vec::new();
-        assert_eq!(
-            choose_voice_shortcut(|key| {
-                attempts.push(key);
-                true
-            }),
-            Some("Alt+R")
-        );
-        assert_eq!(attempts, ["Alt+R"]);
-        assert_eq!(
-            choose_voice_shortcut(|key| key != "Alt+R"),
-            Some("Alt+Shift+M")
-        );
-        assert_eq!(choose_voice_shortcut(|_| false), None);
-    }
 
     #[test]
     fn links_must_be_web_links() {

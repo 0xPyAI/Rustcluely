@@ -19,6 +19,7 @@ Use Windows 10 or 11 on an x64 PC with an AVX2-capable CPU and Microsoft Edge We
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+C` | Open chat |
+| `Ctrl+Shift+P` | Pause all processing or resume |
 | `Ctrl+Shift+A` | Select a screen region |
 | `Ctrl+Shift+S` | Capture the full screen |
 | `Alt+R` | Start or stop listening. If the key is taken, Rustcluely tries `Alt+Shift+M`. The toolbar shows the active shortcut. |
@@ -26,19 +27,30 @@ Use Windows 10 or 11 on an x64 PC with an AVX2-capable CPU and Microsoft Edge We
 | `Ctrl+Shift+V` | Show or hide Rustcluely |
 | `Esc` | Cancel a screen selection or stop automatic typing |
 
+These are the defaults. Open **Preferences → Stealth & Keys → Global Shortcuts** to check the combinations Windows registered, replace a conflict, unassign a key or restore its default. The toolbar shows the active bindings.
+
+**Pause all** stops listening, Auto-Watch, typing, pending image reviews, answers, retries and downloads. It leaves your saved chats in place. Select **Resume** to allow new actions. Start listening or Auto-Watch again when ready. Use **Stop** on an answer to cancel only that request. Deleting a chat cancels its pending work, including file preparation.
+
 ## Offline captions
 
 Nemotron uses a CPU-based INT8 model that processes new audio in 560 ms chunks. The chunk length is part of the model configuration. How soon you see text also depends on speech detection, caption timing and CPU load. Whisper transcribes the growing sentence again at each caption update. Turning off live captions lets Whisper transcribe just once per sentence.
 
-Speed and word errors depend on the hardware, recording and speaker. Compare the models on the same speech with your usual caption setting. To revisit Setup, open **Preferences → Guide & Logs → Start from Onboarding**.
+Rustcluely checks model files against pinned SHA-256 hashes. **Repair** lists the damaged or missing files and downloads only those components. If **Local only** is on, switch it off for downloads.
+
+Select **Try sample** beside an installed model in Setup or Preferences to compare models on this PC. It uses a bundled English clip, leaves your chosen model unchanged and needs neither the microphone nor a network connection. Results separate warm-up, mean caption update time and final recognition time. The word error rate compares one recording to its reference. The timings exclude recording and end-of-speech detection. Speed and accuracy vary by recording, speaker and CPU.
+
+In **Audio & Whisper**, choose **Conversation** for a 600 ms pause or **Dictation** for 1.8 seconds, or adjust the slider. Only voiced frames count toward the speech minimum. When recognition falls behind, completed speech takes priority over partial captions. Watch for a warning if a full buffer drops audio. Changing speech engines discards queued work from the previous session. A normal stop lets the last turn finish.
+
+To revisit Setup, open **Preferences → Guide & Logs → Start from Onboarding**.
 
 ## Choose where data goes
 
-- **Answers** can come from local Ollama, an OpenAI-compatible endpoint, Google Gemini, Groq, OpenRouter, OpenAI or Anthropic. A request can include previous turns, a profile, files, images, recognized text and transcripts. If no enabled route passes the configuration check, a disabled cloud provider with a saved key can still receive a request.
-- **Profile** fields are stored locally. Rustcluely includes nonempty résumé highlights, target role and job description in the instructions it sends with answer requests. Leave these fields blank to omit them.
-- **Voice** can run locally through Whisper or the English Nemotron streaming model. Cloud choices include Groq Whisper, Deepgram, Azure and Gemini Live. A cloud speech engine receives audio.
-- **Screen capture** supports Windows OCR and image-capable models. If OCR fails or extracts too little text, the request may include a screenshot. Check your capture settings before sharing sensitive content. Only capture material and conversations you have permission to use.
-- **Local processing** requires a working local answer model and local speech recognition. For a local-only configuration, use only local endpoints and avoid saving cloud provider keys. Download the speech model first. A local transcription engine alone does not keep AI requests local.
+- **Answers** use enabled providers with the required configuration. Check **Preferences → AI Models → Answer order** for the order in which Rustcluely can try them. When none are ready, the app explains what to configure and leaves the request unsent.
+- **Local only** in **AI Models** restricts answers to Ollama or a Custom endpoint on this PC and forces offline voice. It also blocks cloud tests, model downloads and update checks. Install your speech model first. If switching this off restores a cloud speech engine, listening stops until you explicitly start it again. Only use a local server you trust, since it controls any onward connections.
+- **Review** in chat shows the provider order, instructions, recent turns and draft. Each chat starts with profile sharing off. Turn on individual fields for your role, résumé or job description. Previously sent text may still be present in conversation history.
+- **Voice** can run on this PC or send audio to a cloud engine such as Groq Whisper, Deepgram, Azure or Gemini Live. Offline voice alone does not restrict where you send the transcript for an answer.
+- **Screen and file sharing** defaults to **Ask before image**. Preview an image and its destinations, then send once or cancel. Auto-Watch skips frames that require an image in this mode. **Text only** uses local OCR and stops if no text is available. **Allow images** skips review. Extracted text, files, prompts and earlier messages can still reach enabled providers. Only capture material and conversations you have permission to use.
+- **Saved keys and regions** in **AI Models** lets you remove an individual credential after confirmation. This removes the local copy. Revoke compromised keys with the provider.
 
 Rustcluely has its own Windows application ID and starts with a new profile. Portable and installed copies use the same Windows user data.
 
@@ -48,6 +60,8 @@ Rustcluely has its own Windows application ID and starts with a new profile. Por
 | Local speech models | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\models\` |
 | Log | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\logs\rustcluely.log` |
 | Provider API keys | Windows Credential Manager, under `Rustcluely:BYOK:` |
+
+Rustcluely writes chats through a temporary file and retains a last good backup. If the primary file is damaged, the app loads a valid backup in memory and shows a warning. Choose **Save again** to restore it to disk or retry a failed save. Deleting chats clears recovery copies. Resolve any save warning before quitting.
 
 Settings, chat history and profile files are plain text. Use the API key field for secrets. Custom endpoint URLs, extra headers and request options are stored in `settings.json`.
 
@@ -78,8 +92,19 @@ npm run desktop:package
 
 The last command places the installer, portable ZIP and `SHA256SUMS.txt` in `release-artifacts`. Run `release-artifacts\portable\rustcluely.exe` to try the app without installing it. Local builds have no update feed. See `CONTRIBUTING.md` for release signing and `SECURITY.md` for private reporting.
 
+### Check offline recognition and model repair
+
+With Nemotron and Whisper Base installed, run both optional checks from the project root in PowerShell. The repair check needs about 750 MB of scratch space for disposable copies. It simulates damage and serves the replacement file over loopback. The sample check prints one JSON result per model and caption setting. Neither test reads your microphone or calls a cloud provider.
+
+```powershell
+$env:RUSTCLUELY_BENCHMARK_DIR = Join-Path $env:LOCALAPPDATA 'io.github.0xpyai.rustcluely\models'
+npm run desktop:check -- --release --lib -- --ignored bundled_sample_on_installed_engines verified_repair_fetches_only_the_corrupt_component --test-threads=1 --nocapture
+```
+
 ## Credits and license
 
 Rustcluely is based on OpenCluely 2.0.7 by TechyCSR and its contributors. The original copyright and the MIT terms are preserved in `LICENSE`. The earlier UI drew inspiration from Vysper by varun-singhh at <https://github.com/varun-singhh/Vysper>.
 
 Local speech uses whisper.cpp through whisper-rs, sherpa-onnx and ONNX Runtime. The packaged runtime includes its license texts and third-party notices. Downloaded models have their own licenses.
+
+The offline test uses a decoded clip from LibriSpeech dev-clean by Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, available at <https://www.openslr.org/12/> under CC BY 4.0 <https://creativecommons.org/licenses/by/4.0/>. See `LibriSpeech-NOTICE.txt` for the source, conversion and checksum.

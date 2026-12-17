@@ -143,6 +143,88 @@ describe('pill voice listener', () => {
     expect(count('log_frontend_event')).toBe(1);
   });
 
+  it('pauses all work without wiping, disarms Auto-Watch and does not restart on resume', async () => {
+    await clickMic();
+    backendSettings.liveWatchEnabled = true;
+    backendSettings.liveWatchIntervalMs = 1200;
+    vi.useFakeTimers();
+    try {
+      emit('hud:settings-updated', structuredClone(backendSettings));
+      flushSync();
+      await vi.advanceTimersByTimeAsync(1300);
+      expect(count('capture_and_solve')).toBe(1);
+      target.querySelector<HTMLButtonElement>('[aria-label="Pause all"]')!.click();
+      expect(tauri.calls.at(-1)).toMatchObject({ cmd: 'set_privacy_pause', args: { paused: true } });
+      emit('hud:privacy-paused', true);
+      flushSync();
+      emit('hud:shortcut-mic', {});
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(count('capture_and_solve')).toBe(1);
+      expect(target.textContent).toContain('Resume');
+      target.querySelector<HTMLButtonElement>('[aria-label="Resume"]')!.click();
+      expect(tauri.calls.at(-1)).toMatchObject({ cmd: 'set_privacy_pause', args: { paused: false } });
+      emit('hud:privacy-paused', false);
+      flushSync();
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(count('capture_and_solve')).toBe(1);
+      expect(count('start_listening')).toBe(1);
+      expect(count('panic_wipe_hud')).toBe(0);
+      expect(target.textContent).not.toContain('LIVE');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects delayed focus replies that predate Pause', async () => {
+    const respond = tauri.respond;
+    let release!: () => void;
+    const stale = new Promise(resolve => {
+      release = () => resolve({ ...(respond('get_app_state') as object), paused: false });
+    });
+    tauri.respond = (cmd) => cmd === 'get_app_state' ? stale : respond(cmd);
+    window.dispatchEvent(new Event('focus'));
+    emit('hud:privacy-paused', true);
+    release();
+    await settle();
+    expect(target.querySelector('[aria-label="Resume"]')).toBeTruthy();
+    emit('hud:shortcut-mic', {});
+    await settle();
+    expect(count('start_listening')).toBe(0);
+  });
+
+  it('ignores older session snapshots after a chat has been deleted', async () => {
+    const session = (id: string) => ({ id, title: id, createdAt: 1, updatedAt: 1, entries: [] });
+    const respond = tauri.respond;
+    tauri.respond = (cmd) => cmd === 'get_app_state'
+      ? { ...(respond(cmd) as object), chats: [session('old')], activeChatId: 'old', chatRevision: 3 }
+      : respond(cmd);
+    emit('hud:chats-updated', { sessions: [session('new')], activeSessionId: 'new', revision: 5 });
+    emit('hud:chats-updated', { sessions: [session('old')], activeSessionId: 'old', revision: 4 });
+    window.dispatchEvent(new Event('focus'));
+    await settle();
+    emit('hud:shortcut-snap', {});
+    await settle();
+    expect(tauri.calls.find(c => c.cmd === 'capture_and_solve')?.args?.sessionId).toBe('new');
+  });
+
+  it('shows unsaved recovery, overload and the shortcut actually registered by Windows', async () => {
+    emit('hud:storage-warning','Unsaved chat changes');
+    flushSync();
+    expect(target.textContent).toContain('Unsaved chat changes');
+    Array.from(target.querySelectorAll('button')).find(b => b.textContent?.includes('Save again'))!.click();
+    expect(count('retry_chat_save')).toBe(1);
+    emit('hud:storage-warning',null);
+    emit('hud:audio-overload','Some audio was lost');
+    emit('hud:shortcuts-changed', [
+      { id: 'snap', requested: 'Ctrl+Shift+S', registered: null, error: 'In use' },
+      { id: 'voice', requested: 'Ctrl+Alt+K', registered: 'Ctrl+Alt+K' },
+    ]);
+    flushSync();
+    expect(target.textContent).toContain('Some audio was lost');
+    expect(target.querySelector('button[title="Toggle real-time speech listening (Ctrl+Alt+K)"]')).toBeTruthy();
+    expect(target.querySelector('button[title*="Ctrl+Shift+S"]')).toBeNull();
+  });
+
   it('stays LIVE after an audio error while the backend still records', async () => {
     await clickMic();
     expect(count('start_listening')).toBe(1);

@@ -17,6 +17,7 @@ if ($app.VersionInfo.ProductVersion -ne $version -or $app.VersionInfo.ProductNam
 $files = @(
     $app.FullName
     "$root\LICENSE"
+    "$root\src-tauri\samples\LibriSpeech-NOTICE.txt"
     "$speech\sherpa-onnx-c-api.dll"
     "$speech\onnxruntime.dll"
     "$speech\sherpa-onnx-LICENSE.txt"

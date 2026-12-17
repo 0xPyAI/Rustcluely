@@ -2,6 +2,7 @@
 //! Gemini Live session and turns the results into transcript lines for the HUD.
 
 use super::{NEXT_TRANSCRIPT_TURN, TranscriptEventPayload, now_ms, speaker_label};
+use crate::platform::audio_queue::AudioReceiver;
 use crate::platform::traits::{AudioChunk, AudioSourceKind};
 use crate::stt::gemini_live::{self, GeminiLiveConfig, LiveEvent, LiveInput};
 use std::sync::atomic::Ordering;
@@ -21,7 +22,7 @@ pub enum VoiceUpdate {
     Stopped,
 }
 
-type LiveInputs = Vec<(AudioSourceKind, mpsc::UnboundedSender<LiveInput>)>;
+type LiveInputs = Vec<(AudioSourceKind, mpsc::Sender<LiveInput>)>;
 
 /// Session tasks of one worker and the inputs that feed them. A panic stop aborts the worker,
 /// and then the sessions must stop at once. Dropping this aborts the tasks before it closes the
@@ -45,7 +46,7 @@ impl Drop for Sessions {
 pub async fn run_gemini_live_worker<E, S>(
     config: GeminiLiveConfig,
     sources: Vec<AudioSourceKind>,
-    mut rx: mpsc::UnboundedReceiver<AudioChunk>,
+    mut rx: AudioReceiver,
     mut err_rx: mpsc::UnboundedReceiver<(AudioSourceKind, String)>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     mut emit: E,
@@ -60,7 +61,7 @@ pub async fn run_gemini_live_worker<E, S>(
         inputs: Vec::with_capacity(sources.len()),
     };
     for source in sources {
-        let (input_tx, input_rx) = mpsc::unbounded_channel::<LiveInput>();
+        let (input_tx, input_rx) = mpsc::channel::<LiveInput>(256);
         let events = event_tx.clone();
         sessions.tasks.push(tokio::spawn(gemini_live::run_stream(
             config.clone(),
@@ -80,7 +81,7 @@ pub async fn run_gemini_live_worker<E, S>(
     loop {
         tokio::select! {
             chunk = rx.recv() => match chunk {
-                Some(chunk) => send_live_audio(inputs, chunk),
+                Some(chunk) => send_live_audio(inputs, chunk, &rx),
                 None => break,
             },
             failure = err_rx.recv(), if errors_open => match failure {
@@ -96,6 +97,7 @@ pub async fn run_gemini_live_worker<E, S>(
                 None => errors_open = false,
             },
             event = event_rx.recv() => match event {
+                Some((_,LiveEvent::Overloaded)) => rx.warn(),
                 Some((_, LiveEvent::Fatal(message))) => {
                     fatal = Some(message);
                     break;
@@ -105,7 +107,7 @@ pub async fn run_gemini_live_worker<E, S>(
             },
             _ = &mut stop_rx => {
                 while let Ok(chunk) = rx.try_recv() {
-                    send_live_audio(inputs, chunk);
+                    send_live_audio(inputs, chunk, &rx);
                 }
                 break;
             }
@@ -120,11 +122,12 @@ pub async fn run_gemini_live_worker<E, S>(
 
     // Ask each session for its last words, then forward them until the sessions end.
     for (_, input) in inputs.drain(..) {
-        let _ = input.send(LiveInput::Finish);
+        let _ = input.try_send(LiveInput::Finish);
     }
     let deadline = tokio::time::Instant::now() + GEMINI_LIVE_STOP_WAIT;
     while let Ok(Some((source, event))) = tokio::time::timeout_at(deadline, event_rx.recv()).await {
         match event {
+            LiveEvent::Overloaded => rx.warn(),
             LiveEvent::Fatal(message) => {
                 warn!(error = %message, "Gemini Live session failed while stopping");
             }
@@ -149,7 +152,7 @@ fn emit_live_line<E: FnMut(VoiceUpdate)>(emit: &mut E, source: AudioSourceKind, 
             let seq = NEXT_TRANSCRIPT_TURN.fetch_add(1, Ordering::AcqRel) + 1;
             (format!("turn-{seq}"), text, true)
         }
-        LiveEvent::Fatal(_) => return,
+        LiveEvent::Fatal(_) | LiveEvent::Overloaded => return,
     };
     if text.trim().is_empty() {
         return;
@@ -163,16 +166,18 @@ fn emit_live_line<E: FnMut(VoiceUpdate)>(emit: &mut E, source: AudioSourceKind, 
     }));
 }
 
-fn send_live_audio(inputs: &LiveInputs, chunk: AudioChunk) {
-    if let Some((_, input)) = inputs.iter().find(|(source, _)| *source == chunk.source) {
-        let _ = input.send(LiveInput::Audio(chunk.samples));
+fn send_live_audio(inputs: &LiveInputs, chunk: AudioChunk, rx: &AudioReceiver) {
+    if let Some((_, input)) = inputs.iter().find(|(source, _)| *source == chunk.source)
+        && input.try_send(LiveInput::Audio(chunk.samples)).is_err()
+    {
+        rx.warn();
     }
 }
 
 fn finish_live_input(inputs: &mut LiveInputs, source: AudioSourceKind) {
     inputs.retain(|(input_source, input)| {
         if *input_source == source {
-            let _ = input.send(LiveInput::Finish);
+            let _ = input.try_send(LiveInput::Finish);
             false
         } else {
             true
@@ -206,7 +211,7 @@ mod tests {
 
     type WorkerProbe = (
         tokio::task::JoinHandle<()>,
-        mpsc::UnboundedSender<AudioChunk>,
+        crate::platform::audio_queue::AudioSender,
         mpsc::UnboundedSender<(AudioSourceKind, String)>,
         tokio::sync::oneshot::Sender<()>,
         Arc<Mutex<Vec<VoiceUpdate>>>,
@@ -214,7 +219,7 @@ mod tests {
     );
 
     fn spawn_loopback_worker(endpoint: String) -> WorkerProbe {
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio_rx) = crate::platform::audio_queue::audio_channel(|| {});
         let (err_tx, err_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let updates = Arc::new(Mutex::new(Vec::new()));

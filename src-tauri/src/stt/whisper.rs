@@ -1,3 +1,4 @@
+use super::integrity::{Pin, SILERO};
 use crate::config::settings::WhisperModelId;
 use crate::stt::nemotron;
 use crate::stt::vad::{SILERO_VAD_MODEL_URL, is_whisper_hallucination};
@@ -19,6 +20,7 @@ pub struct WhisperModelSpec {
     pub url: &'static str,
     pub approx_mb: u32,
     pub installed: bool,
+    pub repair_files: Vec<&'static str>,
     /// Extra facts shown under the model, for example its language and license.
     pub note: Option<&'static str>,
 }
@@ -88,21 +90,43 @@ pub(crate) fn whisper_language(language: &str) -> Option<String> {
         .then_some(lang)
 }
 
+fn whisper_pin(id: WhisperModelId) -> Pin {
+    use WhisperModelId::*;
+    match id {
+        BaseEnQ5 => Pin {
+            name: "ggml-base.en-q5_1.bin",
+            bytes: 59721011,
+            sha256: "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
+        },
+        SmallQ5 => Pin {
+            name: "ggml-small-q5_1.bin",
+            bytes: 190085487,
+            sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        },
+        LargeV3TurboQ5 => Pin {
+            name: "ggml-large-v3-turbo-q5_0.bin",
+            bytes: 574041195,
+            sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        },
+        NemotronStreamingEn => unreachable!("Nemotron has a multi-file manifest"),
+    }
+}
+
 pub fn model_metadata(id: WhisperModelId) -> (&'static str, &'static str, u32) {
     match id {
         WhisperModelId::BaseEnQ5 => (
             "ggml-base.en-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en-q5_1.bin",
             60,
         ),
         WhisperModelId::SmallQ5 => (
             "ggml-small-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
             190,
         ),
         WhisperModelId::LargeV3TurboQ5 => (
             "ggml-large-v3-turbo-q5_0.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
             574,
         ),
         // A folder of 4 files below the base URL, run by sherpa-onnx (see `stt::nemotron`).
@@ -159,7 +183,7 @@ impl WhisperEngine {
         if id.is_nemotron() {
             nemotron::files_complete(&self.model_path(id), &nemotron::MODEL_FILES)
         } else {
-            self.model_path(id).is_file()
+            whisper_pin(id).matches(&self.model_path(id))
         }
     }
 
@@ -173,12 +197,26 @@ impl WhisperEngine {
         .into_iter()
         .map(|id| {
             let (filename, url, approx_mb) = model_metadata(id);
+            let path = self.model_path(id);
+            let installed = self.is_installed(id);
+            let repair_files = if installed || !path.exists() {
+                Vec::new()
+            } else if id.is_nemotron() {
+                nemotron::MODEL_FILES
+                    .iter()
+                    .filter(|file| !file.matches(&path.join(file.name)))
+                    .map(|file| file.name)
+                    .collect()
+            } else {
+                vec![filename]
+            };
             WhisperModelSpec {
                 id,
                 filename,
                 url,
                 approx_mb,
-                installed: self.is_installed(id),
+                installed,
+                repair_files,
                 note: id.is_nemotron().then_some(nemotron::MODEL_NOTE),
             }
         })
@@ -215,9 +253,9 @@ impl WhisperEngine {
         }
 
         let path = self.model_path(model_id);
-        if !path.is_file() {
+        if model_id.is_nemotron() || !self.is_installed(model_id) {
             return Err(format!(
-                "Whisper model `{}` is not downloaded yet ({})",
+                "Whisper model `{}` is missing or damaged. Download or repair it in Settings ({})",
                 model_metadata(model_id).0,
                 path.display()
             ));
@@ -318,11 +356,12 @@ impl WhisperEngine {
         };
         on_progress(initial("downloading"));
         let vad = self.models_dir.join("ggml-silero-v5.1.2.bin");
-        if !vad.is_file() {
+        if !SILERO.matches(&vad) {
             let _ = download_file_resumable(
                 client,
                 SILERO_VAD_MODEL_URL,
                 &vad,
+                SILERO,
                 control,
                 |_, _, status| {
                     on_progress(initial(status));
@@ -331,7 +370,9 @@ impl WhisperEngine {
             .await;
         }
         if model_id.is_nemotron() {
-            return self.download_nemotron(client, control, on_progress).await;
+            return self
+                .download_nemotron(client, nemotron::MODEL_BASE_URL, control, on_progress)
+                .await;
         }
         let (_, url, _) = model_metadata(model_id);
         let dest = self.model_path(model_id);
@@ -339,6 +380,7 @@ impl WhisperEngine {
             client,
             url,
             &dest,
+            whisper_pin(model_id),
             control,
             |downloaded_bytes, total_bytes, status| {
                 on_progress(ModelDownloadProgress {
@@ -388,10 +430,11 @@ impl WhisperEngine {
 
     /// Downloads the Nemotron files one after another into the model folder, with one progress
     /// bar and the same pause, resume and cancel as a Whisper file. Files that are already
-    /// complete are not downloaded again; a cancel removes the folder.
+    /// verified are preserved across cancellation, pause and repair.
     async fn download_nemotron<F>(
         &self,
         client: &reqwest::Client,
+        base_url: &str,
         control: &DownloadControl,
         mut on_progress: F,
     ) -> Result<PathBuf, String>
@@ -405,27 +448,24 @@ impl WhisperEngine {
         let mut result = Ok(());
         for (index, file) in files.iter().enumerate() {
             let dest = dir.join(file.name);
-            if nemotron::file_complete(&dest, file.bytes) {
+            if file.matches(&dest) {
                 continue;
             }
-            let url = format!("{}/{}", nemotron::MODEL_BASE_URL, file.name);
-            result = download_file_resumable(client, &url, &dest, control, |done, _, status| {
-                let downloaded_bytes = nemotron::overall_bytes(files, index, done);
-                on_progress(ModelDownloadProgress {
-                    model_id,
-                    downloaded_bytes,
-                    total_bytes: Some(total),
-                    percent: progress_percent(downloaded_bytes, Some(total)),
-                    done: false,
-                    status: status.to_string(),
-                    error: None,
-                });
-            })
-            .await;
-            if result.is_ok() && !nemotron::file_complete(&dest, file.bytes) {
-                let _ = fs::remove_file(&dest);
-                result = Err(format!("model file `{}` has the wrong size", file.name));
-            }
+            let url = format!("{base_url}/{}", file.name);
+            result =
+                download_file_resumable(client, &url, &dest, *file, control, |done, _, status| {
+                    let downloaded_bytes = nemotron::overall_bytes(files, index, done);
+                    on_progress(ModelDownloadProgress {
+                        model_id,
+                        downloaded_bytes,
+                        total_bytes: Some(total),
+                        percent: progress_percent(downloaded_bytes, Some(total)),
+                        done: false,
+                        status: status.to_string(),
+                        error: None,
+                    });
+                })
+                .await;
             if result.is_err() {
                 break;
             }
@@ -438,7 +478,6 @@ impl WhisperEngine {
 
         if let Err(err) = result {
             let status = if control.is_cancelled() {
-                let _ = fs::remove_dir_all(&dir);
                 "cancelled"
             } else {
                 "error"
@@ -473,6 +512,7 @@ pub async fn download_file_resumable<F>(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
+    pin: Pin,
     control: &DownloadControl,
     mut on_progress: F,
 ) -> Result<(), String>
@@ -483,6 +523,9 @@ where
         fs::create_dir_all(parent).map_err(|e| format!("failed creating model dir: {e}"))?;
     }
 
+    if pin.matches(dest) && !control.is_cancelled() {
+        return Ok(());
+    }
     let tmp_path = dest.with_extension("part");
     let mut downloaded: u64 = tokio::fs::metadata(&tmp_path)
         .await
@@ -582,6 +625,14 @@ where
                 }
                 Err(e) => return Err(format!("download stream error: {e}")),
             };
+            if downloaded.saturating_add(chunk.len() as u64) > pin.bytes {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!(
+                    "{} exceeds the pinned file size. Retry the download.",
+                    pin.name
+                ));
+            }
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("failed writing model file: {e}"))?;
@@ -592,6 +643,11 @@ where
         file.flush()
             .await
             .map_err(|e| format!("failed flushing model file: {e}"))?;
+        if !paused_mid_stream && !retry_mid_stream {
+            file.sync_all()
+                .await
+                .map_err(|e| format!("Could not flush {}. {e}", pin.name))?;
+        }
         drop(file);
 
         if paused_mid_stream {
@@ -604,16 +660,139 @@ where
         break;
     }
 
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
+    on_progress(downloaded, Some(pin.bytes), "verifying");
+    let staged = tmp_path.clone();
+    let valid = tokio::task::spawn_blocking(move || pin.hash_matches(&staged))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Cannot check {}. {e}", pin.name))?;
+    if !valid || control.is_cancelled() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(if control.is_cancelled() {
+            "Download cancelled by user".to_string()
+        } else {
+            format!(
+                "{} failed SHA-256 verification. Retry the download.",
+                pin.name
+            )
+        });
     }
     fs::rename(&tmp_path, dest).map_err(|e| format!("failed finalizing model file: {e}"))?;
+    pin.invalidate(dest);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Bind one loopback response. Closing the listener after one connection
+    // makes an unexpected second download fail instead of reaching the internet.
+    async fn fixture(body: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut connection, _) = socket.accept().await.unwrap();
+            drop(socket);
+            let mut raw = [0u8; 2048];
+            let n = connection.read(&mut raw).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            connection.write_all(header.as_bytes()).await.unwrap();
+            connection.write_all(&body).await.unwrap();
+            String::from_utf8_lossy(&raw[..n])
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        (base, task)
+    }
+
+    #[tokio::test]
+    async fn bad_digest_never_replaces_an_installed_file() {
+        let path = std::env::temp_dir().join(format!("rustcluely-hash-{}.bin", std::process::id()));
+        fs::write(&path, b"previous").unwrap();
+        let (url, server) = fixture(b"abd".to_vec()).await;
+        let expected = Pin {
+            name: "abc",
+            bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        let client = crate::pipeline::local_client(Duration::from_secs(5)).unwrap();
+        let err = download_file_resumable(
+            &client,
+            &url,
+            &path,
+            expected,
+            &DownloadControl::default(),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("SHA-256"));
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert!(!path.with_extension("part").exists());
+        server.await.unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires RUSTCLUELY_BENCHMARK_DIR. Runs only on disposable copies."]
+    async fn verified_repair_fetches_only_the_corrupt_component() {
+        let source = PathBuf::from(std::env::var_os("RUSTCLUELY_BENCHMARK_DIR").unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "rustcluely-check-{}-{}",
+            std::process::id(),
+            crate::config::chats::now_ms()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let engine = WhisperEngine::new(dir.clone());
+        let nemo = WhisperModelId::NemotronStreamingEn;
+        let target = engine.model_path(nemo);
+        fs::create_dir(&target).unwrap();
+        for file in &nemotron::MODEL_FILES {
+            fs::copy(
+                nemotron::model_dir(&source).join(file.name),
+                target.join(file.name),
+            )
+            .unwrap();
+        }
+        let base = WhisperModelId::BaseEnQ5;
+        let whisper = engine.model_path(base);
+        fs::copy(source.join(model_metadata(base).0), &whisper).unwrap();
+        assert!(engine.is_installed(nemo) && engine.is_installed(base));
+        let tokens = target.join("tokens.txt");
+        let original = fs::read(&tokens).unwrap();
+        let mut corrupted = original.clone();
+        corrupted[17] ^= 1;
+        fs::write(&tokens, &corrupted).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&whisper)
+            .unwrap()
+            .set_len(500)
+            .unwrap();
+        let list = engine.list_models();
+        assert_eq!(list[0].repair_files, ["tokens.txt"]);
+        assert_eq!(list[1].repair_files, [model_metadata(base).0]);
+        assert!(!list[0].installed && !list[1].installed);
+        let (url, server) = fixture(original).await;
+        let client = crate::pipeline::local_client(Duration::from_secs(5)).unwrap();
+        let control = DownloadControl::default();
+        control.reset_for_start();
+        engine
+            .download_nemotron(&client, &url, &control, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap(), "GET /tokens.txt HTTP/1.1");
+        assert!(engine.is_installed(nemo));
+        assert!(engine.list_models()[0].repair_files.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn download_control_pause_resume_and_cancel_state_transitions() {
@@ -674,6 +853,7 @@ mod tests {
             &reqwest::Client::new(),
             "http://127.0.0.1:0/unused",
             &temp,
+            SILERO,
             &control,
             |bytes, _, status| {
                 assert_eq!((bytes, status), (7, "paused"));

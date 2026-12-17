@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { defaultControls, assigned, withKey, type Controls } from '../lib/controls';
   import logo from '../assets/rustcluely.svg';
   import OfflineVoiceModels from '../components/OfflineVoiceModels.svelte';
   import { selectVoiceModel } from '../lib/voiceModels';
@@ -27,9 +28,11 @@
   } from '../lib/types';
 
   interface Props {
+    controls?: Controls;
     settings: AppSettings;
     whisperModels?: WhisperModelSpec[];
     downloadProgress?: ModelDownloadProgress | null;
+    onBenchmark?: (id: WhisperModelId) => Promise<import('../lib/types').BenchmarkResult>;
     onDownloadWhisper?: (id: WhisperModelId) => void;
     onPauseDownload?: () => void;
     onResumeDownload?: () => void;
@@ -48,9 +51,11 @@
   }
 
   let {
+    controls = defaultControls,
     settings,
     whisperModels = [],
     downloadProgress = null,
+    onBenchmark,
     onDownloadWhisper,
     onPauseDownload,
     onResumeDownload,
@@ -295,7 +300,7 @@
                 {#each [
                   { icon: ScanText, title: 'Read a region', detail: 'Select part of the screen. Windows OCR can extract the text locally.' },
                   { icon: AudioLines, title: 'Transcribe speech', detail: 'Start listening when you’re ready. Whisper and Nemotron run on this PC.' },
-                  { icon: MessagesSquare, title: 'Keep the context', detail: 'Follow up in the same chat. Chats stay on this PC until you delete them.' },
+                  { icon: MessagesSquare, title: 'Keep the context', detail: 'Chats are stored on this PC. Your chosen provider receives recent turns with each question.' },
                 ] as feature (feature.title)}
                   <div class="flex items-center gap-3">
                     <div class="flex size-9 shrink-0 items-center justify-center rounded-xl bg-orange-400/10">
@@ -322,7 +327,7 @@
                 <div>
                   <h1 class="text-lg font-semibold text-white">Choose an AI provider</h1>
                   <p class="text-xs text-slate-400 mt-0.5">
-                    All seven providers are available in Preferences (<kbd class="font-mono text-slate-200">Ctrl+,</kbd>).
+                    All seven providers are available in {withKey(controls, "settings", "Preferences")}.
                   </p>
                 </div>
                 <div class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-orange-500/15 border border-orange-400/30">
@@ -452,6 +457,9 @@
               </div>
 
               <OfflineVoiceModels
+              {onBenchmark}
+              paused={controls.paused}
+              localOnly={settings.localOnly}
                 compact
                 models={whisperModels}
                 selected={requestedModel ?? (draft.sttEngine === 'local_whisper' ? draft.whisperModel : undefined)}
@@ -473,11 +481,11 @@
                 <div class="rounded-xl border border-white/10 bg-black/30 p-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[10px]">
                   <div class="flex items-center justify-between">
                     <span class="text-slate-400">Whole Screen</span>
-                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">Ctrl+Shift+S</kbd>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">{assigned(controls,'snap') || 'Snap button'}</kbd>
                   </div>
                   <div class="flex items-center justify-between">
                     <span class="text-slate-400">Select Area</span>
-                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">Ctrl+Shift+A</kbd>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-orange-200">{assigned(controls,'snip') || 'Snip button'}</kbd>
                   </div>
                   <div class="flex items-center justify-between">
                     <span class="text-slate-400">Toggle voice</span>
@@ -485,7 +493,7 @@
                   </div>
                   <div class="flex items-center justify-between">
                     <span class="text-slate-400">Settings</span>
-                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-slate-200">Ctrl+,</kbd>
+                    <kbd class="font-mono px-1.5 py-0.5 rounded bg-white/10 text-slate-200">{assigned(controls,'settings') || 'Settings button'}</kbd>
                   </div>
                 </div>
               {/if}

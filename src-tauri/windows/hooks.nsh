@@ -24,6 +24,8 @@
   File "${RUSTCLUELY_SHERPA_DIR}\sherpa-onnx-LICENSE.txt"
   File "${RUSTCLUELY_SHERPA_DIR}\onnxruntime-LICENSE.txt"
   File "${RUSTCLUELY_SHERPA_DIR}\onnxruntime-ThirdPartyNotices.txt"
+  File "${RUSTCLUELY_SHERPA_DIR}\..\samples\LibriSpeech-NOTICE.txt"
+  File "${RUSTCLUELY_SHERPA_DIR}\..\..\LICENSE"
   ; Add them to the app size that Windows shows. The installer counted only the exe.
   ${GetSize} "$INSTDIR" "/M=sherpa-onnx-c-api.dll /S=0K /G=0" $1 $2 $3
   ${GetSize} "$INSTDIR" "/M=onnxruntime.dll /S=0K /G=0" $2 $3 $4
@@ -41,5 +43,7 @@
   Delete "$INSTDIR\sherpa-onnx-LICENSE.txt"
   Delete "$INSTDIR\onnxruntime-LICENSE.txt"
   Delete "$INSTDIR\onnxruntime-ThirdPartyNotices.txt"
+  Delete "$INSTDIR\LibriSpeech-NOTICE.txt"
+  Delete "$INSTDIR\LICENSE"
   RMDir "$INSTDIR"
 !macroend

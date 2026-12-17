@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { defaultControls, withKey, type Controls } from '../lib/controls';
+  import ShortcutEditor from '../components/ShortcutEditor.svelte';
+  import PrivacySettings from '../components/PrivacySettings.svelte';
+  import PauseControl from '../components/PauseControl.svelte';
   import logo from '../assets/rustcluely.svg';
   import OfflineVoiceModels from '../components/OfflineVoiceModels.svelte';
   import { selectVoiceModel } from '../lib/voiceModels';
@@ -41,7 +45,6 @@
   import {
     BUILTIN_SKILLS,
     CODING_LANGUAGES,
-    globalShortcuts,
     PROVIDER_PRESETS,
   } from '../lib/catalog';
   import type {
@@ -62,6 +65,7 @@
   } from '../lib/types';
 
   interface Props {
+    controls?: Controls;
     settings: AppSettings;
     voiceShortcut?: string | null;
     stealth: StealthStatus;
@@ -76,6 +80,7 @@
     fileDragActive?: boolean;
     dropFeedback?: string | null;
     onSave: (next: AppSettings) => void;
+    onRemoveKey?: (id: string) => Promise<void>;
     onSaveKey: (provider: string, key: string) => void | Promise<void>;
     /** `advanced` is passed only for the Custom route: its Advanced values as the form shows them. */
     onVerifyKey?: (
@@ -84,6 +89,7 @@
       baseUrl?: string,
       advanced?: CustomAdvanced
     ) => Promise<string>;
+    onBenchmark?: (id: WhisperModelId) => Promise<import('../lib/types').BenchmarkResult>;
     onDownloadWhisper: (modelId: WhisperModelId) => void;
     onPauseDownload?: () => void;
     onResumeDownload?: () => void;
@@ -112,6 +118,7 @@
   }
 
   let {
+    controls = defaultControls,
     settings,
     voiceShortcut = 'Alt+R',
     stealth,
@@ -126,8 +133,10 @@
     fileDragActive = false,
     dropFeedback = null,
     onSave,
+    onRemoveKey,
     onSaveKey,
     onVerifyKey,
+    onBenchmark,
     onDownloadWhisper,
     onPauseDownload,
     onResumeDownload,
@@ -478,6 +487,7 @@
             </span>
           </button>
         {/if}
+        <PauseControl {controls} />
         {#if onResetDefaults}
           <button
             type="button"
@@ -507,6 +517,16 @@
       </div>
     </div>
 
+    {#if controls.paused || controls.storageWarning}
+      <div role="status" class="px-4 py-1.5 text-[11px] text-amber-200 bg-amber-500/10 flex items-center gap-3">
+        {#if controls.storageWarning}
+          <span class="flex-1 truncate" title={controls.storageWarning}>{controls.storageWarning}</span>
+          <button type="button" class="cursor-pointer underline" onclick={controls.retrySave}>Save again</button>
+        {:else}
+          Paused · Voice, Auto-Watch and typing stay off after you resume.
+        {/if}
+      </div>
+    {/if}
     {#if resetBanner}
       <div class="px-4 py-1.5 bg-emerald-500/15 border-b border-emerald-400/30 text-[11px] text-emerald-200 flex items-center justify-between shrink-0">
         <span>{resetBanner}</span>
@@ -564,10 +584,19 @@
     <!-- Body -->
     <div class="flex-1 overflow-y-auto hud-scroll p-4 space-y-4 text-xs">
       {#if activeTab === 'models'}
+        <PrivacySettings settings={draft} keys={apiKeysConfigured}
+          onChange={(patch) => commit({ ...clonePlain(draft), ...patch })}
+          onRemove={onRemoveKey ? async (id) => {
+            await onRemoveKey?.(id);
+            keyInputs[id] = '';
+            delete routeTests[id];
+            keyStatus = null;
+          } : undefined}
+        />
         <div class="space-y-2.5">
           <div class="flex items-center justify-between gap-2">
             <p class="text-[11px] text-slate-400">
-              Enable ordered fallback providers. Keys save directly into Windows Credential Manager.
+              Only enabled providers receive prompts and fallback requests. Keys stay in Windows Credential Manager.
             </p>
             {#if keyStatus}
               <span class="text-[10px] font-medium truncate max-w-[320px] {keyStatusError ? 'text-rose-300' : 'text-emerald-300'}">{keyStatus}</span>
@@ -905,6 +934,9 @@
                 </div>
                 <div class="text-[11px] text-slate-400">Free offline transcription or cloud API</div>
               </div>
+              {#if draft.localOnly}
+                <span class="rounded-lg bg-emerald-400/10 text-emerald-200 px-3 py-2">Offline Voice · Local only</span>
+              {:else}
               <DropdownMenu
                 compact={false}
                 align="right"
@@ -922,6 +954,7 @@
                   commit(next);
                 }}
               />
+              {/if}
             </div>
             {#if openInfoKey === 'sttEngine'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
@@ -997,7 +1030,7 @@
             <div class="flex items-center justify-between gap-4">
               <div>
                 <div class="flex items-center gap-1.5 font-medium">
-                  <span>Pause Wait Time ({draft.vadSilenceMs} ms)</span>
+                  <span>End of speech · {draft.vadSilenceMs} ms</span>
                   <button type="button" onclick={() => toggleInfo('vadSilence')} class="text-slate-400 hover:text-emerald-300 cursor-pointer" title="What does this do?">
                     <Info class="w-3.5 h-3.5" />
                   </button>
@@ -1006,8 +1039,9 @@
               </div>
               <input
                 type="range"
-                min="700"
-                max="3200"
+                aria-label="Silence before a final turn"
+                min="400"
+                max="5000"
                 step="100"
                 value={draft.vadSilenceMs}
                 oninput={(e) => {
@@ -1018,6 +1052,16 @@
                 class="w-36 accent-emerald-400"
               />
             </div>
+            <div class="flex flex-wrap items-center gap-2 text-[11px]">
+              {#each [{label:'Conversation',ms:600},{label:'Dictation',ms:1800}] as preset}
+                <button type="button" aria-pressed={draft.vadSilenceMs === preset.ms}
+                  onclick={() => commit({ ...clonePlain(draft), vadSilenceMs: preset.ms })}
+                  class="rounded-lg px-2.5 py-1.5 cursor-pointer {draft.vadSilenceMs === preset.ms ? 'text-orange-200 bg-orange-400/15' : 'text-slate-300 bg-white/5 hover:bg-white/10'}">
+                  {preset.label} · {preset.ms} ms
+                </button>
+              {/each}
+              <span class="text-slate-400">Use the slider for a custom pause.</span>
+            </div>
             {#if openInfoKey === 'vadSilence'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
                 Higher values wait longer during natural breathing pauses so a question isn't split into two incomplete parts. Gemini Live also uses it to join short spoken pieces into one question.
@@ -1025,7 +1069,7 @@
             {/if}
           </div>
 
-          {#if draft.sttEngine === 'deepgram' || draft.sttEngine === 'azure_rest'}
+          {#if !draft.localOnly && (draft.sttEngine === 'deepgram' || draft.sttEngine === 'azure_rest')}
             <div class="pt-2 border-t border-white/10 space-y-2">
               <div class="flex items-center justify-between text-[11px]">
                 <span class="font-medium">Cloud Speech API Key ({draft.sttEngine === 'deepgram' ? 'Deepgram' : 'Azure Speech'})</span>
@@ -1101,7 +1145,7 @@
             </div>
           {/if}
 
-          {#if draft.sttEngine === 'gemini_live'}
+          {#if !draft.localOnly && draft.sttEngine === 'gemini_live'}
             <div class="pt-2 border-t border-white/10 space-y-2">
               <div class="flex items-center justify-between text-[11px]">
                 <span class="font-medium">Gemini Live Model</span>
@@ -1142,8 +1186,11 @@
               </p>
             {/if}
             <OfflineVoiceModels
+              {onBenchmark}
+              paused={controls.paused}
+              localOnly={settings.localOnly}
               models={whisperModels}
-              selected={draft.sttEngine === 'local_whisper' ? draft.whisperModel : undefined}
+              selected={draft.localOnly || draft.sttEngine === 'local_whisper' ? draft.whisperModel : undefined}
               {downloadProgress}
               onSelect={(id) => {
                 const next = clonePlain(draft);
@@ -1225,12 +1272,13 @@
                       <Info class="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div class="text-[11px] text-slate-400">Reads screen text locally (&lt;60ms) before uploading images</div>
+                  <div class="text-[11px] text-slate-400">Reads screen text on this PC before applying your image sharing policy</div>
                 </div>
               </div>
               <input
                 type="checkbox"
-                checked={draft.ocrPreferTextFastPath}
+                disabled={draft.imagePolicy === 'text_only'}
+                checked={draft.imagePolicy === 'text_only' || draft.ocrPreferTextFastPath}
                 onchange={(e) => {
                   const next = clonePlain(draft);
                   next.ocrPreferTextFastPath = e.currentTarget.checked;
@@ -1241,7 +1289,7 @@
             </div>
             {#if openInfoKey === 'ocrFast'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                Extracts text right on your PC first so AI answers faster using less data. Turn off to always send full screenshot images instead.
+                Extract text on this PC first. The image sharing policy in AI Models always applies, even when OCR fails.
               </p>
             {/if}
           </div>
@@ -1262,6 +1310,7 @@
               </div>
               <input
                 type="checkbox"
+                disabled={controls.paused}
                 checked={draft.liveWatchEnabled}
                 onchange={(e) => {
                   const next = clonePlain(draft);
@@ -1273,7 +1322,7 @@
             </div>
             {#if openInfoKey === 'liveWatch'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                How it works: every 2.5s it captures your full desktop, computes a fast sampled pixel hash, and triggers OCR/AI whenever pixels differ from the last frame. Can fire when switching tabs or flickering, so manual Snap (Ctrl+Shift+S) or Snip (Ctrl+Shift+A) stays exact.
+                Auto-Watch checks for changes every {draft.liveWatchIntervalMs / 1000} seconds. In Ask mode it skips images. Use Snap or Snip to review them manually.
               </p>
             {/if}
           </div>
@@ -1412,7 +1461,7 @@
             </div>
             {#if openInfoKey === 'profile'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                Saved only on your PC so AI can tailor interview/meeting replies to your background. You can also drop a .txt/.md resume file here.
+                Your profile is saved on this PC. Use Review in a chat to share individual fields with its providers. New chats start with all fields off.
               </p>
             {/if}
             <input
@@ -1426,14 +1475,14 @@
               rows="3"
               aria-label="Resume Summary"
               bind:value={profileDraft.resumeSummary}
-              placeholder="Paste key resume highlights / projects (stored strictly locally)..."
+              placeholder="Add résumé highlights or projects for chats you choose…"
               class="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] text-slate-100 outline-none focus:border-emerald-400/50 resize-none"
             ></textarea>
             <textarea
               rows="3"
               aria-label="Job Description"
               bind:value={profileDraft.jobDescription}
-              placeholder="Paste target job description / requirements (stored strictly locally)..."
+              placeholder="Job description or requirements (share per chat in Review)"
               class="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] text-slate-100 outline-none focus:border-emerald-400/50 resize-none"
             ></textarea>
             <div class="flex items-center gap-3">
@@ -1571,7 +1620,7 @@
               </div>
               {#if openInfoKey === 'clickThrough'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Lets you click buttons behind Rustcluely without moving it. Press Alt+A anytime to turn clicks back on. Settings stays clickable.
+                  Lets you click buttons behind Rustcluely without moving it. Use {withKey(controls, "click_through", "the click-through toggle")} to turn clicks back on. Settings stays clickable.
                 </p>
               {/if}
             </div>
@@ -1607,19 +1656,8 @@
             {/if}
           </div>
 
-          <div class="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
-              Global Shortcuts
-            </div>
-            <div class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
-              {#each globalShortcuts(voiceShortcut) as sc (sc.keys)}
-                <div class="flex items-center justify-between">
-                  <span class="text-slate-300">{sc.action}</span>
-                  <kbd class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-emerald-200">{sc.keys}</kbd>
-                </div>
-              {/each}
-            </div>
-          </div>
+          <ShortcutEditor {controls} saved={draft.shortcuts ?? {}}
+            onChange={(shortcuts) => commit({ ...clonePlain(draft), shortcuts })} />
         </div>
       {:else if activeTab === 'logs'}
         <div class="space-y-3">
@@ -1629,10 +1667,11 @@
             </div>
             <ol class="list-decimal list-inside space-y-1 text-[11px] text-slate-300 leading-relaxed">
               <li>Enable a provider under <strong class="text-white">AI Models</strong>. Enter your key if needed, then click <strong class="text-white">Test</strong>.</li>
+              <li>Use {withKey(controls, 'pause', 'Pause all')} to stop processing. Edit global shortcuts under <strong>Stealth &amp; Keys</strong>.</li>
               <li>Pick a skill and language on the toolbar. Drag the Rustcluely icon to move it.</li>
-              <li>Press <kbd class="font-mono">Ctrl+Shift+A</kbd> to select an area or <kbd class="font-mono">Ctrl+Shift+S</kbd> to capture a screen.</li>
+              <li>Use {withKey(controls, 'snip', 'Snip')} to select an area or {withKey(controls, 'snap', 'Snap')} for the full screen.</li>
               <li>Set up a speech model in <strong class="text-white">Audio & Whisper</strong>. Use the microphone button{#if voiceShortcut} or press <kbd class="font-mono">{voiceShortcut}</kbd>{/if} to start or stop listening.</li>
-              <li>Press <kbd class="font-mono">Ctrl+Shift+C</kbd> to ask a question in the current chat. Use the arrows to switch chats.</li>
+              <li>Use {withKey(controls, 'chat_focus', 'Chat')} to ask a question in the current chat. Use the arrows to switch chats.</li>
               <li>Copy a code block from the sidebar or choose <strong class="text-white">Type</strong> to enter it in an editor. Press <kbd class="font-mono">Esc</kbd> to stop.</li>
             </ol>
           </div>

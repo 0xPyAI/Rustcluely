@@ -31,6 +31,15 @@ describe('feature readiness checks', () => {
     expect(ready.ready).toBe(true);
   });
 
+  it('distinguishes a damaged local model from a missing model', () => {
+    const models = makeModels(false);
+    models[0].repairFiles = [models[0].filename];
+    const result = checkVoiceReadiness(defaultSettings, {}, models);
+    expect(result.ready).toBe(false);
+    expect(result.needsSettings).toBe(true);
+    expect(result.message).toContain('Repair');
+  });
+
   it('flags missing cloud voice STT API keys', () => {
     const s = structuredClone(defaultSettings);
     s.sttEngine = 'groq_whisper';
@@ -68,19 +77,41 @@ describe('feature readiness checks', () => {
     }));
     expect(checkAiReadiness(ollamaSettings, {}).ready).toBe(true);
 
-    // Setting ANY LLM key (e.g. Gemini) never blocks AI features even if another route was toggled active.
     const groqSelected = structuredClone(defaultSettings);
     groqSelected.routes = groqSelected.routes.map((r) => ({
       ...r,
       enabled: r.provider === 'groq',
     }));
-    expect(checkAiReadiness(groqSelected, { gemini: true }).ready).toBe(true);
+    expect(checkAiReadiness(groqSelected, { gemini: true }).ready).toBe(false);
+    groqSelected.localOnly = true;
+    expect(checkAiReadiness(groqSelected, { groq: true }).ready).toBe(false);
+    ollamaSettings.localOnly = true;
+    expect(checkAiReadiness(ollamaSettings, {}).ready).toBe(true);
+    ollamaSettings.routes.find((r) => r.provider === 'ollama')!.baseUrl = 'https://localhost.example.org';
+    expect(checkAiReadiness(ollamaSettings, {}).ready).toBe(false);
 
     // Voice-only Deepgram STT key alone must not count as an LLM key.
     expect(checkAiReadiness(s, { deepgram: true }).ready).toBe(false);
 
     // Custom key with disabled Custom or placeholder baseUrl must not mark AI ready.
     expect(checkAiReadiness(s, { custom: true }).ready).toBe(false);
+  });
+
+  it('shows the real missing field for an invalid model or endpoint', () => {
+    const settings = structuredClone(defaultSettings);
+    const custom = settings.routes.find(r => r.provider === 'custom')!;
+    custom.enabled = true;
+    settings.routes = [custom];
+    for (const value of ['https://API.EXAMPLE.COM/v1/', 'bad-address', 'file:///tmp/model']) {
+      custom.baseUrl = value;
+      const result = checkAiReadiness(settings, { custom: true });
+      expect(result.ready).toBe(false);
+      expect(result.message).toContain('Base URL');
+    }
+    custom.baseUrl = 'http://localhost:8080';
+    expect(checkAiReadiness(settings, {}).ready).toBe(true);
+    custom.model = ' ';
+    expect(checkAiReadiness(settings, {}).message).toContain('model name');
   });
 
   it('identifies errors that should offer Set in Settings action', () => {

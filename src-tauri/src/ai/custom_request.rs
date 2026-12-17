@@ -288,7 +288,10 @@ impl CheckedAdvanced {
 /// stops a request after 120 s without data, also before the answer starts, so a longer wait
 /// needs a longer read timeout. The read timeout is never shorter than the default one, and
 /// there is no total timeout, so a long answer is never cut.
-pub fn waiting_client(wait: Duration) -> Result<reqwest::Client, String> {
+pub fn waiting_client(wait: Duration, local: bool) -> Result<reqwest::Client, String> {
+    if local {
+        return crate::pipeline::local_client(waiting_read_timeout(wait));
+    }
     static CLIENT: Mutex<Option<(Duration, reqwest::Client)>> = Mutex::new(None);
     let mut cached = CLIENT
         .lock()
@@ -299,6 +302,7 @@ pub fn waiting_client(wait: Duration) -> Result<reqwest::Client, String> {
         return Ok(client.clone());
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(STREAM_CONNECT_TIMEOUT)
         .read_timeout(waiting_read_timeout(wait))
         .build()

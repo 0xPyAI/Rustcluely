@@ -641,7 +641,7 @@ describe('Single-session AnswerDeck, Voice Input, Guide & Logs, and Whisper cont
     expect(target.textContent).toContain('convert speech to text privately on your PC with zero API cost');
 
     const pauseBtn = Array.from(target.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Pause')
+      b.textContent?.trim() === 'Pause'
     ) as HTMLButtonElement;
     const cancelBtn = Array.from(target.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Cancel')

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { updateConfig } from './update-config.mjs';
@@ -24,6 +25,18 @@ it('uses one product identity across Windows, Cargo and npm', () => {
   expect(read('src-tauri/Cargo.lock').replaceAll('\r\n', '\n')).toContain(
     'name = "' + pkg.name + '"\nversion = "' + pkg.version + '"'
   );
+});
+
+it('keeps the offline sample, attribution and Windows packages in sync', () => {
+  const audio = readFileSync(new URL('../src-tauri/samples/1272-128104-0000.pcm', import.meta.url));
+  const filename = 'LibriSpeech-NOTICE.txt';
+  const notice = read('src-tauri/samples/' + filename);
+  expect(notice).toContain(createHash('sha256').update(audio).digest('hex'));
+  expect(notice).toContain('https://creativecommons.org/licenses/by/4.0/');
+  expect(read('scripts/package-windows.ps1')).toContain(filename);
+  const hooks = read('src-tauri/windows/hooks.nsh');
+  expect(hooks.split(/\r?\n/).some(line => line.trim().startsWith('File ') && line.includes(filename))).toBe(true);
+  expect(hooks.split(/\r?\n/).some(line => line.trim().startsWith('Delete ') && line.includes(filename))).toBe(true);
 });
 
 describe('desktop updates', () => {

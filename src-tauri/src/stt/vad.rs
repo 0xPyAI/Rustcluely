@@ -3,8 +3,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
-pub const SILERO_VAD_MODEL_URL: &str =
-    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";
+pub const SILERO_VAD_MODEL_URL: &str = "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin";
 
 const HALLUCINATION_PHRASES: &[&str] = &[
     "thank you.",
@@ -84,7 +83,7 @@ pub struct SileroVadGgml {
 
 impl SileroVadGgml {
     pub fn try_load(model_path: &Path) -> Result<Self, String> {
-        if !model_path.is_file() {
+        if !super::integrity::SILERO.matches(model_path) {
             return Err("ggml-silero-v5.1.2.bin not downloaded".to_string());
         }
         let path_str = model_path
@@ -141,7 +140,8 @@ impl VadScorer for SileroVadGgml {
 pub struct TurnDetector {
     sample_rate: u32,
     silence_hangover_ms: u32,
-    min_speech_ms: u32,
+    voiced_samples: usize,
+    last_voiced_end: usize,
     max_segment_ms: u32,
     partial_interval_samples: usize,
     pre_roll_samples: usize,
@@ -162,7 +162,8 @@ impl TurnDetector {
         Self {
             sample_rate: rate,
             silence_hangover_ms: silence_hangover_ms.clamp(400, 5000),
-            min_speech_ms: 280,
+            voiced_samples: 0,
+            last_voiced_end: 0,
             max_segment_ms: 20_000,
             partial_interval_samples,
             pre_roll_samples,
@@ -174,6 +175,13 @@ impl TurnDetector {
             active_source: AudioSourceKind::Microphone,
             speech_threshold: 0.48,
         }
+    }
+
+    /// Suppress the expensive growing-utterance copy entirely when captions are off.
+    pub fn set_caption_interval(&mut self, ms: Option<u32>) {
+        self.partial_interval_samples = ms.map_or(usize::MAX, |ms| {
+            ms.clamp(900, 5000) as usize * self.sample_rate as usize / 1000
+        });
     }
 
     pub fn set_silence_hangover_ms(&mut self, hangover_ms: u32) {
@@ -208,6 +216,8 @@ impl TurnDetector {
                 self.samples_since_partial = samples.len();
                 self.utterance.clear();
                 self.utterance.extend(self.pre_roll.iter().copied());
+                self.voiced_samples = samples.len();
+                self.last_voiced_end = self.utterance.len();
                 self.pre_roll.clear();
             }
             return TurnAction::None;
@@ -219,6 +229,10 @@ impl TurnDetector {
 
         self.utterance.extend_from_slice(samples);
         self.samples_since_partial += samples.len();
+        if is_speech {
+            self.voiced_samples += samples.len();
+            self.last_voiced_end = self.utterance.len();
+        }
 
         let total_ms = ((self.utterance.len() as u64 * 1000) / u64::from(self.sample_rate)) as u32;
         if total_ms >= self.max_segment_ms {
@@ -227,7 +241,7 @@ impl TurnDetector {
 
         if is_speech {
             self.silence_accum_ms = 0;
-            if self.samples_since_partial >= self.partial_interval_samples {
+            if self.enough_speech() && self.samples_since_partial >= self.partial_interval_samples {
                 self.samples_since_partial = 0;
                 return TurnAction::EmitPartial {
                     source: self.active_source,
@@ -253,16 +267,26 @@ impl TurnDetector {
         self.finalize_internal()
     }
 
+    fn enough_speech(&self) -> bool {
+        // Five voiced 32 ms frames retain brief replies without accepting a single
+        // click followed by seconds of silence. Pre-roll never counts as speech.
+        self.voiced_samples >= self.sample_rate as usize * 160 / 1000
+    }
+
     fn finalize_internal(&mut self) -> TurnAction {
-        let total_ms = ((self.utterance.len() as u64 * 1000) / u64::from(self.sample_rate)) as u32;
-        let out = std::mem::take(&mut self.utterance);
+        let enough = self.enough_speech();
+        let mut out = std::mem::take(&mut self.utterance);
+        // Keep internal pauses intact. Trim only silence after the last voiced frame.
+        out.truncate(self.last_voiced_end + self.sample_rate as usize * 160 / 1000);
+        self.voiced_samples = 0;
+        self.last_voiced_end = 0;
         let source = self.active_source;
         self.active = false;
         self.silence_accum_ms = 0;
         self.samples_since_partial = 0;
         self.pre_roll.clear();
 
-        if total_ms < self.min_speech_ms || out.is_empty() {
+        if !enough || out.is_empty() {
             return TurnAction::None;
         }
         TurnAction::FinalizeTurn {
@@ -318,6 +342,52 @@ mod tests {
         let (src, len) = finalized.expect("expected finalized turn after silence hangover");
         assert_eq!(src, AudioSourceKind::Loopback);
         assert!(len >= 16_000);
+    }
+
+    #[test]
+    fn clicks_never_use_silence_or_preroll_to_qualify_as_words() {
+        let mut detector = TurnDetector::new(16_000, 1800);
+        let src = AudioSourceKind::Microphone;
+        let quiet = frame(512, 0.0);
+        for _ in 0..10 {
+            detector.push_frame(src, &quiet, 0.0);
+        }
+        detector.push_frame(src, &frame(512, 1.0), 0.95);
+        for _ in 0..60 {
+            assert!(matches!(
+                detector.push_frame(src, &quiet, 0.0),
+                TurnAction::None
+            ));
+        }
+        for _ in 0..6 {
+            detector.push_frame(src, &frame(512, 0.12), 0.8);
+        }
+        let mut heard = false;
+        for _ in 0..60 {
+            if let TurnAction::FinalizeTurn { samples, .. } = detector.push_frame(src, &quiet, 0.0)
+            {
+                assert_eq!(samples.iter().filter(|s| **s != 0.0).count(), 6 * 512);
+                assert_eq!(
+                    samples.iter().rev().take_while(|s| **s == 0.0).count(),
+                    2560
+                );
+                heard = true;
+            }
+        }
+        assert!(heard);
+    }
+
+    #[test]
+    fn captions_off_skip_partial_copies_and_keep_the_final() {
+        let mut detector = TurnDetector::new(16_000, 600);
+        detector.set_caption_interval(None);
+        for _ in 0..120 {
+            assert!(matches!(
+                detector.push_frame(AudioSourceKind::Microphone, &frame(512, 0.5), 0.9),
+                TurnAction::None
+            ));
+        }
+        assert!(matches!(detector.drain(), TurnAction::FinalizeTurn { .. }));
     }
 
     #[test]

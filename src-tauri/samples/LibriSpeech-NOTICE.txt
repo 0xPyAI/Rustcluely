@@ -1,0 +1,7 @@
+Rustcluely offline voice sample
+
+Rustcluely uses utterance 1272-128104-0000 from LibriSpeech dev-clean by Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur. Source and attribution are at https://www.openslr.org/12/ under Creative Commons Attribution 4.0 International https://creativecommons.org/licenses/by/4.0/ .
+
+The audio and matching reference came from https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy/resolve/5be91486e11a2d616f4ec5db8d3fd248585ac07a/clean/validation-00000-of-00001.parquet . The original FLAC was decoded to uncompressed little-endian signed 16-bit mono PCM at 16 kHz without trimming. The reference has sentence capitalization. SHA-256 of the PCM is 156e1e1821700d4c4ad31a63e6d901a5088d5ee155fafd02a9d0d2de37f771e6.
+
+The benchmark reports case- and punctuation-insensitive word error rate on this one recording. Timing measures recognition work with the audio already available. It excludes real-time playback, microphone latency, and silence detection.

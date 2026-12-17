@@ -3,6 +3,7 @@
   import { isTauri } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+  import type { Controls } from './lib/controls';
   import { createHudClient, defaultSettings } from './stores/app.svelte';
   import { previewVoiceModels } from './lib/voiceModels';
   import { clonePlain } from './lib/clone';
@@ -11,6 +12,8 @@
   import { createSingleFlight } from './lib/singleFlight';
   import type {
     AppSettings,
+    ImageReview,
+    ShortcutStatus,
     AppUpdateState,
     AudioSourceMode,
     CandidateProfile,
@@ -48,7 +51,7 @@
   }
 
   const surface = resolveSurface();
-  const hud = createHudClient();
+  const hud = createHudClient(() => bootLoaded ? activeChatId : null);
   const desktop = isTauri();
   const previewNotice = 'Desktop preview. Open Rustcluely on Windows to use this action.';
 
@@ -93,7 +96,53 @@
   let dropFeedback = $state<string | null>(null);
   let collapsePopoversTick = $state(0);
   let voiceShortcut = $state<string | null>('Alt+R');
-  let globalSettingsHotkeyRegistered = $state(false);
+  let shortcutStatus = $state<ShortcutStatus[]>([]);
+  let paused = $state(false);
+  let storageWarning = $state<string | null>(null);
+  let reviews = $state<ImageReview[]>([]);
+  let finalTranscript = $state<TranscriptLine | null>(null);
+  let pauseEpoch = 0;
+  const controls = $derived<Controls>({
+    paused, storageWarning, shortcuts: shortcutStatus,
+    togglePause: () => {
+      if (desktop) runDesktopAction(() => hud.setPrivacyPause(!paused));
+      else applyPause(!paused);
+    },
+    retrySave: () => runDesktopAction(hud.retryChatSave),
+  });
+
+  function applyPause(next: boolean) {
+    paused = next;
+    if (next) {
+      pauseEpoch += 1;
+      reviews = [];
+      listening = false;
+      liveTranscript = null;
+      typerStatus = { state: 'idle', typedChars: 0, totalChars: 0 };
+      settings.liveWatchEnabled = false;
+      if (downloadProgress && !downloadProgress.done) {
+        downloadProgress = { ...downloadProgress, done: true, status: 'cancelled' };
+      }
+    }
+  }
+
+  function applyShortcuts(next: ShortcutStatus[]) {
+    shortcutStatus = next;
+    voiceShortcut = next.find(s => s.id === 'voice')?.registered ?? null;
+  }
+
+  function applyBoot(boot: Awaited<ReturnType<typeof hud.bootstrap>>) {
+    settings = boot.settings;
+    stealth = boot.stealth;
+    answerOpen = boot.visibility.answerOpen;
+    apiKeysConfigured = boot.apiKeysConfigured;
+    storageWarning = boot.storageWarning ?? null;
+    if (boot.shortcutStatus) applyShortcuts(boot.shortcutStatus);
+    else voiceShortcut = boot.voiceShortcut;
+    if (paused !== Boolean(boot.paused)) applyPause(Boolean(boot.paused));
+    syncChatsFromBackend(boot.chats, boot.activeChatId, boot.chatRevision);
+    bootLoaded = true;
+  }
   let typerStatus = $state<TyperStatusPayload>({
     state: 'idle',
     typedChars: 0,
@@ -116,6 +165,7 @@
   $effect(() => {
     const installed = whisperModels.find((m) => m.id === settings.whisperModel)?.installed ?? false;
     const sig = [
+      settings.localOnly,
       settings.sttEngine,
       settings.whisperModel,
       settings.geminiLiveModel,
@@ -135,17 +185,12 @@
 
   $effect(() => {
     if (desktop && surface === 'pill') {
-      void hud.setPillBanner(Boolean(dropFeedback)).catch(() => {});
+      void hud.setPillBanner(Boolean(dropFeedback || storageWarning)).catch(() => {});
     }
   });
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if (!desktop || e.isComposing) return;
-    if (!globalSettingsHotkeyRegistered && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ',') {
-      e.preventDefault();
-      void hud.toggleSettings();
-      return;
-    }
     if (e.defaultPrevented) return;
     if (surface === 'settings' && e.key === 'Escape' && !(e.target instanceof HTMLSelectElement)) {
       e.preventDefault();
@@ -187,7 +232,7 @@
 
   async function handleDroppedFiles(paths: string[]) {
     const firstPath = paths[0];
-    if (!firstPath) return;
+    if (!firstPath || (paused && surface !== "settings")) return;
 
     try {
       if (surface === 'settings') {
@@ -208,12 +253,18 @@
     }
   }
 
+  let chatRevision = -1;
   function syncChatsFromBackend(
     incomingSessions: ChatSession[] | undefined,
     incomingActiveId?: string,
+    revision?: number,
     jumpToLatestOnChange = false
   ) {
     if (!incomingSessions || incomingSessions.length === 0) return;
+    if (revision !== undefined) {
+      if (revision < chatRevision) return;
+      chatRevision = revision;
+    }
     const synced = mergeBackendChats(
       chatSessions,
       activeChatId,
@@ -246,6 +297,7 @@
   }
 
   async function toggleMicListening() {
+    if (paused) return;
     listening = !listening;
     try {
       if (listening) {
@@ -299,10 +351,12 @@
   }
 
   async function handleRegionSnip(rect: CaptureRect) {
+    const chat = activeChatId;
+    const epoch = pauseEpoch;
     await hud.closeSnipper();
     await new Promise((resolve) => setTimeout(resolve, 90));
     try {
-      await hud.captureAndSolve(rect, undefined, false);
+      if (!paused && epoch === pauseEpoch) await hud.captureAndSolve(rect, undefined, false, chat);
     } catch (err) {
       void hud.logFrontendEvent('ERROR', 'snipper', `Snip capture error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -312,7 +366,7 @@
   const autoWatchTicks = createSingleFlight();
 
   $effect(() => {
-    if (!desktop || surface !== 'pill' || !settings.liveWatchEnabled) return;
+    if (!desktop || !bootLoaded || paused || surface !== 'pill' || !settings.liveWatchEnabled) return;
     const ms = Math.max(1200, settings.liveWatchIntervalMs || 2500);
     const id = setInterval(() => {
       void autoWatchTicks
@@ -325,20 +379,32 @@
     return () => clearInterval(id);
   });
 
+  // Focus, visibility and settings events can overlap a slow initial IPC
+  // read. Never let an earlier response undo a newer Pause or key removal.
+  let desktopRead = 0;
+  let modelRead = 0;
+  function invalidateSnapshot() {
+    desktopRead++;
+    if (!bootLoaded) void refreshLiveReadiness();
+  }
+
+  async function readDesktopState() {
+    const request = ++desktopRead;
+    const boot = await hud.bootstrap();
+    if (request !== desktopRead) return;
+    applyBoot(boot);
+    if (surface !== 'snipper') {
+      const check = ++modelRead;
+      const models = await hud.listWhisperModels();
+      if (check === modelRead) whisperModels = models;
+    }
+  }
+
   async function refreshLiveReadiness() {
     try {
-      const boot = await hud.bootstrap();
-      settings = boot.settings;
-      stealth = boot.stealth;
-      answerOpen = boot.visibility.answerOpen;
-      apiKeysConfigured = boot.apiKeysConfigured;
-      syncChatsFromBackend(boot.chats, boot.activeChatId);
-      bootLoaded = true;
-      if (surface !== 'snipper') {
-        whisperModels = await hud.listWhisperModels();
-      }
+      await readDesktopState();
     } catch {
-      // Ignore outside native Tauri context
+      // Keep the last usable state during a transient IPC failure.
     }
   }
 
@@ -366,7 +432,32 @@
     window.addEventListener('unhandledrejection', onUnhandledRejection);
 
     const unlistenPromise = Promise.all([
+      hud.onPrivacyPaused((next) => {
+        invalidateSnapshot();
+        applyPause(next);
+      }),
+      hud.onStorageWarning((message) => {
+        invalidateSnapshot();
+        storageWarning = message;
+      }),
+      hud.onShortcutsChanged((next) => {
+        invalidateSnapshot();
+        applyShortcuts(next);
+      }),
+      hud.onAudioOverload(showDropFeedback),
+      hud.onWatchSkipped(() => {
+        if (surface === 'pill') showDropFeedback('Auto-Watch skipped an image. Use Snap to review it.');
+      }),
+      hud.onProfileChanged(() => {
+        if (surface === 'answer') void hud.getCandidateProfile().then((next) => profile = next);
+      }),
+      hud.onImageReview((review) => {
+        if (!paused && surface === 'answer') reviews = [...reviews, review];
+      }),
+      hud.onReviewClosed((requestId) => reviews = reviews.filter(item => item.requestId !== requestId)),
       hud.onSettingsUpdated((next) => {
+        if (settings.sttEngine !== next.sttEngine || settings.localOnly !== next.localOnly
+          || settings.whisperModel !== next.whisperModel) liveTranscript = null;
         settings = next;
         void refreshLiveReadiness();
       }),
@@ -374,10 +465,12 @@
         stealth = next;
       }),
       hud.onKeysUpdated((keys) => {
+        invalidateSnapshot();
         apiKeysConfigured = keys;
       }),
       hud.onListeningChanged((nextListening) => {
         listening = nextListening;
+        if (!listening) liveTranscript = null;
       }),
       hud.onAudioError((msg) => {
         // An error does not always end listening (a failed turn, or one of two sources lost),
@@ -389,6 +482,7 @@
         downloadProgress = progress;
       }),
       hud.onWhisperModelsUpdated((models) => {
+        modelRead++;
         whisperModels = models;
       }),
       hud.onFeatureError((msg) => {
@@ -407,7 +501,7 @@
         activeIndex = 0;
       }),
       hud.onChatsUpdated((payload) => {
-        syncChatsFromBackend(payload.sessions, payload.activeSessionId, true);
+        syncChatsFromBackend(payload.sessions, payload.activeSessionId, payload.revision, true);
       }),
       hud.onFocusFollowup(() => {
         if (surface === 'answer') {
@@ -428,7 +522,7 @@
         }
       }),
       hud.onAnswerInit((init) => {
-        const next = upsertAnswerInit(chatSessions, activeChatId, init);
+        const next = upsertAnswerInit(chatSessions, activeChatId, init, activeIndex, !bootLoaded);
         chatSessions = next.sessions;
         activeChatId = next.activeChatId;
         activeIndex = next.activeIndex;
@@ -438,7 +532,9 @@
         applyDelta(delta);
       }),
       hud.onTranscriptLine((line) => {
-        liveTranscript = line;
+        if (paused) return;
+        liveTranscript = line.isFinal ? null : line;
+        if (line.isFinal) finalTranscript = line;
       }),
       hud.onShortcutSnap(() => {
         if (surface === 'pill') {
@@ -452,6 +548,8 @@
       }),
       hud.onPanicWipe(() => {
         liveTranscript = null;
+        finalTranscript = null;
+        reviews = [];
         listening = false;
         answerOpen = false;
         activeIndex = 0;
@@ -505,20 +603,9 @@
       // Subscribe to Tauri events before snapshotting state so early startup answers cannot slip past.
       await unlistenPromise.catch(() => []);
       try {
-        const boot = await hud.bootstrap();
-        settings = boot.settings;
-        stealth = boot.stealth;
-        voiceShortcut = boot.voiceShortcut;
-        answerOpen = boot.visibility.answerOpen;
-        apiKeysConfigured = boot.apiKeysConfigured;
-        syncChatsFromBackend(boot.chats, boot.activeChatId);
-        bootLoaded = true;
-        globalSettingsHotkeyRegistered = await hud.isSettingsShortcutRegistered();
-        if (surface !== 'snipper') {
-          whisperModels = await hud.listWhisperModels();
-        }
+        await readDesktopState();
+        if (surface === 'settings' || surface === 'answer') profile = await hud.getCandidateProfile();
         if (surface === 'settings') {
-          profile = await hud.getCandidateProfile();
           appLogs = await hud.getAppLogs();
         }
         if (surface === 'settings' || surface === 'onboarding') {
@@ -537,6 +624,8 @@
     })();
 
     return () => {
+      desktopRead++;
+      modelRead++;
       dismissFeedback();
       window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onDocumentVisibility);
@@ -562,6 +651,7 @@
       // The backend restarts a running listener when a voice setting changes, for every window.
       stealth = await hud.updateSettings(next);
     } catch (err) {
+      await refreshLiveReadiness();
       showDropFeedback(err instanceof Error ? err.message : String(err));
     }
   }
@@ -575,6 +665,7 @@
   }
 
   const downloadControls = {
+    onBenchmark: desktop ? hud.benchmarkVoice : undefined,
     onDownloadWhisper: (id: WhisperModelId) => runDesktopAction(() => handleDownloadWhisper(id)),
     onPauseDownload: () => runDesktopAction(hud.pauseWhisperDownload),
     onResumeDownload: () => runDesktopAction(hud.resumeWhisperDownload),
@@ -594,7 +685,7 @@
       await hud.downloadWhisperModel(modelId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const cancelled = msg.toLowerCase().includes('cancel');
+      const cancelled = msg.toLowerCase().includes('cancel') || msg === "Stopped.";
       downloadProgress = {
         modelId,
         downloadedBytes: 0,
@@ -612,6 +703,7 @@
 
 {#if surface === 'pill'}
   <CommandPill
+    {controls}
     {settings}
     {voiceShortcut}
     {stealth}
@@ -647,6 +739,15 @@
   <!-- Only the answer window needs Markdown and KaTeX. -->
   {#await import('./windows/AnswerDeck.svelte') then { default: AnswerDeck }}
     <AnswerDeck
+      {controls}
+      {profile}
+      {apiKeysConfigured}
+      {finalTranscript}
+      review={reviews.find(r => r.sessionId === activeChatId)}
+      onStopAnswer={(id) => runDesktopAction(() => hud.stopAnswer(id))}
+      onDecideImage={(id, allow) => runDesktopAction(() => hud.reviewImage(id, allow))}
+      onPreviewChat={desktop ? hud.previewChat : undefined}
+      onShareProfile={(id, fields) => runDesktopAction(() => hud.setChatProfile(id, fields))}
       {settings}
       {voiceShortcut}
       sessions={chatSessions}
@@ -707,6 +808,11 @@
   />
 {:else if surface === 'settings'}
   <SettingsDrawer
+    {controls}
+    onRemoveKey={async (provider) => {
+      if (!desktop) throw new Error(previewNotice);
+      apiKeysConfigured = await hud.removeProviderKey(provider);
+    }}
     {settings}
     {voiceShortcut}
     {stealth}
@@ -742,9 +848,7 @@
     }}
     onResetDefaults={() =>
       runDesktopAction(() => hud.resetSettingsToDefaults().then((boot) => {
-        settings = boot.settings;
-        stealth = boot.stealth;
-        apiKeysConfigured = boot.apiKeysConfigured;
+        applyBoot(boot);
       }))}
     onRestartOnboarding={() => runDesktopAction(() => hud.restartOnboarding())}
     onClose={() => runDesktopAction(() => hud.toggleSettings(false))}
@@ -752,6 +856,7 @@
   />
 {:else}
   <Onboarding
+    {controls}
     {settings}
     {whisperModels}
     {downloadProgress}

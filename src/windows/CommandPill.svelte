@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { defaultControls, assigned, withKey, type Controls } from '../lib/controls';
+  import PauseControl from '../components/PauseControl.svelte';
   import logo from '../assets/rustcluely.svg';
   import { onDestroy } from 'svelte';
   import {
@@ -22,6 +24,7 @@
   import type { AppSettings, AppUpdateState, AudioSourceMode, StealthStatus } from '../lib/types';
 
   interface Props {
+    controls?: Controls;
     settings: AppSettings;
     voiceShortcut?: string | null;
     stealth: StealthStatus;
@@ -49,6 +52,7 @@
   }
 
   let {
+    controls = defaultControls,
     settings,
     voiceShortcut = 'Alt+R',
     stealth,
@@ -183,6 +187,9 @@
       ></span>
     </div>
 
+    {#if controls.paused}
+      <div class="flex-1 text-[11px] font-medium text-amber-200">Paused · Voice and Auto-Watch are off</div>
+    {:else}
     <!-- Capture Actions -->
     <div class="flex items-center gap-0.5 shrink-0">
       <button
@@ -195,7 +202,7 @@
         class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors {aiBlockedReason
           ? 'opacity-50 text-rose-300/90 hover:bg-rose-500/15 cursor-not-allowed'
           : 'hover:bg-white/10 text-slate-100 cursor-pointer'}"
-        title={aiBlockedReason ?? 'Snap screen & solve (Ctrl+Shift+S)'}
+        title={aiBlockedReason ?? withKey(controls, 'snap', 'Snap screen & solve')}
       >
         <Camera class="w-3.5 h-3.5 {aiBlockedReason ? 'text-rose-400' : 'text-emerald-300'}" />
         <span>Snap</span>
@@ -211,7 +218,7 @@
         class="inline-flex items-center justify-center rounded-lg p-1.5 transition-colors {aiBlockedReason
           ? 'opacity-50 text-rose-300/90 hover:bg-rose-500/15 cursor-not-allowed'
           : 'hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer'}"
-        title={aiBlockedReason ?? 'Select region snip (Ctrl+Shift+A)'}
+        title={aiBlockedReason ?? withKey(controls, 'snip', 'Select region snip')}
       >
         <Crop class="w-3.5 h-3.5" />
       </button>
@@ -302,8 +309,10 @@
 
     <div class="h-4 w-px bg-white/10 shrink-0"></div>
 
+    {/if}
     <!-- Right Controls -->
     <div class="flex items-center gap-0.5 shrink-0">
+      <PauseControl {controls} compact />
       <button
         type="button"
         onclick={() => {
@@ -313,7 +322,7 @@
         class="rounded-lg p-1.5 transition-colors cursor-pointer {answerOpen
           ? 'bg-white/15 text-white'
           : 'text-slate-300 hover:bg-white/10 hover:text-white'}"
-        title="Open Answer & Chat window (Ctrl+Shift+C)"
+        title={withKey(controls, 'chat_focus', 'Open Answer & Chat window')}
       >
         <MessageSquare class="w-3.5 h-3.5" />
       </button>
@@ -340,7 +349,7 @@
           onOpenSettings();
         }}
         class="rounded-lg p-1.5 text-slate-300 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-        title="Settings & API Keys (Ctrl+,)"
+        title={withKey(controls, 'settings', 'Settings & API Keys')}
       >
         {#if stealth.captureExcluded}
           <Settings class="w-3.5 h-3.5" />
@@ -360,7 +369,7 @@
         class="rounded-lg p-1.5 transition-colors cursor-pointer {settings.stealth.clickThrough
           ? 'bg-amber-500/20 text-amber-300'
           : 'text-slate-300 hover:bg-white/10 hover:text-white'}"
-        title="Click through overlay: clicks pass through Toolbar & Answer Box (Alt+A)"
+        title={withKey(controls, 'click_through', 'Click through overlay: clicks pass through Toolbar & Answer Box')}
       >
         <MousePointerClick class="w-3.5 h-3.5" />
       </button>
@@ -372,13 +381,18 @@
           onHideAll();
         }}
         class="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-slate-100 transition-colors cursor-pointer"
-        title="Hide Rustcluely (Ctrl+Shift+V · Panic clear Ctrl+Alt+Q)"
+        title={withKey(controls,'visibility','Hide Rustcluely') + (assigned(controls,'panic') ? ' · Clear chats ' + assigned(controls,'panic') : '')}
       >
         <EyeOff class="w-3.5 h-3.5" />
       </button>
     </div>
   </div>
-  {#if dropFeedback && !skillMenuOpen && !langMenuOpen}
+  {#if controls.storageWarning && !skillMenuOpen && !langMenuOpen}
+    <div role="alert" class="mt-1 flex items-center justify-between gap-2 rounded-lg bg-[#201812] border border-amber-500/30 px-2 py-1 text-[11px] text-amber-100">
+      <span class="truncate" title={controls.storageWarning}>{controls.storageWarning}</span>
+      <button class="shrink-0 font-medium underline cursor-pointer" type="button" onclick={controls.retrySave}>Save again</button>
+    </div>
+  {:else if dropFeedback && !skillMenuOpen && !langMenuOpen}
     <div
       role="alert"
       class="mx-auto mt-1 max-w-[548px] flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-[#0b0d12]/95 px-2.5 py-1 text-[10px] text-rose-200 shadow-lg"

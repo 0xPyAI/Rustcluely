@@ -92,6 +92,7 @@ impl GeminiLiveConfig {
 /// Output of a Gemini Live stream.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LiveEvent {
+    Overloaded,
     /// Live caption of the turn in progress: joined pieces and the current hypothesis.
     Caption(String),
     /// Final text of one turn.
@@ -421,13 +422,14 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn accept(&mut self, item: Option<LiveInput>) {
+    fn accept(&mut self, item: Option<LiveInput>, emit: &mut impl FnMut(LiveEvent)) {
         match item {
             Some(LiveInput::Audio(samples)) => {
                 self.backlog.extend(samples);
                 let excess = self.backlog.len().saturating_sub(MAX_BACKLOG_SAMPLES);
                 if excess > 0 {
                     self.backlog.drain(..excess);
+                    emit(LiveEvent::Overloaded);
                 }
             }
             Some(LiveInput::Finish) | None => self.finishing = true,
@@ -453,13 +455,14 @@ impl StreamState {
     /// Keeps reading audio for `wait` (or until a stop request) while no session is open.
     async fn buffer_input_for(
         &mut self,
-        input: &mut mpsc::UnboundedReceiver<LiveInput>,
+        input: &mut mpsc::Receiver<LiveInput>,
         wait: Duration,
+        emit: &mut impl FnMut(LiveEvent),
     ) {
         let deadline = Instant::now() + wait;
         while !self.finishing {
             tokio::select! {
-                item = input.recv() => self.accept(item),
+                item = input.recv() => self.accept(item,emit),
                 _ = sleep_until(deadline) => return,
             }
         }
@@ -471,7 +474,7 @@ impl StreamState {
 /// one fatal error.
 pub async fn run_stream<F>(
     config: GeminiLiveConfig,
-    mut input: mpsc::UnboundedReceiver<LiveInput>,
+    mut input: mpsc::Receiver<LiveInput>,
     mut emit: F,
 ) where
     F: FnMut(LiveEvent),
@@ -524,7 +527,7 @@ pub async fn run_stream<F>(
                 }
                 let delay = reconnect_delay(failures);
                 warn!(%reason, attempt = failures, delay_ms = delay.as_millis() as u64, "Gemini Live session lost, connecting again");
-                state.buffer_input_for(&mut input, delay).await;
+                state.buffer_input_for(&mut input, delay, &mut emit).await;
             }
         }
         if state.finishing && state.backlog.is_empty() {
@@ -688,7 +691,7 @@ fn far_future() -> Instant {
 async fn run_session<F: FnMut(LiveEvent)>(
     config: &GeminiLiveConfig,
     socket: LiveSocket,
-    input: &mut mpsc::UnboundedReceiver<LiveInput>,
+    input: &mut mpsc::Receiver<LiveInput>,
     state: &mut StreamState,
     emit: &mut F,
 ) -> SessionOutcome {
@@ -711,7 +714,7 @@ async fn run_session<F: FnMut(LiveEvent)>(
                 Frame::Update(_) | Frame::Ignore => {}
                 Frame::End(end) => return SessionOutcome { end, ready: false },
             },
-            item = input.recv(), if !state.finishing => state.accept(item),
+            item = input.recv(), if !state.finishing => state.accept(item,emit),
             _ = sleep_until(setup_deadline) => {
                 return lost("no setup reply within 10 s".to_string(), false);
             }
@@ -800,7 +803,7 @@ async fn run_session<F: FnMut(LiveEvent)>(
                     return SessionOutcome { end, ready: true };
                 }
             },
-            item = input.recv(), if drain_until.is_none() && !state.finishing => state.accept(item),
+            item = input.recv(), if drain_until.is_none() && !state.finishing => state.accept(item,emit),
             _ = sleep_until(turn_deadline.unwrap_or_else(far_future)), if turn_deadline.is_some() => {
                 if let Some(text) = state.assembler.poll(Instant::now()) {
                     emit(LiveEvent::Final(text));
@@ -1158,9 +1161,9 @@ mod tests {
 
     async fn collect_events(
         config: GeminiLiveConfig,
-        feed: impl FnOnce(mpsc::UnboundedSender<LiveInput>) + Send + 'static,
+        feed: impl FnOnce(mpsc::Sender<LiveInput>) + Send + 'static,
     ) -> Vec<LiveEvent> {
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = mpsc::channel(256);
         let mut events = Vec::new();
         let stream = run_stream(config, input_rx, |event| events.push(event));
         feed(input_tx);
@@ -1191,10 +1194,10 @@ mod tests {
         let events = collect_events(config, |tx| {
             tokio::spawn(async move {
                 for _ in 0..3 {
-                    let _ = tx.send(LiveInput::Audio(vec![0.1; CHUNK_SAMPLES]));
+                    let _ = tx.try_send(LiveInput::Audio(vec![0.1; CHUNK_SAMPLES]));
                 }
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                let _ = tx.send(LiveInput::Finish);
+                let _ = tx.try_send(LiveInput::Finish);
             });
         })
         .await;
@@ -1244,7 +1247,7 @@ mod tests {
         ])
         .await;
         let events = collect_events(test_config(endpoint), |tx| {
-            let _ = tx.send(LiveInput::Audio(vec![0.0; CHUNK_SAMPLES]));
+            let _ = tx.try_send(LiveInput::Audio(vec![0.0; CHUNK_SAMPLES]));
             std::mem::forget(tx);
         })
         .await;
@@ -1275,12 +1278,15 @@ mod tests {
         let events = collect_events(test_config(endpoint), |tx| {
             tokio::spawn(async move {
                 for _ in 0..40 {
-                    if tx.send(LiveInput::Audio(vec![0.1; CHUNK_SAMPLES])).is_err() {
+                    if tx
+                        .try_send(LiveInput::Audio(vec![0.1; CHUNK_SAMPLES]))
+                        .is_err()
+                    {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                let _ = tx.send(LiveInput::Finish);
+                let _ = tx.try_send(LiveInput::Finish);
             });
         })
         .await;
@@ -1338,18 +1344,18 @@ mod tests {
         let path = std::env::var("GEMINI_LIVE_TEST_WAV").expect("set GEMINI_LIVE_TEST_WAV");
         let samples = read_pcm16_mono_wav(&path);
         let config = GeminiLiveConfig::from_settings(key, &AppSettings::default());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(256);
         let feeder = tokio::spawn(async move {
             for chunk in samples.chunks(CHUNK_SAMPLES) {
-                let _ = tx.send(LiveInput::Audio(chunk.to_vec()));
+                let _ = tx.try_send(LiveInput::Audio(chunk.to_vec()));
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             // Trailing quiet, as a listener who keeps the mic open would send.
             for _ in 0..30 {
-                let _ = tx.send(LiveInput::Audio(vec![0.0; CHUNK_SAMPLES]));
+                let _ = tx.try_send(LiveInput::Audio(vec![0.0; CHUNK_SAMPLES]));
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let _ = tx.send(LiveInput::Finish);
+            let _ = tx.try_send(LiveInput::Finish);
         });
         let started = Instant::now();
         let mut events = Vec::new();

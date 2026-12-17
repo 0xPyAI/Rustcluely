@@ -3,6 +3,11 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview';
 import type {
   AnswerInitPayload,
+  BenchmarkResult,
+  ProfileSelection,
+  ShortcutStatus,
+  ImageReview,
+  ChatPreview,
   AppSettings,
   AppUpdateState,
   CandidateProfile,
@@ -27,6 +32,9 @@ import type {
 } from '../lib/types';
 
 export interface AppBootstrapPayload {
+  paused?: boolean;
+  storageWarning?: string | null;
+  shortcutStatus?: ShortcutStatus[];
   voiceShortcut: string | null;
   os: string;
   settings: AppSettings;
@@ -35,9 +43,13 @@ export interface AppBootstrapPayload {
   apiKeysConfigured: Record<string, boolean>;
   chats?: ChatSession[];
   activeChatId?: string;
+  chatRevision?: number;
 }
 
 export const defaultSettings: AppSettings = {
+  localOnly: false,
+  imagePolicy: 'ask',
+  shortcuts: {},
   codingLanguage: 'cpp',
   activeSkill: 'dsa',
   audioSourceMode: 'dual',
@@ -85,7 +97,7 @@ export const defaultSettings: AppSettings = {
   onboardingCompleted: false,
 };
 
-export function createHudClient() {
+export function createHudClient(currentChat: () => string | null = () => null) {
   return {
     async bootstrap(): Promise<AppBootstrapPayload> {
       return invoke<AppBootstrapPayload>('get_app_state');
@@ -104,6 +116,30 @@ export function createHudClient() {
     },
     async setProviderApiKey(provider: string, apiKey: string): Promise<Record<string, boolean>> {
       return invoke<Record<string, boolean>>('set_provider_api_key', { provider, apiKey });
+    },
+    async removeProviderKey(provider: string): Promise<Record<string, boolean>> {
+      return invoke('remove_provider_api_key', { provider });
+    },
+    async setPrivacyPause(paused: boolean): Promise<void> {
+      return invoke('set_privacy_pause', { paused });
+    },
+    async retryChatSave(): Promise<void> {
+      return invoke('retry_chat_save');
+    },
+    async setChatProfile(sessionId: string, fields: ProfileSelection): Promise<ChatStorePayload> {
+      return invoke('set_chat_profile', { sessionId, fields });
+    },
+    async stopAnswer(requestId: string): Promise<void> {
+      return invoke('stop_answer', { requestId });
+    },
+    async reviewImage(requestId: string, allow: boolean): Promise<void> {
+      return invoke('review_image', { requestId, allow });
+    },
+    async previewChat(sessionId: string): Promise<ChatPreview> {
+      return invoke('preview_chat_context', { sessionId });
+    },
+    async benchmarkVoice(modelId: WhisperModelId): Promise<BenchmarkResult> {
+      return invoke('benchmark_voice_model', { modelId });
     },
     async setPillPopover(expanded: boolean): Promise<void> {
       return invoke('set_pill_popover', { expanded });
@@ -168,7 +204,8 @@ export function createHudClient() {
     async captureAndSolve(
       rect?: CaptureRect,
       customPrompt?: string,
-      skipIfUnchanged = false
+      skipIfUnchanged = false,
+      sessionId = currentChat()
     ): Promise<unknown> {
       const requestId = crypto.randomUUID();
       return invoke('capture_and_solve', {
@@ -176,6 +213,7 @@ export function createHudClient() {
         rect: rect ?? null,
         customPrompt: customPrompt ?? null,
         skipIfUnchanged,
+        sessionId,
       });
     },
     async askAiPrompt(
@@ -185,13 +223,14 @@ export function createHudClient() {
       const requestId = crypto.randomUUID();
       return invoke('ask_ai_prompt', {
         requestId,
+        sessionId: currentChat(),
         prompt,
         source,
       });
     },
     async solveDroppedFile(path: string): Promise<void> {
       const requestId = crypto.randomUUID();
-      return invoke('solve_dropped_file', { requestId, path });
+      return invoke('solve_dropped_file', { requestId, path, sessionId: currentChat() });
     },
     async readDroppedText(path: string): Promise<string> {
       return invoke<string>('read_dropped_text', { path });
@@ -302,6 +341,30 @@ export function createHudClient() {
     },
     onStealthChanged(cb: (stealth: StealthStatus) => void) {
       return listen<StealthStatus>('hud:stealth-changed', (e) => cb(e.payload));
+    },
+    onPrivacyPaused(cb: (paused: boolean) => void) {
+      return listen<boolean>('hud:privacy-paused', (e) => cb(e.payload));
+    },
+    onStorageWarning(cb: (message: string | null) => void) {
+      return listen<string | null>('hud:storage-warning', (e) => cb(e.payload));
+    },
+    onShortcutsChanged(cb: (status: ShortcutStatus[]) => void) {
+      return listen<ShortcutStatus[]>('hud:shortcuts-changed', (e) => cb(e.payload));
+    },
+    onImageReview(cb: (review: ImageReview) => void) {
+      return listen<ImageReview>('hud:image-review', (e) => cb(e.payload));
+    },
+    onReviewClosed(cb: (requestId: string) => void) {
+      return listen<string>('hud:image-review-closed', (e) => cb(e.payload));
+    },
+    onWatchSkipped(cb: () => void) {
+      return listen('hud:watch-image-skipped', cb);
+    },
+    onAudioOverload(cb: (message: string) => void) {
+      return listen<string>('hud:audio-overload', (e) => cb(e.payload));
+    },
+    onProfileChanged(cb: () => void) {
+      return listen('hud:profile-changed', cb);
     },
     onKeysUpdated(cb: (keys: Record<string, boolean>) => void) {
       return listen<Record<string, boolean>>('hud:keys-updated', (e) => cb(e.payload));

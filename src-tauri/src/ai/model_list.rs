@@ -40,8 +40,7 @@ pub fn models_url(provider: LlmProviderId, base_url: Option<&str>) -> Result<Str
             format!("{base}/api/tags")
         }
         LlmProviderId::Custom => {
-            let base = base
-                .filter(|s| *s != "https://api.example.com/v1")
+            let base = crate::ai::providers::custom_base_url(base)
                 .ok_or_else(|| "Set the Custom Base URL first".to_string())?
                 .trim_end_matches('/');
             let base = base.strip_suffix("/chat/completions").unwrap_or(base);

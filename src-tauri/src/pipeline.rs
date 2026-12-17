@@ -1,4 +1,7 @@
 pub mod gemini_live_worker;
+mod speech_queue;
+use crate::platform::audio_queue::audio_channel;
+use speech_queue::SpeechQueue;
 
 use crate::ai::providers::{ChatMessage, InferenceRequest};
 use crate::ai::router::{StreamDelta, run_with_failover};
@@ -116,6 +119,7 @@ pub struct CaptureSummary {
 pub struct PipelineRuntime {
     /// Short requests (cloud STT, key checks) with a 90 s total limit.
     pub http_client: reqwest::Client,
+    pub local_client: reqwest::Client,
     /// Streamed AI answers: no total limit, only connect and idle limits.
     pub stream_client: reqwest::Client,
     pub download_client: reqwest::Client,
@@ -125,6 +129,31 @@ pub struct PipelineRuntime {
     pub history: Mutex<Vec<ChatMessage>>,
     pub last_watch_hash: Mutex<Option<[u8; 32]>>,
     audio_worker: Mutex<Option<ActiveAudioPipeline>>,
+    drain: Mutex<Option<tokio::task::AbortHandle>>,
+    voice_generation: Arc<Mutex<u64>>,
+}
+
+#[derive(Clone)]
+struct VoiceSession {
+    generation: Arc<Mutex<u64>>,
+    id: u64,
+}
+impl VoiceSession {
+    fn new(generation: &Arc<Mutex<u64>>) -> Self {
+        Self {
+            generation: generation.clone(),
+            id: *generation.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+    fn valid(&self) -> bool {
+        *self.generation.lock().unwrap_or_else(|e| e.into_inner()) == self.id
+    }
+    fn emit<T: Serialize + Clone>(&self, app: &AppHandle, name: &str, payload: T) {
+        let active = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *active == self.id {
+            let _ = app.emit(name, payload);
+        }
+    }
 }
 
 struct ActiveAudioPipeline {
@@ -142,9 +171,26 @@ pub struct PromptRunInput {
     pub history_override: Option<Vec<ChatMessage>>,
 }
 
+/// Never route loopback data through a system proxy, redirect, or DNS override.
+pub(crate) fn local_client(read_timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    let loopback = [
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+    ];
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs("localhost", &loopback)
+        .connect_timeout(crate::ai::providers::STREAM_CONNECT_TIMEOUT)
+        .read_timeout(read_timeout)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
 impl PipelineRuntime {
     pub fn new(models_dir: PathBuf) -> Self {
         let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(90))
             .build()
             .expect("failed building reqwest HTTPS client");
@@ -152,6 +198,7 @@ impl PipelineRuntime {
         // A total timeout also covers the streamed body, so it cut long answers at 90 s. Only
         // fail when the connection cannot open or the stream stays silent for too long.
         let stream_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(crate::ai::providers::STREAM_CONNECT_TIMEOUT)
             .read_timeout(crate::ai::providers::STREAM_READ_TIMEOUT)
             .build()
@@ -166,6 +213,8 @@ impl PipelineRuntime {
 
         Self {
             http_client,
+            local_client: local_client(crate::ai::providers::STREAM_READ_TIMEOUT)
+                .expect("loopback client"),
             stream_client,
             download_client,
             whisper: Arc::new(WhisperEngine::new(models_dir.clone())),
@@ -174,6 +223,8 @@ impl PipelineRuntime {
             history: Mutex::new(Vec::new()),
             last_watch_hash: Mutex::new(None),
             audio_worker: Mutex::new(None),
+            drain: Mutex::new(None),
+            voice_generation: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -221,7 +272,8 @@ impl PipelineRuntime {
     }
 
     pub fn start_listening(&self, app: AppHandle, settings: AppSettings) -> Result<(), String> {
-        self.stop_listening()?;
+        self.abort_listening()?;
+        let session = VoiceSession::new(&self.voice_generation);
 
         // Pre-flight check voice backend readiness so the user gets immediate actionable feedback instead of silent failure.
         match settings.stt_engine {
@@ -229,7 +281,7 @@ impl PipelineRuntime {
                 if !self.whisper.is_installed(settings.whisper_model) {
                     let (filename, _, _) = model_metadata(settings.whisper_model);
                     return Err(format!(
-                        "Offline voice model `{filename}` isn't downloaded yet. Open Settings -> Audio & Whisper to download it, or switch Voice Recognition Engine to Groq Whisper."
+                        "Offline voice model `{filename}` is missing or failed verification. Open Settings → Voice to download or repair it."
                     ));
                 }
                 if settings.whisper_model.is_nemotron() {
@@ -269,7 +321,20 @@ impl PipelineRuntime {
 
         #[cfg(target_os = "windows")]
         {
-            let (tx, mut rx) = mpsc::unbounded_channel::<AudioChunk>();
+            let warning_session = session.clone();
+            let warning_app = app.clone();
+            let last_was = AtomicU64::new(0);
+            let (tx, mut rx) = audio_channel(move || {
+                let now = now_ms();
+                let last = last_was.load(Ordering::Relaxed);
+                if now.saturating_sub(last) > 5000
+                    && last_was
+                        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    warning_session.emit(&warning_app,"hud:audio-overload","Voice processing fell behind and some audio was lost. Turn off live captions or choose a faster model.");
+                }
+            });
             let (err_tx, mut err_rx) = mpsc::unbounded_channel::<(AudioSourceKind, String)>();
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             let capture = Arc::new(WindowsAudioCapture::with_error_channel(tx, err_tx));
@@ -291,13 +356,13 @@ impl PipelineRuntime {
                 .collect();
                 let emit = move |update: VoiceUpdate| match update {
                     VoiceUpdate::Line(line) => {
-                        let _ = app.emit("hud:transcript-line", line);
+                        session.emit(&app, "hud:transcript-line", line);
                     }
                     VoiceUpdate::Error(message) => {
-                        let _ = app.emit("hud:audio-error", message);
+                        session.emit(&app, "hud:audio-error", message);
                     }
                     VoiceUpdate::Stopped => {
-                        let _ = app.emit("hud:listening-changed", false);
+                        session.emit(&app, "hud:listening-changed", false);
                     }
                 };
                 let worker_capture = Arc::clone(&capture);
@@ -339,136 +404,130 @@ impl PipelineRuntime {
                         Err(_) => Box::new(AdaptiveRmsVad::default()),
                     }
                 };
-                // Keep independent VAD and TurnDetector state per channel so Dual mode never mixes sources.
                 let mut mic = VoiceChannel::new(load_scorer(), settings.vad_silence_ms);
                 let mut loopback = VoiceChannel::new(load_scorer(), settings.vad_silence_ms);
-                let mut last_err_emit = std::time::Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(10))
-                    .unwrap_or_else(std::time::Instant::now);
-                let mut drained_turns: Vec<(AudioSourceKind, Vec<f32>)> = Vec::new();
-
+                for channel in [&mut mic, &mut loopback] {
+                    channel
+                        .detector
+                        .set_caption_interval(settings.live_captions.then_some(900));
+                }
+                let mut queue = SpeechQueue::default();
+                let mut pending: Option<
+                    futures_util::future::BoxFuture<'_, Result<String, String>>,
+                > = None;
+                let mut current = (
+                    AudioSourceKind::Microphone,
+                    TurnPart::Final,
+                    0,
+                    std::time::Instant::now(),
+                );
+                let mut stopped = false;
+                let mut errors_open = true;
+                let mut last_error = None::<std::time::Instant>;
                 loop {
-                    tokio::select! {
-                        maybe_chunk = rx.recv() => {
-                            let Some(chunk) = maybe_chunk else { break; };
-                            let channel = match chunk.source {
-                                AudioSourceKind::Microphone => &mut mic,
-                                AudioSourceKind::Loopback => &mut loopback,
-                            };
-                            for action in channel.push(chunk.source, &chunk.samples) {
-                                match action {
-                                    TurnAction::None => {}
-                                    TurnAction::EmitPartial { source, samples } => {
-                                        // Captions block this loop. Whisper re-reads the whole utterance,
-                                        // while Nemotron can reuse audio from its previous caption.
-                                        // Skip it while older audio waits, so captions never make
-                                        // the worker fall further behind; final turns always run.
-                                        // With live captions off there are none at all.
-                                        if !settings.live_captions
-                                            || caption_backlog_too_long(rx.len(), chunk.samples.len())
-                                        {
-                                            continue;
-                                        }
-                                        let turn_seq = NEXT_TRANSCRIPT_TURN.load(Ordering::Acquire);
-                                        match transcribe_turn(&whisper, &nemotron, &http, &settings, samples, TurnPart::Caption).await {
-                                            Ok(text) if !text.is_empty() => {
-                                                let _ = app.emit(
-                                                    "hud:transcript-line",
-                                                    TranscriptEventPayload {
-                                                        id: format!("live-{turn_seq}"),
-                                                        speaker: speaker_label(source),
-                                                        text,
-                                                        is_final: false,
-                                                        timestamp: now_ms(),
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                warn!(error = %err, "partial transcription warning");
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    TurnAction::FinalizeTurn { source, samples } => {
-                                        let turn_seq = NEXT_TRANSCRIPT_TURN.fetch_add(1, Ordering::AcqRel) + 1;
-                                        match transcribe_turn(&whisper, &nemotron, &http, &settings, samples, TurnPart::Final).await {
-                                            Ok(text) if !text.is_empty() => {
-                                                let _ = app.emit(
-                                                    "hud:transcript-line",
-                                                    TranscriptEventPayload {
-                                                        id: format!("turn-{turn_seq}"),
-                                                        speaker: speaker_label(source),
-                                                        text,
-                                                        is_final: true,
-                                                        timestamp: now_ms(),
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                warn!(error = %err, "final transcription failed");
-                                                if last_err_emit.elapsed().as_secs() >= 5 {
-                                                    last_err_emit = std::time::Instant::now();
-                                                    let _ = app.emit("hud:audio-error", &err);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        maybe_err = err_rx.recv() => {
-                            if let Some((src, err)) = maybe_err {
-                                active_channels = active_channels.saturating_sub(1);
-                                let label = match src {
-                                    AudioSourceKind::Microphone => "Microphone audio disconnected/unavailable",
-                                    AudioSourceKind::Loopback => "Speaker loopback audio unavailable",
-                                };
-                                let _ = app.emit("hud:audio-error", format!("{label}: {err}"));
-                                if active_channels == 0 {
-                                    let _ = app.emit("hud:listening-changed", false);
-                                    break;
-                                }
-                            }
-                        }
-                        _ = &mut stop_rx => {
-                            // Feed the audio still queued without blocking, and keep every turn
-                            // that ends inside it.
-                            let queued = std::iter::from_fn(|| rx.try_recv().ok());
-                            drained_turns = drain_queued_audio(queued, &mut mic, &mut loopback);
+                    if !session.valid() {
+                        break;
+                    }
+                    if pending.is_none() {
+                        if let Some(turn) = queue.next() {
+                            current = (
+                                turn.source,
+                                turn.part,
+                                turn.sequence,
+                                std::time::Instant::now(),
+                            );
+                            pending = Some(Box::pin(transcribe_turn(
+                                &whisper,
+                                &nemotron,
+                                &http,
+                                &settings,
+                                turn.samples,
+                                turn.part,
+                            )));
+                        } else if stopped {
                             break;
                         }
                     }
-                }
-
-                // Flush trailing buffered speech immediately on both channels when stopping.
-                drained_turns.extend(flush_open_turns(&mut mic, &mut loopback));
-                for (source, samples) in drained_turns {
-                    let turn_seq = NEXT_TRANSCRIPT_TURN.fetch_add(1, Ordering::AcqRel) + 1;
-                    match transcribe_turn(
-                        &whisper,
-                        &nemotron,
-                        &http,
-                        &settings,
-                        samples,
-                        TurnPart::Final,
-                    )
-                    .await
-                    {
-                        Ok(text) if !text.is_empty() => {
-                            let _ = app.emit(
-                                "hud:transcript-line",
-                                TranscriptEventPayload {
-                                    id: format!("turn-{turn_seq}"),
-                                    speaker: speaker_label(source),
-                                    text,
-                                    is_final: true,
-                                    timestamp: now_ms(),
-                                },
-                            );
+                    // Poll capture and inference independently. A slow HTTP or CPU
+                    // future never prevents VAD from completing the next turn.
+                    let finish = tokio::select! {
+                        biased;
+                        _ = &mut stop_rx, if !stopped => true,
+                        result = async {pending.as_mut().expect("pending inference").await}, if pending.is_some() => {
+                            pending=None;
+                            let (source,part,seq,started) = current;
+                            let is_final=part==TurnPart::Final;
+                            if !is_final {
+                                let channel=if source==AudioSourceKind::Microphone {&mut mic} else {&mut loopback};
+                                channel.detector.set_caption_interval(Some(speech_queue::next_interval(started.elapsed())));
+                                if stopped || !queue.is_current(source,seq) { continue; }
+                            }
+                            match result {
+                                Ok(text) if !text.is_empty() => {
+                                    let id=if is_final {
+                                        let turn_seq=NEXT_TRANSCRIPT_TURN.fetch_add(1,Ordering::AcqRel)+1;
+                                        format!("turn-{turn_seq}")
+                                    } else {
+                                        format!("live-{}-{seq}",speaker_label(source))
+                                    };
+                                    session.emit(&app,"hud:transcript-line",TranscriptEventPayload {
+                                        id,speaker:speaker_label(source),text,is_final,timestamp:now_ms(),
+                                    });
+                                }
+                                Err(err) if is_final => {
+                                    warn!(error=%err,"final transcription failed");
+                                    if last_error.is_none_or(|t|t.elapsed().as_secs()>=5) {
+                                        last_error=Some(std::time::Instant::now());
+                                        session.emit(&app,"hud:audio-error",err);
+                                    }
+                                }
+                                _=>{}
+                            }
+                            false
                         }
-                        Err(err) => warn!(error = %err, "drain transcription warning"),
-                        _ => {}
+                        maybe_err = err_rx.recv(), if !stopped && errors_open => {
+                            if let Some((source,err))=maybe_err {
+                                active_channels=active_channels.saturating_sub(1);
+                                session.emit(&app,"hud:audio-error",format!("{} audio unavailable. {err}",speaker_label(source)));
+                                if active_channels==0 {session.emit(&app,"hud:listening-changed",false);}
+                            } else { errors_open=false; }
+                            active_channels==0
+                        }
+                        maybe_chunk = rx.recv(), if !stopped => {
+                            if let Some(chunk)=maybe_chunk {
+                                let channel=if chunk.source==AudioSourceKind::Microphone {&mut mic} else {&mut loopback};
+                                let lagging=caption_backlog_too_long(rx.queued_chunks(),chunk.samples.len());
+                                for action in channel.push(chunk.source,&chunk.samples) {
+                                    if !queue.push(action,lagging) {rx.warn();}
+                                }
+                                // Drop an obsolete cloud caption. CPU calls cannot be
+                                // preempted safely, so their late output is ignored above.
+                                if pending.is_some() && current.1==TurnPart::Caption && settings.stt_engine!=SttEngineMode::LocalWhisper && !queue.is_current(current.0,current.2) {
+                                    pending=None;
+                                }
+                                false
+                            } else { true }
+                        }
+                    };
+                    if finish {
+                        stopped = true;
+                        queue.clear_previews();
+                        if current.1 == TurnPart::Caption
+                            && settings.stt_engine != SttEngineMode::LocalWhisper
+                        {
+                            pending = None;
+                        }
+                        let mut turns = drain_queued_audio(
+                            std::iter::from_fn(|| rx.try_recv().ok()),
+                            &mut mic,
+                            &mut loopback,
+                        );
+                        turns.extend(flush_open_turns(&mut mic, &mut loopback));
+                        for (source, samples) in turns {
+                            if !queue.push(TurnAction::FinalizeTurn { source, samples }, true) {
+                                rx.warn();
+                            }
+                        }
                     }
                 }
             });
@@ -505,8 +564,16 @@ impl PipelineRuntime {
                 // Signal worker to drain buffered speech via TurnDetector::drain() and exit cleanly.
                 let _ = stop_tx.send(());
                 let handle = worker.task;
+                let abort = handle.inner().abort_handle();
+                *self.drain.lock().map_err(|_| "Voice drain unavailable.")? = Some(abort.clone());
                 tauri::async_runtime::spawn(async move {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(6), handle).await;
+                    if tokio::time::timeout(std::time::Duration::from_secs(30), handle)
+                        .await
+                        .is_err()
+                    {
+                        abort.abort();
+                        warn!("voice drain timed out");
+                    }
                 });
             } else {
                 worker.task.abort();
@@ -518,22 +585,40 @@ impl PipelineRuntime {
     /// Panic stop: ends capture at once and drops queued audio without transcribing it, so no
     /// speech goes to a cloud STT after a panic.
     pub fn abort_listening(&self) -> Result<(), String> {
+        *self
+            .voice_generation
+            .lock()
+            .map_err(|_| "Voice session unavailable.")? += 1;
+        if let Some(drain) = self
+            .drain
+            .lock()
+            .map_err(|_| "Voice drain unavailable.")?
+            .take()
+        {
+            drain.abort();
+        }
         let taken = self
             .audio_worker
             .lock()
             .map_err(|_| "audio worker lock poisoned".to_string())?
             .take();
         if let Some(worker) = taken {
+            worker.task.abort();
             #[cfg(target_os = "windows")]
             {
                 let _ = worker.capture.stop();
             }
-            worker.task.abort();
         }
         Ok(())
     }
 
     /// True while a voice listener runs (its worker has not ended on its own).
+    pub fn is_draining(&self) -> bool {
+        self.drain
+            .lock()
+            .is_ok_and(|handle| handle.as_ref().is_some_and(|h| !h.is_finished()))
+    }
+
     pub fn is_listening(&self) -> bool {
         self.audio_worker
             .lock()
@@ -551,6 +636,7 @@ impl PipelineRuntime {
         settings: &AppSettings,
         profile: &CandidateProfile,
         input: PromptRunInput,
+        job: &crate::work::Job,
         mut on_delta: F,
     ) -> Result<String, String>
     where
@@ -575,10 +661,15 @@ impl PipelineRuntime {
 
         let mut full_answer = String::new();
         run_with_failover(
-            &self.stream_client,
+            if settings.local_only {
+                &self.local_client
+            } else {
+                &self.stream_client
+            },
             &settings.routes,
             &input.request_id,
             &req,
+            job,
             |delta| {
                 if delta.kind == "chunk"
                     && let Some(t) = &delta.text
@@ -717,6 +808,10 @@ impl PipelineRuntime {
     }
 }
 
+fn use_ocr_text(text: &str, text_only: bool) -> bool {
+    !text.trim().is_empty() && (text_only || text.len() >= 24)
+}
+
 fn analyze_captured_frame(
     frame: &CapturedFrame,
     settings: &AppSettings,
@@ -724,9 +819,10 @@ fn analyze_captured_frame(
 ) -> Result<(CaptureSummary, String, Option<Vec<u8>>), String> {
     #[cfg(target_os = "windows")]
     {
-        if settings.ocr_prefer_text_fast_path {
+        let text_only = settings.image_policy == crate::config::settings::ImagePolicy::TextOnly;
+        if text_only || settings.ocr_prefer_text_fast_path {
             match WindowsOcrEngine.extract_text(frame) {
-                Ok(ocr) if ocr.text.len() >= 24 => {
+                Ok(ocr) if use_ocr_text(&ocr.text, text_only) => {
                     let preview = ocr.text.chars().take(120).collect::<String>();
                     let prompt = format!(
                         "Analyze this extracted {source_label} content ({} lines, {}ms local OCR) and provide the best solution:\n\n{}",
@@ -742,6 +838,12 @@ fn analyze_captured_frame(
                         prompt,
                         None,
                     ));
+                }
+                Ok(_) | Err(_) if text_only => {
+                    return Err(
+                        "Text only is on and local OCR found no usable text. No image was sent."
+                            .into(),
+                    );
                 }
                 Ok(ocr) => {
                     let jpeg = encode_frame_jpeg(frame, 1600, 84)?;
@@ -1007,6 +1109,31 @@ mod tests {
             sources,
             [AudioSourceKind::Microphone, AudioSourceKind::Loopback]
         );
+    }
+
+    #[tokio::test]
+    async fn switching_voice_invalidates_draining_cloud_work_and_late_events() {
+        let runtime = PipelineRuntime::new(std::env::temp_dir());
+        let old = VoiceSession::new(&runtime.voice_generation);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let delayed = tokio::spawn(async move {
+            ready.send(()).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            panic!("a queued second cloud turn should never run");
+        });
+        started.await.unwrap();
+        *runtime.drain.lock().unwrap() = Some(delayed.abort_handle());
+        runtime.abort_listening().unwrap();
+        assert!(!old.valid());
+        assert!(VoiceSession::new(&runtime.voice_generation).valid());
+        assert!(delayed.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn text_only_keeps_short_snippets_and_refuses_empty_ocr() {
+        assert!(use_ocr_text("i++", true));
+        assert!(!use_ocr_text("i++", false));
+        assert!(!use_ocr_text("  ", true));
     }
 
     #[test]

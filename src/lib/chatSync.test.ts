@@ -15,6 +15,24 @@ function baseSessions(): ChatSession[] {
 }
 
 describe('chatSync cold-start & streaming resilience', () => {
+  it('ignores late init events for deleted chats and never brings a background chat to the front', () => {
+    const init = { sessionId: 'gone', requestId: 'delayed', prompt: 'file', source: 'screen' as const, skillId: 'dsa' };
+    const sessions = baseSessions();
+    const deleted = upsertAnswerInit(sessions, 'default-chat', init, 0, false);
+    expect(deleted.sessions).toBe(sessions);
+    const background = upsertAnswerInit([...sessions, { ...sessions[0], id: 'gone' }], 'default-chat', init, 0, false);
+    expect(background.activeChatId).toBe('default-chat');
+    expect(background.sessions[0].entries).toHaveLength(0);
+    expect(background.sessions[1].entries).toHaveLength(1);
+    const stopped = applyAnswerDelta(background.sessions, 'default-chat', 0, {
+      ...init, kind: 'error', error: 'Stopped.',
+    }, 'dsa', false);
+    const stale = applyAnswerDelta(stopped.sessions, 'default-chat', 0, {
+      ...init, kind: 'chunk', text: 'late',
+    }, 'dsa', false);
+    expect(stale.sessions[1].entries[0]).toMatchObject({ content: '', streaming: false, error: 'Stopped.' });
+  });
+
   it('creates missing backend session on hud:answer-init instead of dropping first screenshot card', () => {
     const res = upsertAnswerInit(baseSessions(), 'default-chat', {
       sessionId: 'backend-uuid-1',

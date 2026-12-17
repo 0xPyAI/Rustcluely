@@ -35,28 +35,28 @@ const DECODER: &str = "decoder.int8.onnx";
 const JOINER: &str = "joiner.int8.onnx";
 const TOKENS: &str = "tokens.txt";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelFile {
-    pub name: &'static str,
-    pub bytes: u64,
-}
+pub use super::integrity::Pin as ModelFile;
 
 /// The model files with their exact sizes at the pinned revision, in download order.
 pub const MODEL_FILES: [ModelFile; 4] = [
     ModelFile {
         name: TOKENS,
+        sha256: "dc0b4584ab2e4ddbf888425c076c61b736e7356a015250db7d307e6f1a8188ff",
         bytes: 8_952,
     },
     ModelFile {
         name: JOINER,
+        sha256: "a35eac38a22ebceb04d230ed7afe0d68f446ba6914a036b97f14fece95967e23",
         bytes: 1_735_862,
     },
     ModelFile {
         name: DECODER,
+        sha256: "0be9702c2f427a2b6bb241d298e0d3836a558de1f5b9fd3018f1cce6e2b3fa98",
         bytes: 7_257_753,
     },
     ModelFile {
         name: ENCODER,
+        sha256: "7d932213491ad355c6e5576705dc3494731a52af87d7a1b954559340147909d8",
         bytes: 652_916_849,
     },
 ];
@@ -88,21 +88,14 @@ pub fn overall_bytes(files: &[ModelFile], index: usize, file_done: u64) -> u64 {
     total_bytes(&files[..index.min(files.len())]) + file_done
 }
 
-/// True when a file with the expected size is at `path`.
-pub fn file_complete(path: &Path, bytes: u64) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes)
-}
-
 /// Saves the license notice in the model folder `dir`.
 pub fn write_notice(dir: &Path) -> std::io::Result<()> {
     fs::write(dir.join(NOTICE_FILE), NOTICE_TEXT)
 }
 
-/// True when all files are in `dir` with their expected sizes.
+/// True when every component matches the pinned size and SHA-256.
 pub fn files_complete(dir: &Path, files: &[ModelFile]) -> bool {
-    files
-        .iter()
-        .all(|f| file_complete(&dir.join(f.name), f.bytes))
+    files.iter().all(|f| f.matches(&dir.join(f.name)))
 }
 
 /// Inference threads: half of the logical processors, 1 to 4. On a 16-thread laptop CPU,
@@ -307,14 +300,17 @@ mod tests {
         let files = [
             ModelFile {
                 name: "a",
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 bytes: 10,
             },
             ModelFile {
                 name: "b",
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 bytes: 20,
             },
             ModelFile {
                 name: "c",
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 bytes: 30,
             },
         ];
@@ -332,10 +328,12 @@ mod tests {
         let files = [
             ModelFile {
                 name: "one.bin",
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                 bytes: 3,
             },
             ModelFile {
                 name: "two.txt",
+                sha256: "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603",
                 bytes: 2,
             },
         ];

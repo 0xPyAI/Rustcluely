@@ -73,8 +73,44 @@ pub fn load_api_key(provider: &str) -> Option<String> {
 /// Removes a stored provider API key from Windows Credential Manager.
 pub fn delete_api_key(provider: &str) -> Result<(), String> {
     let target = HSTRING::from(target_name(provider));
-    let _ = unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) };
-    Ok(())
+    confirm_delete(
+        unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) },
+        || {
+            let mut credential = std::ptr::null_mut();
+            match unsafe { CredReadW(&target, CRED_TYPE_GENERIC, None, &mut credential) } {
+                Ok(()) => {
+                    if !credential.is_null() {
+                        unsafe {
+                            CredFree(credential.cast());
+                        }
+                    }
+                    Ok(true)
+                }
+                Err(err)
+                    if err.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(format!("Windows could not confirm removal. {err}")),
+            }
+        },
+    )
+}
+
+fn confirm_delete(
+    result: windows::core::Result<()>,
+    still_present: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    if let Err(err) = result
+        && err.code() != windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult()
+    {
+        return Err(format!("Windows could not remove the saved key. {err}"));
+    }
+    if still_present()? {
+        Err("The saved key is still present.".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Redacts common API key prefixes and bearer secrets before writing diagnostics or logs.
@@ -99,6 +135,34 @@ pub fn redact_sensitive_tokens(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_missing_key_is_idempotent_and_access_denied_is_visible() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND};
+        let missing = windows::core::Error::from_hresult(ERROR_NOT_FOUND.to_hresult());
+        assert!(confirm_delete(Err(missing), || Ok(false)).is_ok());
+        let denied = windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult());
+        assert!(confirm_delete(Err(denied), || panic!("verification after denial")).is_err());
+        assert!(confirm_delete(Ok(()), || Ok(true)).is_err());
+        assert!(confirm_delete(Ok(()), || Err("unavailable".into())).is_err());
+    }
+
+    #[test]
+    #[ignore = "Uses a uniquely named disposable Windows generic credential"]
+    fn windows_disposable_credential_round_trip() {
+        let name = format!(
+            "test-only-{}-{}",
+            std::process::id(),
+            crate::config::chats::now_ms()
+        );
+        assert!(load_api_key(&name).is_none());
+        store_api_key(&name, "local-test-sentinel").unwrap();
+        let present = load_api_key(&name).is_some();
+        delete_api_key(&name).unwrap();
+        delete_api_key(&name).unwrap();
+        assert!(present);
+        assert!(load_api_key(&name).is_none());
+    }
 
     #[test]
     fn credentials_are_scoped_to_rustcluely() {

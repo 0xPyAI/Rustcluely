@@ -30,14 +30,13 @@ pub struct InferenceRequest {
     pub image_jpeg: Option<Vec<u8>>,
 }
 
-/// The default Custom route URL. It is a placeholder and must never receive prompts.
-pub const CUSTOM_PLACEHOLDER_BASE_URL: &str = "https://api.example.com/v1";
-
-/// Returns the Custom route Base URL only when the user set a real one.
+/// Never send a prompt or a saved key to the example host, even after a
+/// trailing slash, capitalization or a different path is pasted into the box.
 pub fn custom_base_url(base_url: Option<&str>) -> Option<&str> {
-    base_url
-        .map(str::trim)
-        .filter(|u| !u.is_empty() && *u != CUSTOM_PLACEHOLDER_BASE_URL)
+    let base = base_url?.trim();
+    let url = reqwest::Url::parse(base).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    (matches!(url.scheme(), "http" | "https") && host != "api.example.com").then_some(base)
 }
 
 pub fn endpoint_for_provider(
@@ -324,7 +323,10 @@ where
             // not end the wait first; without one, nothing changes.
             let start_wait = custom.as_ref().and_then(CheckedAdvanced::timeout);
             let send_client = match start_wait {
-                Some(wait) => custom_request::waiting_client(wait)?,
+                Some(wait) => custom_request::waiting_client(
+                    wait,
+                    crate::ai::router::local_endpoint(provider, base_url),
+                )?,
                 None => client.clone(),
             };
             let builder = openai_chat_request(
@@ -656,7 +658,10 @@ mod tests {
             None,
             Some(""),
             Some("  "),
-            Some(CUSTOM_PLACEHOLDER_BASE_URL),
+            Some("https://api.example.com/v1"),
+            Some("https://API.EXAMPLE.COM/v1/"),
+            Some("not a URL"),
+            Some("file:///tmp/model"),
         ] {
             assert!(
                 !endpoint_for_provider(LlmProviderId::Custom, base, "m").contains("openai.com"),

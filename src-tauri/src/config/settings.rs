@@ -59,7 +59,7 @@ impl WhisperModelId {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderRoute {
     pub provider: LlmProviderId,
@@ -174,9 +174,24 @@ fn default_gemini_live_model() -> String {
     DEFAULT_GEMINI_LIVE_MODEL.to_string()
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePolicy {
+    #[default]
+    Ask,
+    TextOnly,
+    Allow,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub image_policy: ImagePolicy,
+    #[serde(default)]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
     pub coding_language: String,
     pub active_skill: String,
     pub audio_source_mode: AudioSourceMode,
@@ -207,9 +222,26 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    /// Keep the user's preferred cloud configuration intact while enforcing the
+    /// actual destinations and voice engine at each native entry point.
+    pub fn effective(&self) -> Self {
+        let mut out = self.clone();
+        if out.local_only {
+            out.stt_engine = SttEngineMode::LocalWhisper;
+            out.routes
+                .retain(|r| crate::ai::router::local_endpoint(r.provider, r.base_url.as_deref()));
+        }
+        out
+    }
+
+    pub fn restores_cloud_voice(&self, next: &AppSettings) -> bool {
+        self.local_only && !next.local_only && next.stt_engine != SttEngineMode::LocalWhisper
+    }
+
     /// True when a running voice listener must restart: it reads these settings once at start.
     pub fn listener_settings_differ(&self, other: &AppSettings) -> bool {
-        self.stt_engine != other.stt_engine
+        self.local_only != other.local_only
+            || self.stt_engine != other.stt_engine
             || self.gemini_live_model != other.gemini_live_model
             || self.whisper_model != other.whisper_model
             || self.whisper_language != other.whisper_language
@@ -222,6 +254,9 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            local_only: false,
+            image_policy: ImagePolicy::Ask,
+            shortcuts: Default::default(),
             coding_language: "cpp".to_string(),
             active_skill: "dsa".to_string(),
             audio_source_mode: AudioSourceMode::Dual,
@@ -317,7 +352,10 @@ pub fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
             .iter()
             .any(|existing| existing.provider == preset.provider)
         {
-            settings.routes.push(preset);
+            settings.routes.push(ProviderRoute {
+                enabled: false,
+                ..preset
+            });
         }
     }
     settings
@@ -332,14 +370,25 @@ pub fn settings_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
+// Recovering from a damaged or unreadable configuration must not implicitly
+// enable a cloud provider just because a credential remains on the PC.
+fn recovery_settings() -> AppSettings {
+    let mut settings = AppSettings::default();
+    for route in &mut settings.routes {
+        route.enabled = false;
+    }
+    settings
+}
+
 pub fn load_settings(app: &AppHandle) -> AppSettings {
     let Ok(path) = settings_file_path(app) else {
-        return AppSettings::default();
+        return recovery_settings();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppSettings::default();
-    };
-    normalize_loaded_settings(parse_saved_settings(&raw))
+    match fs::read_to_string(path) {
+        Ok(raw) => normalize_loaded_settings(parse_saved_settings(&raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
+        Err(_) => recovery_settings(),
+    }
 }
 
 /// Reads the text of a saved settings file.
@@ -354,15 +403,15 @@ pub fn parse_saved_settings(raw: &str) -> AppSettings {
     }
     let (Ok(Value::Object(saved)), Ok(Value::Object(mut merged))) = (
         serde_json::from_str::<Value>(raw),
-        serde_json::to_value(AppSettings::default()),
+        serde_json::to_value(recovery_settings()),
     ) else {
-        warn!("the settings file is not a JSON object; using the default settings");
-        return AppSettings::default();
+        warn!("the settings file is not a JSON object; starting with providers disabled");
+        return recovery_settings();
     };
     for (key, value) in saved {
         keep_readable_value(&mut merged, &key, value);
     }
-    AppSettings::deserialize(&merged).unwrap_or_default()
+    AppSettings::deserialize(&merged).unwrap_or_else(|_| recovery_settings())
 }
 
 fn settings_readable(fields: &Map<String, Value>) -> bool {
@@ -404,12 +453,59 @@ pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), Stri
     let path = settings_file_path(app)?;
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("failed serializing settings: {e}"))?;
-    fs::write(path, serialized).map_err(|e| format!("failed saving settings: {e}"))
+    // Toolbar, shortcut and settings windows can save concurrently.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().map_err(|_| "Settings writer unavailable.")?;
+    super::chats::replace_file(&path, serialized.as_bytes())
+        .map_err(|e| format!("failed saving settings: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifting_local_only_requires_an_explicit_start_for_cloud_voice() {
+        let restricted = AppSettings {
+            local_only: true,
+            stt_engine: SttEngineMode::Deepgram,
+            ..Default::default()
+        };
+        let mut next = restricted.clone();
+        assert!(!restricted.restores_cloud_voice(&next));
+        next.local_only = false;
+        assert!(restricted.restores_cloud_voice(&next));
+        assert!(!next.restores_cloud_voice(&restricted));
+        next.stt_engine = SttEngineMode::LocalWhisper;
+        assert!(!restricted.restores_cloud_voice(&next));
+    }
+
+    #[test]
+    fn missing_providers_stay_disabled_and_local_only_takes_precedence() {
+        let mut settings = AppSettings {
+            local_only: true,
+            stt_engine: SttEngineMode::GeminiLive,
+            ..Default::default()
+        };
+        settings
+            .routes
+            .retain(|r| r.provider != LlmProviderId::Gemini);
+        for route in &mut settings.routes {
+            route.enabled = true;
+        }
+        let settings = normalize_loaded_settings(settings);
+        assert!(
+            settings
+                .routes
+                .iter()
+                .all(|r| r.provider != LlmProviderId::Gemini || !r.enabled)
+        );
+        let actual = settings.effective();
+        assert_eq!(actual.stt_engine, SttEngineMode::LocalWhisper);
+        assert_eq!(actual.routes.len(), 1);
+        assert_eq!(actual.routes[0].provider, LlmProviderId::Ollama);
+        assert_eq!(settings.stt_engine, SttEngineMode::GeminiLive);
+    }
 
     #[test]
     fn listener_restarts_only_for_voice_settings() {
@@ -589,6 +685,14 @@ mod tests {
         assert_eq!(loaded.whisper_model, defaults.whisper_model);
         assert_eq!(loaded.typer_wpm, defaults.typer_wpm);
         assert_saved_values_kept(&loaded);
+    }
+
+    #[test]
+    fn recovery_never_enables_missing_routes() {
+        for raw in ["{", "{}", r#"{"routes":false}"#, r#"{"routes":[]}"#] {
+            let settings = normalize_loaded_settings(parse_saved_settings(raw));
+            assert!(settings.routes.iter().all(|r| !r.enabled));
+        }
     }
 
     #[test]

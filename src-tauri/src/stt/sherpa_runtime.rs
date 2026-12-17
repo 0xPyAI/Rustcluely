@@ -203,12 +203,12 @@ pub fn runtime() -> Result<&'static SherpaApi, String> {
 }
 
 /// The folder with the runtime files: the exe folder, where the installer puts them. When that
-/// folder has none, a debug build uses `src-tauri/sherpa-onnx`, which
+/// folder has none, debug and test builds use `src-tauri/sherpa-onnx`, which
 /// `npm run fetch:sherpa-onnx` fills, so `tauri dev` and `cargo test` need no copy next to the
-/// exe. A release build never looks there.
+/// exe. The release application never looks there.
 pub(crate) fn runtime_dir() -> Result<PathBuf, String> {
     let dir = exe_dir()?;
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     {
         let has_runtime =
             |dir: &Path| dir.join(ONNXRUNTIME_DLL).is_file() && dir.join(SHERPA_DLL).is_file();

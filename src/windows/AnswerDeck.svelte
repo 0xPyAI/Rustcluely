@@ -1,4 +1,8 @@
 <script lang="ts">
+  import ChatSharing from '../components/ChatSharing.svelte';
+  import type { CandidateProfile, ChatPreview, ImageReview, ProfileSelection } from '../lib/types';
+  import { defaultControls, withKey, type Controls } from '../lib/controls';
+  import PauseControl from '../components/PauseControl.svelte';
   import 'katex/dist/katex.min.css';
   import logo from '../assets/rustcluely.svg';
   import ProjectByline from '../components/ProjectByline.svelte';
@@ -32,6 +36,15 @@
   import type { AnswerEntry, AppSettings, ChatSession, TranscriptLine, TyperStatusPayload } from '../lib/types';
 
   interface Props {
+    controls?: Controls;
+    review?: ImageReview;
+    profile?: CandidateProfile;
+    apiKeysConfigured?: Record<string, boolean>;
+    finalTranscript?: TranscriptLine | null;
+    onPreviewChat?: (id: string) => Promise<ChatPreview>;
+    onShareProfile?: (id: string, fields: ProfileSelection) => void;
+    onStopAnswer?: (id: string) => void;
+    onDecideImage?: (id: string, allow: boolean) => void;
     settings: AppSettings;
     voiceShortcut?: string | null;
     sessions?: ChatSession[];
@@ -69,6 +82,15 @@
   }
 
   let {
+    controls = defaultControls,
+    review,
+    profile = { resumeSummary: '', targetRole: '', jobDescription: '' },
+    apiKeysConfigured = {},
+    finalTranscript = null,
+    onPreviewChat,
+    onShareProfile,
+    onStopAnswer,
+    onDecideImage,
     settings,
     voiceShortcut = 'Alt+R',
     sessions = [],
@@ -128,6 +150,21 @@
     return idx >= 0 ? idx : Math.max(0, effectiveSessions.length - 1);
   });
   const activeChat = $derived(effectiveSessions[activeSessionIndex] ?? effectiveSessions[0]);
+
+  const ticker = $derived(liveTranscript ?? finalTranscript);
+  const drafts = new Map<string, string>();
+  let draftId = '';
+  $effect(() => {
+    const id = activeChat.id;
+    if (draftId !== id) {
+      if (draftId) drafts.set(draftId, untrack(() => followUp));
+      draftId = id;
+      followUp = drafts.get(id) ?? '';
+    }
+    for (const saved of drafts.keys()) {
+      if (!effectiveSessions.some(chat => chat.id === saved)) drafts.delete(saved);
+    }
+  });
 
   const latestEntry = $derived(entries[activeIndex] ?? entries[entries.length - 1] ?? null);
   const renderedEntries = $derived(
@@ -214,7 +251,7 @@
 
   // Append finalized microphone speech into the chat input box for effortless voice follow-ups.
   $effect(() => {
-    const line = liveTranscript;
+    const line = finalTranscript ?? liveTranscript;
     if (!line || !line.isFinal || line.speaker !== 'you') return;
     if (line.id === lastDictatedId) return;
     lastDictatedId = line.id;
@@ -277,7 +314,7 @@
 
   function submitFollowUp() {
     const text = followUp.trim();
-    if (!text) return;
+    if (!text || controls.paused) return;
     if (aiBlockedReason) {
       onSubmitFollowUp(text);
       return;
@@ -565,27 +602,37 @@
       </div>
     {/if}
 
+    {#if controls.storageWarning}
+      <div role="alert" class="flex items-center justify-between px-3 py-2 gap-2 text-[11px] text-amber-200 bg-amber-400/10">
+        <span>{controls.storageWarning}</span>
+        <button type="button" class="underline cursor-pointer shrink-0" onclick={controls.retrySave}>Save again</button>
+      </div>
+    {/if}
+    {#if controls.paused}
+      <div role="status" class="text-amber-100 bg-amber-400/10 px-3 py-1.5 text-[11px]">Paused · Resuming leaves voice, Auto-Watch and typing off.</div>
+    {/if}
+
     <!-- Live Voice Captions Ticker -->
-    {#if listening || liveTranscript}
+    {#if listening || ticker}
       <div class="px-3 py-1.5 border-b border-white/10 bg-cyan-950/30 text-[11px] flex items-center justify-between gap-2 shrink-0">
         <div class="flex items-center gap-2 min-w-0">
           <span class="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 shrink-0 {listening ? 'led-pulse' : ''}">
-            {liveTranscript ? (liveTranscript.speaker === 'you' ? 'You' : 'Speaker') : `Mic · ${settings.audioSourceMode.toUpperCase()}`}
+            {ticker ? (ticker.speaker === 'you' ? 'You' : 'Speaker') : `Mic · ${settings.audioSourceMode.toUpperCase()}`}
           </span>
           <!-- A live caption keeps its newest words visible: the RTL box cuts the start, <bdi> keeps the text LTR. -->
           <span
             class="truncate text-slate-200"
-            style={liveTranscript && !liveTranscript.isFinal ? 'direction: rtl; text-align: left;' : undefined}
-            title={liveTranscript?.text}
+            style={ticker && !ticker.isFinal ? 'direction: rtl; text-align: left;' : undefined}
+            title={ticker?.text}
           >
-            <bdi>{liveTranscript ? liveTranscript.text : 'Listening for speech... speak or play system audio.'}</bdi>
+            <bdi>{ticker ? ticker.text : 'Listening for speech... speak or play system audio.'}</bdi>
           </span>
         </div>
-        {#if liveTranscript?.isFinal && liveTranscript.text.trim()}
+        {#if !controls.paused && ticker?.isFinal && ticker.text.trim()}
           <button
             type="button"
             aria-disabled={Boolean(aiBlockedReason)}
-            onclick={() => onSolveTranscript(liveTranscript.text)}
+            onclick={() => onSolveTranscript(ticker.text)}
             class="shrink-0 rounded px-2 py-0.5 text-[10px] font-medium {aiBlockedReason
               ? 'bg-rose-500/20 text-rose-200 opacity-65 cursor-not-allowed'
               : 'bg-cyan-500/25 hover:bg-cyan-500/40 text-cyan-100 cursor-pointer'}"
@@ -611,7 +658,7 @@
             <img src={logo} alt="" draggable="false" class="size-11 mb-1" />
             <h2 class="text-sm font-semibold text-slate-200">Ask Rustcluely</h2>
             <p class="text-xs max-w-xs text-slate-400 leading-relaxed">
-              Type a question, drop a file or press <kbd class="font-mono text-orange-200">Ctrl+Shift+A</kbd> to select part of your screen.
+              Type a question, drop a file or use <kbd class="font-mono text-orange-200">{withKey(controls,'snip','Snip')}</kbd> to select part of your screen.
             </p>
           </div>
         {:else}
@@ -621,6 +668,10 @@
                 <span class="text-[9px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-emerald-300 shrink-0">
                   {sourceBadgeLabel(item.entry.source)}
                 </span>
+                {#if item.entry.streaming && onStopAnswer}
+                  <button type="button" class="shrink-0 inline-flex items-center gap-1 rounded-md text-[11px] bg-rose-400/10 hover:bg-rose-400/20 text-rose-200 px-2 py-1 cursor-pointer"
+                    onclick={() => onStopAnswer?.(item.entry.id)}><Square class="size-2.5" /> Stop</button>
+                {/if}
                 {#if item.entry.prompt}
                   <div class="text-[11px] text-slate-400 border-l-2 border-emerald-400/50 pl-2 line-clamp-2">
                     {item.entry.prompt}
@@ -778,6 +829,7 @@
         <button
           type="button"
           aria-disabled={Boolean(!listening && voiceBlockedReason)}
+          disabled={controls.paused}
           onclick={() => onToggleMic?.()}
           class="rounded-lg p-1.5 transition-colors {listening
             ? 'bg-cyan-500/25 text-cyan-200 led-pulse cursor-pointer'
@@ -816,7 +868,7 @@
         <button
           type="button"
           aria-disabled={Boolean(aiBlockedReason)}
-          disabled={!followUp.trim()}
+          disabled={controls.paused || !followUp.trim()}
           onclick={submitFollowUp}
           class="rounded-lg p-1.5 transition-colors disabled:opacity-30 {aiBlockedReason
             ? 'bg-rose-500/15 text-rose-200 opacity-60 cursor-not-allowed'
@@ -828,7 +880,11 @@
       </div>
 
       <div class="flex items-center justify-between px-1 text-[10px] text-slate-500">
-        <span>Active mode: <span class="text-slate-400 font-mono">{settings.activeSkill}</span></span>
+        {#key activeChat.id}
+          <ChatSharing {controls} chat={activeChat} {settings} keys={apiKeysConfigured} {profile} {review} draft={followUp}
+            onDecide={onDecideImage} onShare={onShareProfile} onPreview={onPreviewChat} onSettings={onOpenSettings} />
+        {/key}
+        <PauseControl {controls} />
         <ProjectByline {onOpenUrl} />
       </div>
     </div>

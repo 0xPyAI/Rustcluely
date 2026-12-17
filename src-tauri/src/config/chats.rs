@@ -1,7 +1,9 @@
 use crate::ai::providers::ChatMessage;
+use crate::skills::profile::ProfileSelection;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager};
 
 const MAX_HISTORY_MESSAGES: usize = 30;
@@ -43,6 +45,8 @@ pub struct StoredAnswerEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSession {
+    #[serde(default)]
+    pub profile_fields: ProfileSelection,
     pub id: String,
     pub title: String,
     pub created_at: u64,
@@ -54,6 +58,10 @@ pub struct ChatSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatStore {
+    /// Session-local ordering for snapshots sent to multiple WebViews. Old
+    /// replies to get_app_state must never resurrect an already deleted chat.
+    #[serde(skip_deserializing)]
+    pub revision: u64,
     pub sessions: Vec<ChatSession>,
     pub active_session_id: String,
 }
@@ -63,6 +71,7 @@ impl Default for ChatStore {
         let initial = new_blank_session(1, now_ms());
         let id = initial.id.clone();
         Self {
+            revision: 0,
             sessions: vec![initial],
             active_session_id: id,
         }
@@ -83,6 +92,7 @@ impl ChatStore {
     }
 
     pub fn create_session(&mut self) -> &ChatSession {
+        self.revision += 1;
         let ts = now_ms();
         let next_num = self.next_chat_number();
         let session = new_blank_session(next_num, ts);
@@ -93,6 +103,7 @@ impl ChatStore {
 
     pub fn select_session(&mut self, session_id: &str) -> Result<(), String> {
         if self.sessions.iter().any(|s| s.id == session_id) {
+            self.revision += 1;
             self.active_session_id = session_id.to_string();
             Ok(())
         } else {
@@ -106,6 +117,7 @@ impl ChatStore {
             .iter()
             .position(|s| s.id == session_id)
             .ok_or_else(|| format!("Chat session `{session_id}` not found"))?;
+        self.revision += 1;
         self.sessions.remove(idx);
 
         if self.sessions.is_empty() {
@@ -119,15 +131,9 @@ impl ChatStore {
         Ok(())
     }
 
-    pub fn upsert_entry_init(&mut self, session_id: &str, entry: StoredAnswerEntry) {
-        let target_id = if self.sessions.iter().any(|s| s.id == session_id) {
-            session_id.to_string()
-        } else {
-            self.ensure_valid();
-            self.active_session_id.clone()
-        };
-
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == target_id) {
+    pub fn upsert_entry_init(&mut self, session_id: &str, entry: StoredAnswerEntry) -> bool {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            self.revision += 1;
             session.updated_at = now_ms();
             let prompt_trimmed = entry.prompt.trim();
             let is_loading_placeholder = prompt_trimmed.starts_with("Capturing ")
@@ -150,6 +156,9 @@ impl ChatStore {
             } else {
                 session.entries.push(entry);
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -167,8 +176,9 @@ impl ChatStore {
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return;
         };
-        session.updated_at = now_ms();
         if let Some(entry) = session.entries.iter_mut().find(|e| e.id == request_id) {
+            self.revision += 1;
+            session.updated_at = now_ms();
             if provider.is_some() {
                 entry.provider = provider;
             }
@@ -224,6 +234,7 @@ impl ChatStore {
     }
 
     pub fn reset_all_sessions(&mut self) {
+        self.revision += 1;
         self.sessions.clear();
         let fresh = new_blank_session(1, now_ms());
         self.active_session_id = fresh.id.clone();
@@ -270,8 +281,10 @@ pub fn replay_prompt_text(prompt: &str, had_image: bool) -> String {
 }
 
 fn new_blank_session(index: usize, ts: u64) -> ChatSession {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     ChatSession {
-        id: format!("chat-{ts}-{index}"),
+        profile_fields: ProfileSelection::default(),
+        id: format!("chat-{ts}-{index}-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
         title: format!("Chat {index}"),
         created_at: ts,
         updated_at: ts,
@@ -314,28 +327,118 @@ pub fn chats_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("chats.json"))
 }
 
-pub fn load_chats(app: &AppHandle) -> ChatStore {
-    let Ok(path) = chats_file_path(app) else {
-        return ChatStore::default();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return ChatStore::default();
-    };
-    let mut store: ChatStore = serde_json::from_str(&raw).unwrap_or_default();
+pub fn load_chats(app: &AppHandle) -> (ChatStore, Option<String>) {
+    match chats_file_path(app) {
+        Ok(path) => load_from(&path),
+        Err(error) => (ChatStore::default(), Some(error)),
+    }
+}
+
+fn decode(raw: &[u8]) -> Result<ChatStore, serde_json::Error> {
+    let mut store: ChatStore = serde_json::from_slice(raw)?;
     for session in &mut store.sessions {
         for entry in &mut session.entries {
-            entry.streaming = false;
+            // An interrupted turn cannot resume after restart.
+            if entry.streaming {
+                entry.streaming = false;
+                entry.error = Some("Interrupted before completion".into());
+            }
         }
     }
     store.ensure_valid();
-    store
+    Ok(store)
 }
 
-pub fn save_chats(app: &AppHandle, store: &ChatStore) -> Result<(), String> {
-    let path = chats_file_path(app)?;
-    let serialized = serde_json::to_string_pretty(store)
-        .map_err(|e| format!("failed serializing chats: {e}"))?;
-    fs::write(path, serialized).map_err(|e| format!("failed saving chats: {e}"))
+fn load_from(path: &Path) -> (ChatStore, Option<String>) {
+    let backup = path.with_added_extension("bak");
+    let primary = fs::read(path);
+    if let Ok(bytes) = &primary
+        && let Ok(store) = decode(bytes)
+    {
+        return (store, None);
+    }
+    let previous = fs::read(backup);
+    if let Ok(bytes) = &previous
+        && let Ok(store) = decode(bytes)
+    {
+        return (
+            store,
+            Some("Recovered the last good backup in memory. Save to restore it on disk.".into()),
+        );
+    }
+    let missing = |r: &std::io::Result<Vec<u8>>| matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let warning = if missing(&primary) && missing(&previous) {
+        None
+    } else {
+        Some(
+            "Chat history could not be read. Changes are in memory until a successful save.".into(),
+        )
+    };
+    (ChatStore::default(), warning)
+}
+
+fn discard(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+// Serialized by AppState.chats. Same-directory replacement keeps a complete version
+// visible if writing, flushing or renaming the new version fails.
+pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    replace_with(path, |file| file.write_all(bytes))
+}
+
+fn replace_with(
+    path: &Path,
+    write_contents: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let staging = path.with_added_extension("writing");
+    discard(&staging)?;
+    let write = || {
+        let mut file = fs::File::create_new(&staging)?;
+        write_contents(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, path)
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = discard(&staging);
+    }
+    result
+}
+
+fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(store)?;
+    let backup = path.with_added_extension("bak");
+    let damaged = path.with_added_extension("damaged");
+    if purge {
+        // Never rotate a deleted conversation back into recovery storage.
+        for copy in [&backup, &damaged] {
+            discard(&copy.with_added_extension("writing"))?;
+            discard(copy)?;
+        }
+    } else {
+        match fs::read(path) {
+            Ok(raw) if decode(&raw).is_ok() => replace_file(&backup, &raw)?,
+            Ok(raw) => replace_file(&damaged, &raw)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !backup.try_exists()? {
+                    replace_file(&backup, &bytes)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    replace_file(path, &bytes)
+}
+
+pub fn save_chats(app: &AppHandle, store: &ChatStore, purge: bool) -> Result<(), String> {
+    save_to(&chats_file_path(app)?, store, purge)
+        .map_err(|e| format!("Chat changes are unsaved. {e}"))
 }
 
 #[cfg(test)]
@@ -509,5 +612,106 @@ mod tests {
         // An empty model_prompt is not written back, so the file format stays the same.
         let saved = serde_json::to_string(&store).unwrap();
         assert!(!saved.contains("modelPrompt"));
+    }
+
+    fn temp_history() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcluely-{}-{}",
+            std::process::id(),
+            ChatStore::default().active_session_id
+        ));
+        fs::create_dir(&dir).unwrap();
+        dir.join("chats.json")
+    }
+
+    #[test]
+    fn disk_full_after_partial_write_preserves_chat_and_removes_staging_file() {
+        use std::io::{ErrorKind, Write};
+        let path = temp_history();
+        let saved = ChatStore::default();
+        save_to(&path, &saved, false).unwrap();
+        let failed = replace_with(&path, |file| {
+            file.write_all(b"{partial")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::StorageFull);
+        assert!(!path.with_added_extension("writing").exists());
+        let (reopened, warning) = load_from(&path);
+        assert_eq!(reopened.active_session_id, saved.active_session_id);
+        assert!(warning.is_none());
+        fs::remove_file(path.with_added_extension("bak")).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_save_preserves_previous_file_and_recovers_on_corruption() {
+        let path = temp_history();
+        assert!(load_from(&path).1.is_none());
+        let mut store = ChatStore::default();
+        store.sessions[0].title = "Saved".into();
+        save_to(&path, &store, false).unwrap();
+        let staging = path.with_added_extension("writing");
+        fs::create_dir(&staging).unwrap();
+        store.sessions[0].title = "Later".into();
+        assert!(save_to(&path, &store, false).is_err());
+        assert_eq!(load_from(&path).0.sessions[0].title, "Saved");
+        fs::remove_dir(&staging).unwrap();
+        fs::write(&staging, b"partial").unwrap();
+        save_to(&path, &store, false).unwrap();
+        assert_eq!(load_from(&path).0.sessions[0].title, "Later");
+        fs::write(&path, b"{corrupt").unwrap();
+        let (restored, notice) = load_from(&path);
+        assert!(notice.is_some());
+        assert_eq!(restored.sessions[0].title, "Saved");
+        save_to(&path, &restored, false).unwrap();
+        assert_eq!(
+            fs::read(path.with_added_extension("damaged")).unwrap(),
+            b"{corrupt"
+        );
+        assert!(load_from(&path).1.is_none());
+        save_to(&path, &ChatStore::default(), true).unwrap();
+        assert!(!path.with_added_extension("damaged").exists());
+        assert!(!path.with_added_extension("bak").exists());
+        fs::remove_file(&path).unwrap();
+        assert_ne!(load_from(&path).0.sessions[0].title, "Saved");
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn snapshots_advance_and_stale_work_cannot_change_the_revision() {
+        let mut store = ChatStore::default();
+        let first = store.active_session_id.clone();
+        let second = store.create_session().id.clone();
+        store.select_session(&first).unwrap();
+        assert!(store.upsert_entry_init(&first, answered("r", "test", "", "a")));
+        store.finalize_entry(&first, "r", None, None, None, Some("answer".into()), None);
+        let old = store.clone();
+        store.delete_session(&first).unwrap();
+        assert_eq!(store.active_session_id, second);
+        assert!(store.revision > old.revision);
+        let deleted = store.revision;
+        store.finalize_entry(&first, "r", None, None, None, None, None);
+        assert_eq!(store.revision, deleted);
+        store.reset_all_sessions();
+        assert!(store.revision > deleted);
+        let json = serde_json::to_string(&store).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ChatStore>(&json).unwrap().revision,
+            0
+        );
+    }
+
+    #[test]
+    fn deleted_session_never_accepts_a_delayed_answer() {
+        let mut store = ChatStore::default();
+        let id = store.active_session_id.clone();
+        store.sessions[0].profile_fields.target_role = true;
+        store.delete_session(&id).unwrap();
+        assert_ne!(id, store.active_session_id);
+        assert!(!store.sessions[0].profile_fields.target_role);
+        assert!(!store.upsert_entry_init(&id, answered("late", "private", "", "a")));
+        store.finalize_entry(&id, "late", None, None, None, Some("late".into()), None);
+        assert!(store.sessions[0].entries.is_empty());
     }
 }

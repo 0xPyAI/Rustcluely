@@ -1,3 +1,4 @@
+use crate::platform::audio_queue::AudioSender;
 use crate::platform::traits::{AudioCapture, AudioChunk, AudioSourceKind};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,13 +92,13 @@ struct RunningWorkers {
 
 /// Real Win32 WASAPI dual-channel capture (`You` microphone + `Interviewer` system loopback).
 pub struct WindowsAudioCapture {
-    tx: UnboundedSender<AudioChunk>,
+    tx: AudioSender,
     err_tx: Option<UnboundedSender<(AudioSourceKind, String)>>,
     workers: Mutex<Option<RunningWorkers>>,
 }
 
 impl WindowsAudioCapture {
-    pub fn new(tx: UnboundedSender<AudioChunk>) -> Self {
+    pub fn new(tx: AudioSender) -> Self {
         Self {
             tx,
             err_tx: None,
@@ -106,7 +107,7 @@ impl WindowsAudioCapture {
     }
 
     pub fn with_error_channel(
-        tx: UnboundedSender<AudioChunk>,
+        tx: AudioSender,
         err_tx: UnboundedSender<(AudioSourceKind, String)>,
     ) -> Self {
         Self {
@@ -119,7 +120,7 @@ impl WindowsAudioCapture {
     fn spawn_stream(
         source: AudioSourceKind,
         stop: Arc<AtomicBool>,
-        tx: UnboundedSender<AudioChunk>,
+        tx: AudioSender,
         err_tx: Option<UnboundedSender<(AudioSourceKind, String)>>,
     ) -> JoinHandle<()> {
         thread::spawn(move || {
@@ -142,7 +143,7 @@ fn wave_format_is_float(fmt: &WaveFormat) -> bool {
 fn run_wasapi_loop(
     source: AudioSourceKind,
     stop: &AtomicBool,
-    tx: &UnboundedSender<AudioChunk>,
+    tx: &AudioSender,
 ) -> Result<(), String> {
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let device_dir = match source {
