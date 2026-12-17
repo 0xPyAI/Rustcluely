@@ -210,6 +210,7 @@ impl AppSettings {
     /// True when a running voice listener must restart: it reads these settings once at start.
     pub fn listener_settings_differ(&self, other: &AppSettings) -> bool {
         self.stt_engine != other.stt_engine
+            || self.gemini_live_model != other.gemini_live_model
             || self.whisper_model != other.whisper_model
             || self.whisper_language != other.whisper_language
             || self.audio_source_mode != other.audio_source_mode
@@ -413,9 +414,10 @@ mod tests {
     #[test]
     fn listener_restarts_only_for_voice_settings() {
         let base = AppSettings::default();
-        let voice_changes: [fn(&mut AppSettings); 6] = [
+        let voice_changes: [fn(&mut AppSettings); 7] = [
             |s| s.stt_engine = SttEngineMode::GroqWhisper,
             |s| s.whisper_model = WhisperModelId::BaseEnQ5,
+            |s| s.gemini_live_model = "another-model".to_string(),
             |s| s.whisper_language = "hi".to_string(),
             |s| s.audio_source_mode = AudioSourceMode::Mic,
             |s| s.vad_silence_ms = 900,
