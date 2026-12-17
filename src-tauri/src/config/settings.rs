@@ -67,6 +67,99 @@ pub struct ProviderRoute {
     #[serde(default)]
     pub base_url: Option<String>,
     pub enabled: bool,
+    /// Used only by the Custom route. Not written while it has the defaults, so settings files
+    /// stay as they were.
+    #[serde(default, skip_serializing_if = "CustomAdvanced::is_default")]
+    pub advanced: CustomAdvanced,
+}
+
+/// How the Custom route sends the stored API key.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomKeyHeader {
+    /// `Authorization: Bearer <key>`, as before this setting existed.
+    #[default]
+    Bearer,
+    /// `<key_header_name>: <key>`.
+    Header,
+    /// No key header, also when a key is stored.
+    #[serde(rename = "none")]
+    NoKey,
+}
+
+/// One extra header for the Custom Base URL.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomHeader {
+    pub name: String,
+    pub value: String,
+}
+
+/// Advanced request options of the Custom route. They change only the requests to the Custom
+/// Base URL. They are plain text in settings.json; the API key stays in the credential store.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomAdvanced {
+    /// The tool name that goes in the `User-Agent` header; empty sends no `User-Agent`.
+    pub user_agent: String,
+    pub key_header: CustomKeyHeader,
+    /// Header name for the key when `key_header` is `Header`.
+    pub key_header_name: String,
+    pub extra_headers: Vec<CustomHeader>,
+    /// A JSON object whose fields go at the top level of each chat request; empty for none.
+    pub extra_body: String,
+    /// Seconds to wait for the answer to start (chat) or for the whole reply (model list and
+    /// key check). `None` keeps the default timeouts.
+    pub timeout_secs: Option<u32>,
+}
+
+impl CustomAdvanced {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Moves `User-Agent` rows out of the extra headers, which refuse that name: the tool name has
+    /// its own field. A file saved before that field existed, or changed by hand, can have such a
+    /// row, and it would make every settings save fail. The first row's value fills an empty tool
+    /// name; a tool name that is already set stays.
+    pub fn move_user_agent_header(&mut self) {
+        let mut moved: Option<String> = None;
+        self.extra_headers.retain(|header| {
+            let is_user_agent = header.name.trim().eq_ignore_ascii_case("user-agent");
+            if is_user_agent && moved.is_none() {
+                moved = Some(header.value.trim().to_string());
+            }
+            !is_user_agent
+        });
+        if let Some(value) = moved
+            && self.user_agent.trim().is_empty()
+        {
+            self.user_agent = value;
+        }
+    }
+}
+
+// Header values and the body can hold secrets, so debug output shows only their size.
+impl std::fmt::Debug for CustomHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomHeader")
+            .field("name", &self.name)
+            .field("value_chars", &self.value.chars().count())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CustomAdvanced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomAdvanced")
+            .field("user_agent_chars", &self.user_agent.chars().count())
+            .field("key_header", &self.key_header)
+            .field("key_header_name", &self.key_header_name)
+            .field("extra_headers", &self.extra_headers)
+            .field("extra_body_bytes", &self.extra_body.len())
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 fn default_typer_delay_secs() -> u8 {
@@ -136,42 +229,49 @@ impl Default for AppSettings {
                     model: "gemini-2.5-flash".to_string(),
                     base_url: None,
                     enabled: true,
+                    advanced: CustomAdvanced::default(),
                 },
                 ProviderRoute {
                     provider: LlmProviderId::Groq,
                     model: DEFAULT_GROQ_MODEL.to_string(),
                     base_url: None,
                     enabled: false,
+                    advanced: CustomAdvanced::default(),
                 },
                 ProviderRoute {
                     provider: LlmProviderId::Openrouter,
                     model: "openrouter/auto".to_string(),
                     base_url: None,
                     enabled: false,
+                    advanced: CustomAdvanced::default(),
                 },
                 ProviderRoute {
                     provider: LlmProviderId::Openai,
                     model: "gpt-4.1-mini".to_string(),
                     base_url: None,
                     enabled: false,
+                    advanced: CustomAdvanced::default(),
                 },
                 ProviderRoute {
                     provider: LlmProviderId::Anthropic,
                     model: "claude-sonnet-4-20250514".to_string(),
                     base_url: None,
                     enabled: false,
+                    advanced: CustomAdvanced::default(),
                 },
                 ProviderRoute {
                     provider: LlmProviderId::Ollama,
                     model: "qwen2.5-coder:7b".to_string(),
                     base_url: Some("http://127.0.0.1:11434".to_string()),
                     enabled: false,
+                    advanced: CustomAdvanced::default(),
                 },
                 ProviderRoute {
                     provider: LlmProviderId::Custom,
                     model: "llama-3.3-70b-instruct".to_string(),
                     base_url: Some("https://api.example.com/v1".to_string()),
                     enabled: false,
+                    advanced: CustomAdvanced::default(),
                 },
             ],
             typer_wpm: 88,
@@ -194,6 +294,7 @@ pub fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
         if route.provider == LlmProviderId::Groq && route.model.trim() == RETIRED_GROQ_MODEL {
             route.model = DEFAULT_GROQ_MODEL.to_string();
         }
+        route.advanced.move_user_agent_header();
     }
     settings.stealth.click_through = false;
     settings.typer_delay_secs = settings.typer_delay_secs.min(15);
@@ -517,5 +618,163 @@ mod tests {
         assert_eq!(loaded.stt_engine, SttEngineMode::GeminiLive);
         assert_eq!(loaded.gemini_live_model, DEFAULT_GEMINI_LIVE_MODEL);
         assert_saved_values_kept(&loaded);
+    }
+
+    #[test]
+    fn routes_of_an_older_settings_file_load_and_save_unchanged() {
+        let old_routes = serde_json::json!([
+            {"provider": "gemini", "model": "gemini-2.5-flash", "enabled": true},
+            {"provider": "custom", "model": "my-model", "baseUrl": "https://llm.internal/v1", "enabled": false}
+        ]);
+        let routes: Vec<ProviderRoute> = serde_json::from_value(old_routes.clone()).unwrap();
+        assert!(routes.iter().all(|r| r.advanced.is_default()));
+        // Saved again, the routes have no new field, so the file stays as it was.
+        let mut expected = old_routes;
+        expected[0]["baseUrl"] = serde_json::Value::Null;
+        assert_eq!(serde_json::to_value(&routes).unwrap(), expected);
+    }
+
+    #[test]
+    fn custom_advanced_round_trips_in_camel_case() {
+        let mut settings = AppSettings::default();
+        let custom = settings
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == LlmProviderId::Custom)
+            .unwrap();
+        custom.advanced = CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
+            key_header: CustomKeyHeader::Header,
+            key_header_name: "Header-Name".to_string(),
+            extra_headers: vec![CustomHeader {
+                name: "X-Name".to_string(),
+                value: "value".to_string(),
+            }],
+            extra_body: r#"{"key": "value"}"#.to_string(),
+            timeout_secs: Some(30),
+        };
+        let json = serde_json::to_value(&settings).unwrap();
+        let saved = json["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["provider"] == "custom")
+            .unwrap();
+        assert_eq!(saved["advanced"]["userAgent"], "my-app/1.0");
+        assert_eq!(saved["advanced"]["keyHeader"], "header");
+        assert_eq!(saved["advanced"]["keyHeaderName"], "Header-Name");
+        assert_eq!(saved["advanced"]["extraHeaders"][0]["name"], "X-Name");
+        assert_eq!(saved["advanced"]["timeoutSecs"], 30);
+        let parsed: AppSettings = serde_json::from_value(json).unwrap();
+        let parsed_custom = parsed
+            .routes
+            .iter()
+            .find(|r| r.provider == LlmProviderId::Custom)
+            .unwrap();
+        assert_eq!(parsed_custom.advanced.timeout_secs, Some(30));
+        assert_eq!(parsed_custom.advanced.extra_headers.len(), 1);
+        assert_eq!(parsed_custom.advanced.user_agent, "my-app/1.0");
+        // A tool name alone is not the default, so it is saved.
+        assert!(
+            !CustomAdvanced {
+                user_agent: "my-app/1.0".to_string(),
+                ..Default::default()
+            }
+            .is_default()
+        );
+
+        for (mode, text) in [
+            (CustomKeyHeader::Bearer, "\"bearer\""),
+            (CustomKeyHeader::Header, "\"header\""),
+            (CustomKeyHeader::NoKey, "\"none\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), text);
+            assert_eq!(serde_json::from_str::<CustomKeyHeader>(text).unwrap(), mode);
+        }
+        // Missing fields take their defaults.
+        let partial: CustomAdvanced = serde_json::from_str(r#"{"keyHeader": "none"}"#).unwrap();
+        assert_eq!(partial.key_header, CustomKeyHeader::NoKey);
+        assert!(partial.extra_headers.is_empty() && partial.timeout_secs.is_none());
+        assert!(partial.user_agent.is_empty());
+    }
+
+    #[test]
+    fn debug_output_hides_header_values_the_tool_name_and_the_body() {
+        let advanced = CustomAdvanced {
+            user_agent: "secret-tool-name".to_string(),
+            extra_headers: vec![CustomHeader {
+                name: "X-Name".to_string(),
+                value: "secret-header-value".to_string(),
+            }],
+            extra_body: r#"{"secret-body-field": 1}"#.to_string(),
+            ..Default::default()
+        };
+        let text = format!("{advanced:?}");
+        assert!(text.contains("X-Name"), "{text}");
+        assert!(text.contains("user_agent_chars: 16"), "{text}");
+        assert!(!text.contains("secret-tool-name"), "{text}");
+        assert!(!text.contains("secret-header-value"), "{text}");
+        assert!(!text.contains("secret-body-field"), "{text}");
+    }
+
+    fn header(name: &str, value: &str) -> CustomHeader {
+        CustomHeader {
+            name: name.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    /// Settings whose Custom route has these Advanced values, normalized as on load.
+    fn loaded_with(advanced: CustomAdvanced) -> CustomAdvanced {
+        let mut settings = AppSettings::default();
+        for route in &mut settings.routes {
+            if route.provider == LlmProviderId::Custom {
+                route.advanced = advanced.clone();
+            }
+        }
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded = normalize_loaded_settings(serde_json::from_str(&json).unwrap());
+        crate::ai::custom_request::check_routes(&loaded.routes)
+            .expect("settings that were loaded can be saved again");
+        loaded
+            .routes
+            .into_iter()
+            .find(|r| r.provider == LlmProviderId::Custom)
+            .unwrap()
+            .advanced
+    }
+
+    #[test]
+    fn a_user_agent_extra_header_moves_into_the_tool_name_on_load() {
+        let loaded = loaded_with(CustomAdvanced {
+            extra_headers: vec![
+                header("X-Name", "value"),
+                header(" user-agent ", " my-app/1.0 "),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(loaded.user_agent, "my-app/1.0");
+        assert_eq!(loaded.extra_headers, vec![header("X-Name", "value")]);
+    }
+
+    #[test]
+    fn a_tool_name_that_is_set_stays_and_the_row_goes() {
+        let loaded = loaded_with(CustomAdvanced {
+            user_agent: "set-app/2.0".to_string(),
+            extra_headers: vec![
+                header("User-Agent", "row-app/1.0"),
+                header("USER-AGENT", "other/1.0"),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(loaded.user_agent, "set-app/2.0");
+        assert!(loaded.extra_headers.is_empty());
+        // Without such a row, nothing changes.
+        let plain = CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
+            extra_headers: vec![header("X-Name", "value")],
+            ..Default::default()
+        };
+        assert_eq!(loaded_with(plain.clone()), plain);
     }
 }

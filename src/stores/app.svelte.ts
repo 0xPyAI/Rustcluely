@@ -9,6 +9,7 @@ import type {
   CaptureRect,
   ChatSession,
   ChatStorePayload,
+  CustomAdvanced,
   GitHubRepoStats,
   HudVisibilitySnapshot,
   LlmProviderId,
@@ -216,12 +217,14 @@ export function createHudClient() {
     async verifyProviderKey(
       provider: LlmProviderId,
       apiKey?: string,
-      baseUrl?: string
+      baseUrl?: string,
+      advanced?: CustomAdvanced
     ): Promise<string> {
       return invoke<string>('verify_provider_key', {
         provider,
         apiKey: apiKey ?? null,
         baseUrl: baseUrl ?? null,
+        advanced: advanced ?? null,
       });
     },
     /** Sends one short prompt through the route; throws with the reason and the address. */
@@ -244,12 +247,14 @@ export function createHudClient() {
     async listProviderModels(
       provider: LlmProviderId,
       apiKey?: string,
-      baseUrl?: string
+      baseUrl?: string,
+      advanced?: CustomAdvanced
     ): Promise<string[]> {
       return invoke<string[]>('list_provider_models', {
         provider,
         apiKey: apiKey ?? null,
         baseUrl: baseUrl ?? null,
+        advanced: advanced ?? null,
       });
     },
     async getCandidateProfile(): Promise<CandidateProfile> {

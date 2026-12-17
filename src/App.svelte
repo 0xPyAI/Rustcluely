@@ -684,11 +684,11 @@
     onCheckForUpdate={() => void hud.checkForUpdate().then((st) => (updateState = st)).catch(() => {})}
     onInstallUpdate={() => void hud.installAppUpdate().then((st) => (updateState = st)).catch(() => {})}
     onCancelUpdate={() => void hud.cancelAppUpdate().then((st) => (updateState = st)).catch(() => {})}
-    onListModels={(provider, key, baseUrl) => hud.listProviderModels(provider, key, baseUrl)}
+    onListModels={(provider, key, baseUrl, advanced) => hud.listProviderModels(provider, key, baseUrl, advanced)}
     onSave={saveSettings}
     onSaveKey={(provider, key) =>
       void hud.setProviderApiKey(provider, key).then((keys) => (apiKeysConfigured = keys))}
-    onVerifyKey={(provider, key, baseUrl) => hud.verifyProviderKey(provider, key, baseUrl)}
+    onVerifyKey={(provider, key, baseUrl, advanced) => hud.verifyProviderKey(provider, key, baseUrl, advanced)}
     onDownloadWhisper={handleDownloadWhisper}
     onPauseDownload={() => {
       if (downloadProgress) downloadProgress = { ...downloadProgress, status: 'paused' };

@@ -74,6 +74,34 @@ export interface ProviderRoute {
   model: string;
   baseUrl?: string;
   enabled: boolean;
+  /** Custom route only. Absent means the defaults. */
+  advanced?: CustomAdvanced;
+}
+
+/** How the Custom route sends the stored API key. */
+export type CustomKeyHeader = 'bearer' | 'header' | 'none';
+
+/** One extra header for the Custom Base URL. */
+export interface CustomHeader {
+  name: string;
+  value: string;
+}
+
+/**
+ * Advanced request options of the Custom route. They change only the requests to the Custom
+ * Base URL and are plain text in settings.json; the API key stays in the credential store.
+ */
+export interface CustomAdvanced {
+  /** The tool name that goes in the User-Agent header; '' sends no User-Agent. */
+  userAgent: string;
+  keyHeader: CustomKeyHeader;
+  /** Header name for the key when `keyHeader` is 'header'. */
+  keyHeaderName: string;
+  extraHeaders: CustomHeader[];
+  /** A JSON object whose fields go at the top level of each chat request; '' for none. */
+  extraBody: string;
+  /** Seconds to wait for an answer; null or absent keeps the default timeouts. */
+  timeoutSecs?: number | null;
 }
 
 /** Reply of one short test prompt sent through a route. */

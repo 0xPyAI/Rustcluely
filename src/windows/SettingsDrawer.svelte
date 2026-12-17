@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import {
     BookOpen,
     Check,
+    ChevronDown,
     Cpu,
     Download,
     Eye,
@@ -24,6 +25,16 @@
   import DropdownMenu from '../components/DropdownMenu.svelte';
   import ModelPicker from '../components/ModelPicker.svelte';
   import { clonePlain } from '../lib/clone';
+  import {
+    MAX_EXTRA_HEADERS,
+    defaultCustomAdvanced,
+    firstCustomAdvancedError,
+    isDefaultCustomAdvanced,
+    normalizeCustomAdvanced,
+    parseTimeoutInput,
+    toolNameHint,
+    validateCustomAdvanced,
+  } from '../lib/customAdvanced';
   import { handleDragRegionMouseDown } from '../lib/drag';
   import {
     BUILTIN_SKILLS,
@@ -35,6 +46,8 @@
     AppSettings,
     AppUpdateState,
     CandidateProfile,
+    CustomAdvanced,
+    CustomKeyHeader,
     GitHubRepoStats,
     LlmProviderId,
     LogEntry,
@@ -61,7 +74,13 @@
     dropFeedback?: string | null;
     onSave: (next: AppSettings) => void;
     onSaveKey: (provider: string, key: string) => void;
-    onVerifyKey?: (provider: LlmProviderId, key?: string, baseUrl?: string) => Promise<string>;
+    /** `advanced` is passed only for the Custom route: its Advanced values as the form shows them. */
+    onVerifyKey?: (
+      provider: LlmProviderId,
+      key?: string,
+      baseUrl?: string,
+      advanced?: CustomAdvanced
+    ) => Promise<string>;
     onDownloadWhisper: (modelId: WhisperModelId) => void;
     onPauseDownload?: () => void;
     onResumeDownload?: () => void;
@@ -70,7 +89,12 @@
     onInstallUpdate?: () => void;
     onCancelUpdate?: () => void;
     /** Model ids that the provider lists; throws with the reason on failure. */
-    onListModels?: (provider: LlmProviderId, key?: string, baseUrl?: string) => Promise<string[]>;
+    onListModels?: (
+      provider: LlmProviderId,
+      key?: string,
+      baseUrl?: string,
+      advanced?: CustomAdvanced
+    ) => Promise<string[]>;
     onRefreshLogs?: () => void;
     onClearLogs?: () => void;
     onCopyText?: (text: string) => void;
@@ -146,6 +170,65 @@
   let verifyingProvider = $state<string | null>(null);
   let routeTests = $state<Record<string, { ok: boolean; text: string }>>({});
   let lastSettingsJson = '';
+
+  // Advanced values of the Custom route as the form shows them. Only values without errors go
+  // into `draft` and settings.json, because the app refuses to save the others.
+  const KEY_HEADER_OPTIONS: { id: CustomKeyHeader; label: string }[] = [
+    { id: 'bearer', label: 'Authorization: Bearer' },
+    { id: 'header', label: 'Other header name' },
+    { id: 'none', label: 'No key header' },
+  ];
+  let advancedOpen = $state(false);
+  let advancedEdit = $state<CustomAdvanced>(defaultCustomAdvanced());
+  let timeoutText = $state('');
+  let lastAdvancedJson = JSON.stringify(defaultCustomAdvanced());
+  const advancedErrors = $derived(validateCustomAdvanced(formAdvanced()));
+
+  function formAdvanced(): CustomAdvanced {
+    return { ...clonePlain(advancedEdit), timeoutSecs: parseTimeoutInput(timeoutText) };
+  }
+
+  function loadAdvanced(saved: CustomAdvanced) {
+    advancedEdit = { ...saved, timeoutSecs: null };
+    timeoutText = saved.timeoutSecs == null ? '' : String(saved.timeoutSecs);
+    // Saved values with an error (a settings file changed by hand) block every save: show them.
+    if (firstCustomAdvancedError(validateCustomAdvanced(saved)) !== null) advancedOpen = true;
+  }
+
+  /** Saves the Advanced values when none of them has an error. */
+  function commitAdvanced() {
+    const value = formAdvanced();
+    if (firstCustomAdvancedError(validateCustomAdvanced(value)) !== null) return;
+    const json = JSON.stringify(normalizeCustomAdvanced(value));
+    if (json === lastAdvancedJson) return;
+    const next = clonePlain(draft);
+    const route = next.routes.find((r) => r.provider === 'custom');
+    if (!route) return;
+    if (isDefaultCustomAdvanced(value)) delete route.advanced;
+    else route.advanced = value;
+    lastAdvancedJson = json;
+    commit(next);
+  }
+
+  /** The form's Advanced values for a key test, a route test or the model list. */
+  function draftAdvanced(): CustomAdvanced {
+    const value = formAdvanced();
+    const problem = firstCustomAdvancedError(validateCustomAdvanced(value));
+    if (problem) throw new Error(`Advanced: ${problem}`);
+    return value;
+  }
+
+  function customKeyPlaceholder(): string {
+    if (advancedEdit.keyHeader === 'none') return 'API key is not sent (No key header)';
+    if (advancedEdit.keyHeader === 'header') {
+      const name = advancedEdit.keyHeaderName.trim();
+      return name ? `Optional API Key, sent in ${name}` : 'Optional API Key';
+    }
+    return 'Optional Bearer API Key';
+  }
+
+  // A valid edit that did not get its change event (the drawer closed first) is still saved.
+  onDestroy(() => commitAdvanced());
   let lastProfileJson = '';
   let lastTabTick = 0;
 
@@ -178,6 +261,14 @@
       const cloned = clonePlain(settings);
       cloned.routes = normalizeRoutes(cloned.routes);
       draft = cloned;
+      const saved = normalizeCustomAdvanced(
+        cloned.routes.find((r) => r.provider === 'custom')?.advanced
+      );
+      const savedJson = JSON.stringify(saved);
+      if (savedJson !== lastAdvancedJson) {
+        lastAdvancedJson = savedJson;
+        loadAdvanced(saved);
+      }
     }
   });
 
@@ -213,7 +304,10 @@
     const typed = (keyInputs[provider] ?? '').trim() || undefined;
     let verified = false;
     try {
-      const okMsg = await onVerifyKey(provider, typed, baseUrl);
+      const okMsg =
+        provider === 'custom'
+          ? await onVerifyKey(provider, typed, baseUrl, draftAdvanced())
+          : await onVerifyKey(provider, typed, baseUrl);
       verified = true;
       if (typed) {
         onSaveKey(provider, typed);
@@ -247,7 +341,9 @@
     if (!route || !onTestRoute) return false;
     routeTests[provider] = { ok: true, text: `Sending a short prompt to ${route.model}...` };
     try {
-      const report = await onTestRoute(clonePlain(route), typedKey);
+      const sent = clonePlain(route);
+      if (provider === 'custom') sent.advanced = draftAdvanced();
+      const report = await onTestRoute(sent, typedKey);
       const seconds = (report.elapsedMs / 1000).toFixed(1);
       routeTests[provider] = {
         ok: true,
@@ -496,14 +592,21 @@
                 <ModelPicker
                   value={route.model}
                   providerName={preset?.name ?? route.provider}
-                  listSource={`${route.baseUrl ?? ''}|${hasStoredKey}`}
+                  listSource={`${route.baseUrl ?? ''}|${hasStoredKey}${route.provider === 'custom' ? `|${JSON.stringify(formAdvanced())}` : ''}`}
                   loadModels={onListModels
-                    ? () =>
-                        onListModels(
-                          route.provider,
-                          (keyInputs[route.provider] ?? '').trim() || undefined,
-                          route.baseUrl
-                        )
+                    ? async () =>
+                        route.provider === 'custom'
+                          ? onListModels(
+                              route.provider,
+                              (keyInputs[route.provider] ?? '').trim() || undefined,
+                              route.baseUrl,
+                              draftAdvanced()
+                            )
+                          : onListModels(
+                              route.provider,
+                              (keyInputs[route.provider] ?? '').trim() || undefined,
+                              route.baseUrl
+                            )
                     : undefined}
                   onChange={(model) => {
                     const next = clonePlain(draft);
@@ -533,6 +636,19 @@
                         class="rounded-lg bg-white/10 hover:bg-cyan-500/25 disabled:opacity-40 px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
                       >
                         {verifyingProvider === route.provider ? '...' : 'Test'}
+                      </button>
+                    {/if}
+                    {#if route.provider === 'custom'}
+                      <button
+                        type="button"
+                        aria-expanded={advancedOpen}
+                        aria-controls="custom-advanced"
+                        onclick={() => (advancedOpen = !advancedOpen)}
+                        title="Tool name, key header, extra headers, extra body and response wait for this Base URL"
+                        class="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/15 px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
+                      >
+                        Advanced
+                        <ChevronDown class="w-3 h-3 transition-transform {advancedOpen ? 'rotate-180' : ''}" />
                       </button>
                     {/if}
                   </div>
@@ -578,7 +694,7 @@
                     onkeydown={(e) => {
                       if (e.key === 'Enter') saveKeyInput('custom', 'OpenAI-Compatible');
                     }}
-                    placeholder={hasStoredKey ? '•••••••••••• (enter new to replace)' : 'Optional Bearer API Key'}
+                    placeholder={hasStoredKey ? '•••••••••••• (enter new to replace)' : customKeyPlaceholder()}
                     class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-400/50"
                   />
                   <button
@@ -600,6 +716,153 @@
                     </button>
                   {/if}
                 </div>
+                {#if advancedOpen}
+                  <div
+                    id="custom-advanced"
+                    data-testid="custom-advanced"
+                    class="rounded-lg border border-white/10 bg-black/20 p-2.5 flex flex-col gap-2"
+                  >
+                    <span class="text-[11px] text-slate-300">Tool name (User-Agent)</span>
+                    <input
+                      type="text"
+                      value={advancedEdit.userAgent}
+                      oninput={(e) => (advancedEdit.userAgent = e.currentTarget.value)}
+                      onchange={commitAdvanced}
+                      placeholder="Not sent"
+                      aria-label="Tool name (User-Agent)"
+                      title="The name that the app sends in the User-Agent header to this Base URL"
+                      spellcheck="false"
+                      class="rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
+                    />
+                    {#if advancedErrors.userAgent}
+                      <p class="text-[10px] leading-snug break-words text-rose-300">{advancedErrors.userAgent}</p>
+                    {:else}
+                      <p data-testid="custom-tool-name-hint" class="text-[10px] leading-snug break-words text-slate-400">
+                        {toolNameHint(advancedEdit.userAgent)}
+                      </p>
+                    {/if}
+
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[11px] text-slate-300">Key header</span>
+                      <DropdownMenu
+                        compact={false}
+                        align="right"
+                        value={advancedEdit.keyHeader}
+                        options={KEY_HEADER_OPTIONS}
+                        onSelect={(id) => {
+                          advancedEdit.keyHeader = id as CustomKeyHeader;
+                          commitAdvanced();
+                        }}
+                      />
+                    </div>
+                    {#if advancedEdit.keyHeader === 'header'}
+                      <input
+                        type="text"
+                        value={advancedEdit.keyHeaderName}
+                        oninput={(e) => (advancedEdit.keyHeaderName = e.currentTarget.value)}
+                        onchange={commitAdvanced}
+                        placeholder="Header name"
+                        aria-label="Key header name"
+                        spellcheck="false"
+                        class="rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
+                      />
+                      {#if advancedErrors.keyHeaderName}
+                        <p class="text-[10px] leading-snug break-words text-rose-300">{advancedErrors.keyHeaderName}</p>
+                      {/if}
+                    {/if}
+
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[11px] text-slate-300">Extra headers</span>
+                      <button
+                        type="button"
+                        disabled={advancedEdit.extraHeaders.length >= MAX_EXTRA_HEADERS}
+                        onclick={() => advancedEdit.extraHeaders.push({ name: '', value: '' })}
+                        class="rounded-lg bg-white/10 hover:bg-emerald-500/25 disabled:opacity-40 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                      >
+                        Add header
+                      </button>
+                    </div>
+                    {#each advancedEdit.extraHeaders as header, row}
+                      <div class="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={header.name}
+                          oninput={(e) => (advancedEdit.extraHeaders[row].name = e.currentTarget.value)}
+                          onchange={commitAdvanced}
+                          placeholder="Header name"
+                          aria-label="Extra header {row + 1} name"
+                          spellcheck="false"
+                          class="w-2/5 min-w-0 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
+                        />
+                        <input
+                          type="text"
+                          value={header.value}
+                          oninput={(e) => (advancedEdit.extraHeaders[row].value = e.currentTarget.value)}
+                          onchange={commitAdvanced}
+                          placeholder="Value"
+                          aria-label="Extra header {row + 1} value"
+                          spellcheck="false"
+                          class="flex-1 min-w-0 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
+                        />
+                        <button
+                          type="button"
+                          onclick={() => {
+                            advancedEdit.extraHeaders.splice(row, 1);
+                            commitAdvanced();
+                          }}
+                          title="Remove this header"
+                          aria-label="Remove extra header {row + 1}"
+                          class="rounded-lg bg-white/10 hover:bg-rose-500/25 p-1.5 text-slate-300 cursor-pointer"
+                        >
+                          <Trash2 class="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {#if advancedErrors.headers[row]}
+                        <p class="text-[10px] leading-snug break-words text-rose-300">{advancedErrors.headers[row]}</p>
+                      {/if}
+                    {/each}
+                    {#if advancedErrors.headerList}
+                      <p class="text-[10px] leading-snug text-rose-300">{advancedErrors.headerList}</p>
+                    {/if}
+                    <p class="text-[10px] text-slate-400">
+                      Saved as plain text in settings.json. Put secrets in the API key field.
+                    </p>
+
+                    <span class="text-[11px] text-slate-300">Extra body JSON</span>
+                    <textarea
+                      rows="3"
+                      value={advancedEdit.extraBody}
+                      oninput={(e) => (advancedEdit.extraBody = e.currentTarget.value)}
+                      onchange={commitAdvanced}
+                      placeholder={'{ "key": "value" }'}
+                      aria-label="Extra body JSON"
+                      title="Fields added at the top level of each chat request"
+                      spellcheck="false"
+                      class="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50 resize-y"
+                    ></textarea>
+                    {#if advancedErrors.extraBody}
+                      <p class="text-[10px] leading-snug break-words text-rose-300">{advancedErrors.extraBody}</p>
+                    {/if}
+
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[11px] text-slate-300">Response wait (seconds)</span>
+                      <input
+                        type="text"
+                        inputmode="numeric"
+                        value={timeoutText}
+                        oninput={(e) => (timeoutText = e.currentTarget.value)}
+                        onchange={commitAdvanced}
+                        placeholder="Default"
+                        aria-label="Response wait in seconds"
+                        title="Time to wait for the answer to start. Empty keeps the default."
+                        class="w-24 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
+                      />
+                    </div>
+                    {#if advancedErrors.timeoutSecs}
+                      <p class="text-[10px] leading-snug text-rose-300">{advancedErrors.timeoutSecs}</p>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
               {#if routeTests[route.provider]}
                 {@const test = routeTests[route.provider]}

@@ -176,6 +176,7 @@ where
             &route.model,
             route.base_url.as_deref(),
             key.as_deref(),
+            &route.advanced,
             req,
             |raw| {
                 let clean = sanitizer.push(raw);
@@ -260,6 +261,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::settings::{CustomAdvanced, CustomKeyHeader};
 
     fn route(provider: LlmProviderId, base_url: Option<&str>, enabled: bool) -> ProviderRoute {
         ProviderRoute {
@@ -267,6 +269,7 @@ mod tests {
             model: "model".to_string(),
             base_url: base_url.map(str::to_string),
             enabled,
+            advanced: CustomAdvanced::default(),
         }
     }
 
@@ -339,6 +342,7 @@ mod tests {
             model: "qwen2.5-coder:7b".to_string(),
             base_url: Some("http://127.0.0.1:11434".to_string()),
             enabled: true,
+            advanced: CustomAdvanced::default(),
         }];
         assert_eq!(ai_routes_readiness_error_with(&routes, |_| false), None);
     }
@@ -351,12 +355,14 @@ mod tests {
                 model: "gemini-2.5-flash".to_string(),
                 base_url: None,
                 enabled: false,
+                advanced: CustomAdvanced::default(),
             },
             ProviderRoute {
                 provider: LlmProviderId::Groq,
                 model: "llama-3.3-70b-versatile".to_string(),
                 base_url: None,
                 enabled: true,
+                advanced: CustomAdvanced::default(),
             },
         ];
         assert_eq!(
@@ -372,6 +378,7 @@ mod tests {
             model: "llama-3.3-70b-instruct".to_string(),
             base_url: Some("https://api.example.com/v1".to_string()),
             enabled: true,
+            advanced: CustomAdvanced::default(),
         }];
         let err = ai_routes_readiness_error_with(&routes, |_| false)
             .expect("missing endpoint/key should fail");
@@ -390,8 +397,23 @@ mod tests {
             model: "gemini-2.5-flash".to_string(),
             base_url: None,
             enabled: false,
+            advanced: CustomAdvanced::default(),
         }];
         let picked = select_candidate_routes_with(&routes, |p| p == LlmProviderId::Gemini);
         assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn custom_route_with_no_key_header_is_ready_without_a_stored_key() {
+        let mut custom = route(LlmProviderId::Custom, Some("https://llm.internal/v1"), true);
+        custom.advanced.key_header = CustomKeyHeader::NoKey;
+        let routes = vec![custom.clone()];
+        assert_eq!(ai_routes_readiness_error_with(&routes, |_| false), None);
+        let picked = select_candidate_routes_with(&routes, |_| false);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].advanced.key_header, CustomKeyHeader::NoKey);
+        // The placeholder URL is still not ready, whatever the key header is.
+        custom.base_url = Some("https://api.example.com/v1".to_string());
+        assert!(ai_routes_readiness_error_with(&[custom], |_| false).is_some());
     }
 }

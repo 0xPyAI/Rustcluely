@@ -261,6 +261,7 @@ fn update_settings(
     state: State<AppState>,
     next: AppSettings,
 ) -> Result<StealthStatus, String> {
+    ai::custom_request::check_routes(&next.routes)?;
     save_settings(&app, &next)?;
     let prev_stealth = {
         let mut guard = state
@@ -482,6 +483,7 @@ fn complete_onboarding(
     state: State<AppState>,
     next: AppSettings,
 ) -> Result<(), String> {
+    ai::custom_request::check_routes(&next.routes)?;
     let mut final_settings = next;
     final_settings.onboarding_completed = true;
     save_settings(&app, &final_settings)?;
@@ -1182,6 +1184,7 @@ async fn verify_provider_key(
     provider: LlmProviderId,
     api_key: Option<String>,
     base_url: Option<String>,
+    advanced: Option<config::settings::CustomAdvanced>,
 ) -> Result<String, String> {
     let provider_str = match provider {
         LlmProviderId::Gemini => "gemini",
@@ -1203,6 +1206,7 @@ async fn verify_provider_key(
         provider,
         base_url.as_deref(),
         &effective_key,
+        &advanced.unwrap_or_default(),
     )
     .await
 }
@@ -1285,13 +1289,15 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 /// Model ids that the provider lists, for the model picker of a route. A key typed in the
-/// field is used before it is saved; otherwise the stored key.
+/// field is used before it is saved; otherwise the stored key. `advanced` holds the Custom
+/// route's Advanced settings as the drawer shows them, also before they are saved.
 #[tauri::command]
 async fn list_provider_models(
     state: State<'_, AppState>,
     provider: LlmProviderId,
     api_key: Option<String>,
     base_url: Option<String>,
+    advanced: Option<config::settings::CustomAdvanced>,
 ) -> Result<Vec<String>, String> {
     let key = api_key
         .map(|s| s.trim().to_string())
@@ -1302,6 +1308,7 @@ async fn list_provider_models(
         provider,
         base_url.as_deref(),
         key.as_deref(),
+        &advanced.unwrap_or_default(),
     )
     .await
 }

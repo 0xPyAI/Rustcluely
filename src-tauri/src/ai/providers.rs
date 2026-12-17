@@ -1,10 +1,19 @@
-use crate::config::settings::LlmProviderId;
+use crate::ai::custom_request::{self, CheckedAdvanced};
+use crate::config::secrets::redact_sensitive_tokens;
+use crate::config::settings::{CustomAdvanced, LlmProviderId};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
+
+/// Timeouts of the AI streaming client: the connection must open within the first one, and the
+/// stream may stay silent for at most the second one. There is no total timeout, because it
+/// would also cut long answers.
+pub const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,12 +164,67 @@ pub fn extract_sse_error(event_type: &str, raw_json: &str) -> Option<String> {
     })
 }
 
+/// The chat request of an OpenAI-compatible route (Groq, OpenRouter, OpenAI, Ollama and
+/// Custom). Only the Custom route passes `custom`: its key header, extra headers and extra body
+/// fields.
+fn openai_chat_request(
+    client: &reqwest::Client,
+    provider: LlmProviderId,
+    url: String,
+    model: &str,
+    api_key: Option<&str>,
+    custom: Option<&CheckedAdvanced>,
+    req: &InferenceRequest,
+) -> Result<reqwest::RequestBuilder, String> {
+    let mut messages = vec![json!({ "role": "system", "content": req.system_prompt })];
+    for msg in &req.history {
+        messages.push(json!({ "role": msg.role, "content": msg.text }));
+    }
+    let user_content = if let Some(jpeg) = &req.image_jpeg {
+        json!([
+            { "type": "text", "text": req.user_prompt },
+            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg)) } }
+        ])
+    } else {
+        json!(req.user_prompt)
+    };
+    messages.push(json!({ "role": "user", "content": user_content }));
+
+    let mut payload = json!({
+        "model": model,
+        "stream": true,
+        "temperature": 0.25,
+        "messages": messages
+    });
+    if let Some(custom) = custom {
+        custom.merge_body(&mut payload);
+    }
+
+    let mut builder = client.post(url).json(&payload);
+    if let Some(custom) = custom {
+        builder = custom.apply_headers(builder, api_key)?;
+    } else if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        builder = builder.bearer_auth(key);
+    } else if provider != LlmProviderId::Ollama && provider != LlmProviderId::Custom {
+        return Err(format!("Missing API key for `{provider:?}`"));
+    }
+    if provider == LlmProviderId::Openrouter {
+        builder = builder
+            .header("HTTP-Referer", "https://github.com/TechyCSR/OpenCluely")
+            .header("X-Title", "OpenCluely");
+    }
+    Ok(builder)
+}
+
+/// Streams one answer. `advanced` is used only by the Custom route.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_provider_response<F>(
     client: &reqwest::Client,
     provider: LlmProviderId,
     model: &str,
     base_url: Option<&str>,
     api_key: Option<&str>,
+    advanced: &CustomAdvanced,
     req: &InferenceRequest,
     mut on_raw_chunk: F,
 ) -> Result<(), String>
@@ -172,6 +236,7 @@ where
             "Custom route has no Base URL. Set your endpoint in Settings -> AI Models.".to_string(),
         );
     }
+    let custom = custom_request::for_provider(provider, advanced)?;
     let url = endpoint_for_provider(provider, base_url, model);
 
     let response = match provider {
@@ -255,43 +320,24 @@ where
         | LlmProviderId::Openai
         | LlmProviderId::Ollama
         | LlmProviderId::Custom => {
-            let mut messages = vec![json!({ "role": "system", "content": req.system_prompt })];
-            for msg in &req.history {
-                messages.push(json!({ "role": msg.role, "content": msg.text }));
-            }
-            let user_content = if let Some(jpeg) = &req.image_jpeg {
-                json!([
-                    { "type": "text", "text": req.user_prompt },
-                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg)) } }
-                ])
-            } else {
-                json!(req.user_prompt)
+            // With a response wait, the Custom route uses a client whose own read timeout does
+            // not end the wait first; without one, nothing changes.
+            let start_wait = custom.as_ref().and_then(CheckedAdvanced::timeout);
+            let send_client = match start_wait {
+                Some(wait) => custom_request::waiting_client(wait)?,
+                None => client.clone(),
             };
-            messages.push(json!({ "role": "user", "content": user_content }));
-
-            let payload = json!({
-                "model": model,
-                "stream": true,
-                "temperature": 0.25,
-                "messages": messages
-            });
-
-            let mut builder = client.post(url).json(&payload);
-            if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-                builder = builder.bearer_auth(key);
-            } else if provider != LlmProviderId::Ollama && provider != LlmProviderId::Custom {
-                return Err(format!("Missing API key for `{provider:?}`"));
-            }
-            if provider == LlmProviderId::Openrouter {
-                builder = builder
-                    .header("HTTP-Referer", "https://github.com/TechyCSR/OpenCluely")
-                    .header("X-Title", "OpenCluely");
-            }
-
-            builder
-                .send()
-                .await
-                .map_err(|e| format!("{provider:?} connection error: {e}"))?
+            let builder = openai_chat_request(
+                &send_client,
+                provider,
+                url,
+                model,
+                api_key,
+                custom.as_ref(),
+                req,
+            )?;
+            custom_request::send_with_start_wait(builder, start_wait, &format!("{provider:?}"))
+                .await?
         }
     };
 
@@ -336,12 +382,31 @@ where
     Ok(())
 }
 
+/// The key-check request of the Custom route (its model list, with the Advanced settings), and
+/// the response wait that limits the whole request.
+fn custom_key_check_request(
+    client: &reqwest::Client,
+    base_url: Option<&str>,
+    key: &str,
+    advanced: &CustomAdvanced,
+) -> Result<(reqwest::RequestBuilder, Option<Duration>), String> {
+    let custom = custom_request::check(advanced)?;
+    let url = crate::ai::model_list::models_url(LlmProviderId::Custom, base_url)?;
+    let mut request = custom.apply_headers(client.get(url), Some(key))?;
+    if let Some(wait) = custom.timeout() {
+        request = request.timeout(wait);
+    }
+    Ok((request, custom.timeout()))
+}
+
 /// Validates a provider API key with a minimal metadata/ping request before running real prompts.
+/// `advanced` is used only by the Custom route.
 pub async fn verify_provider_api_key(
     client: &reqwest::Client,
     provider: LlmProviderId,
     base_url: Option<&str>,
     api_key: &str,
+    advanced: &CustomAdvanced,
 ) -> Result<String, String> {
     let key = api_key.trim();
     if key.is_empty() && !matches!(provider, LlmProviderId::Ollama | LlmProviderId::Custom) {
@@ -389,14 +454,14 @@ pub async fn verify_provider_api_key(
                 .map_err(|e| format!("Ollama unreachable: {e}"))?
         }
         LlmProviderId::Custom => {
-            let url = crate::ai::model_list::models_url(provider, base_url)?;
-            let mut req = client.get(url);
-            if !key.is_empty() {
-                req = req.bearer_auth(key);
-            }
-            req.send()
-                .await
-                .map_err(|e| format!("Custom endpoint check failed: {e}"))?
+            let (request, wait) = custom_key_check_request(client, base_url, key, advanced)
+                .map_err(|e| redact_sensitive_tokens(&e))?;
+            request.send().await.map_err(|e| {
+                redact_sensitive_tokens(&match wait {
+                    Some(wait) if e.is_timeout() => custom_request::no_reply_error(wait),
+                    _ => format!("Custom endpoint check failed: {e}"),
+                })
+            })?
         }
     };
 
@@ -406,7 +471,12 @@ pub async fn verify_provider_api_key(
     } else {
         let body = res.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(160).collect();
-        Err(format!("HTTP {status}: {snippet}"))
+        let message = format!("HTTP {status}: {snippet}");
+        Err(if provider == LlmProviderId::Custom {
+            redact_sensitive_tokens(&message)
+        } else {
+            message
+        })
     }
 }
 
@@ -452,6 +522,7 @@ mod tests {
                 "m",
                 base,
                 Some("custom-key"),
+                &CustomAdvanced::default(),
                 &sample_request(),
                 |_| panic!("no text expected"),
             )
@@ -584,6 +655,7 @@ mod tests {
             "test-model",
             Some(&base),
             None,
+            &CustomAdvanced::default(),
             &sample_request(),
             |chunk| text.push_str(chunk),
         )
@@ -608,6 +680,7 @@ mod tests {
             "test-model",
             Some(&base),
             None,
+            &CustomAdvanced::default(),
             &sample_request(),
             |chunk| text.push_str(chunk),
         )
@@ -655,6 +728,7 @@ mod tests {
             LlmProviderId::Ollama,
             Some(&format!("{ollama_base}/v1/")),
             "",
+            &CustomAdvanced::default(),
         )
         .await
         .expect("ollama /v1 must normalize to /api/tags");
@@ -667,10 +741,252 @@ mod tests {
             LlmProviderId::Custom,
             Some(&format!("{custom_base}/v1/chat/completions")),
             "",
+            &CustomAdvanced::default(),
         )
         .await
         .expect("custom /chat/completions must normalize to /models");
         assert!(ok_custom.contains("200 OK"), "{ok_custom}");
         assert!(custom_srv.await.unwrap().starts_with("GET /v1/models "));
+    }
+
+    use crate::config::settings::{CustomHeader, CustomKeyHeader};
+
+    /// Advanced settings with every option changed.
+    fn full_advanced() -> CustomAdvanced {
+        CustomAdvanced {
+            user_agent: "my-app/1.0".to_string(),
+            key_header: CustomKeyHeader::Header,
+            key_header_name: "Key-Name".to_string(),
+            extra_headers: vec![CustomHeader {
+                name: "X-Name".to_string(),
+                value: "value".to_string(),
+            }],
+            extra_body: r#"{"top_k": 5, "temperature": 0.9}"#.to_string(),
+            timeout_secs: Some(30),
+        }
+    }
+
+    /// Builds the chat request of one route, without sending it.
+    fn built_chat_request(
+        provider: LlmProviderId,
+        key: Option<&str>,
+        advanced: &CustomAdvanced,
+    ) -> (reqwest::Request, Value) {
+        let client = reqwest::Client::new();
+        let custom = custom_request::for_provider(provider, advanced).unwrap();
+        let url = endpoint_for_provider(provider, Some("https://llm.internal/v1"), "m");
+        let request = openai_chat_request(
+            &client,
+            provider,
+            url,
+            "m",
+            key,
+            custom.as_ref(),
+            &sample_request(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let body: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        (request, body)
+    }
+
+    #[test]
+    fn custom_chat_request_has_the_advanced_settings() {
+        let (request, body) =
+            built_chat_request(LlmProviderId::Custom, Some("key-123"), &full_advanced());
+        assert_eq!(
+            request.url().as_str(),
+            "https://llm.internal/v1/chat/completions"
+        );
+        assert_eq!(request.headers()["key-name"], "key-123");
+        assert_eq!(request.headers()["x-name"], "value");
+        assert_eq!(request.headers()["user-agent"], "my-app/1.0");
+        assert!(request.headers().get("authorization").is_none());
+        assert_eq!(request.headers()["content-type"], "application/json");
+        assert_eq!(body["top_k"], 5);
+        assert_eq!(body["temperature"], 0.9);
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][1]["content"], "Explain sharding");
+
+        // The default settings give the request of before: the key as a Bearer token.
+        let (plain, plain_body) = built_chat_request(
+            LlmProviderId::Custom,
+            Some("key-123"),
+            &CustomAdvanced::default(),
+        );
+        assert_eq!(plain.headers()["authorization"], "Bearer key-123");
+        assert!(
+            plain.headers().get("user-agent").is_none(),
+            "no tool name is sent by default"
+        );
+        assert_eq!(plain_body["temperature"], 0.25);
+        assert!(plain_body.get("top_k").is_none());
+    }
+
+    #[test]
+    fn other_providers_send_the_same_chat_request_with_any_advanced_settings() {
+        for provider in [
+            LlmProviderId::Groq,
+            LlmProviderId::Openrouter,
+            LlmProviderId::Openai,
+            LlmProviderId::Ollama,
+        ] {
+            let (with, with_body) = built_chat_request(provider, Some("key-123"), &full_advanced());
+            let (without, without_body) =
+                built_chat_request(provider, Some("key-123"), &CustomAdvanced::default());
+            assert_eq!(with.headers(), without.headers(), "{provider:?}");
+            assert_eq!(with_body, without_body, "{provider:?}");
+            assert_eq!(with.headers()["authorization"], "Bearer key-123");
+            assert!(with.headers().get("x-name").is_none());
+            assert!(with.headers().get("user-agent").is_none());
+            assert!(with_body.get("top_k").is_none());
+            assert_eq!(with.timeout(), None);
+        }
+    }
+
+    #[test]
+    fn custom_key_check_request_has_the_advanced_settings() {
+        let client = reqwest::Client::new();
+        let (request, wait) = custom_key_check_request(
+            &client,
+            Some("https://llm.internal/v1/"),
+            "key-123",
+            &full_advanced(),
+        )
+        .unwrap();
+        let request = request.build().unwrap();
+        assert_eq!(request.url().as_str(), "https://llm.internal/v1/models");
+        assert_eq!(request.headers()["key-name"], "key-123");
+        assert_eq!(request.headers()["x-name"], "value");
+        assert_eq!(request.headers()["user-agent"], "my-app/1.0");
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(30)));
+        assert_eq!(wait, Some(Duration::from_secs(30)));
+        assert!(request.body().is_none(), "the extra body is for chat only");
+
+        // Without a response wait the shared client's timeout stays.
+        let (default_request, _) = custom_key_check_request(
+            &client,
+            Some("https://llm.internal/v1"),
+            "",
+            &CustomAdvanced::default(),
+        )
+        .unwrap();
+        let default_request = default_request.build().unwrap();
+        assert_eq!(default_request.timeout(), None);
+        assert!(default_request.headers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_advanced_settings_stop_custom_requests_before_sending() {
+        let invalid = CustomAdvanced {
+            extra_body: r#"{"model": "other"}"#.to_string(),
+            ..Default::default()
+        };
+        let err = stream_provider_response(
+            &reqwest::Client::new(),
+            LlmProviderId::Custom,
+            "m",
+            Some("http://127.0.0.1:9/v1"),
+            Some("custom-key"),
+            &invalid,
+            &sample_request(),
+            |_| panic!("no text expected"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cannot set `model`"), "{err}");
+        let err = verify_provider_api_key(
+            &reqwest::Client::new(),
+            LlmProviderId::Custom,
+            Some("http://127.0.0.1:9/v1"),
+            "custom-key",
+            &CustomAdvanced {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("5 to 600"), "{err}");
+    }
+
+    /// Serves one SSE answer on a local port and returns its base URL and the raw request.
+    async fn serve_and_capture(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            String::from_utf8_lossy(&request).to_string()
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn custom_chat_sends_the_advanced_settings_with_a_response_wait() {
+        let (base, captured) = serve_and_capture(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let mut text = String::new();
+        stream_provider_response(
+            &reqwest::Client::new(),
+            LlmProviderId::Custom,
+            "test-model",
+            Some(&base),
+            Some("key-123"),
+            &full_advanced(),
+            &sample_request(),
+            |chunk| text.push_str(chunk),
+        )
+        .await
+        .expect("the answer starts within the wait");
+        assert_eq!(text, "OK");
+        let request = captured.await.unwrap();
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.starts_with("post /v1/chat/completions "), "{request}");
+        assert!(lower.contains("\r\nkey-name: key-123\r\n"), "{request}");
+        assert!(lower.contains("\r\nx-name: value\r\n"), "{request}");
+        assert!(
+            lower.contains("\r\nuser-agent: my-app/1.0\r\n"),
+            "{request}"
+        );
+        assert_eq!(lower.matches("\r\nuser-agent:").count(), 1, "{request}");
+        assert!(!lower.contains("authorization"), "{request}");
+        assert!(request.contains("\"top_k\":5"), "{request}");
     }
 }
