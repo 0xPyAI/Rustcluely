@@ -71,7 +71,7 @@
               </div>
               {#if openInfoKey === 'evasion'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Uses per-launch neutral window titles, hidden helper windows, clean event-loop helper styles, capture exclusion, a fresh renamed release copy with scrubbed version details and random trailing bytes, and a neutral WebView2 profile path. Restart Rustcluely after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks and process memory inspection can still detect or block it.
+                  Uses per-launch neutral window titles, a hidden hotkey helper, clean event-loop helper styles, capture exclusion, a fresh renamed release copy with scrubbed brand and version details plus random trailing bytes, a neutral WebView2 profile path, and neutral single-instance kernel objects. Restart Rustcluely after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks, process memory inspection and UI Automation clients can still detect or read it.
                 </p>
               {/if}
             </div>

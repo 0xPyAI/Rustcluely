@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
-    WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_GETOBJECT, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const SUBCLASS_ID: usize = 0x0C10_E11A;
@@ -89,6 +89,11 @@ static NON_ACTIVATING_LOCK: AtomicBool = AtomicBool::new(true);
 static CURSOR_LOCK: AtomicBool = AtomicBool::new(true);
 static FOCUS_UNLOCKED: AtomicBool = AtomicBool::new(false);
 static EVASION_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// True while Stealth Evasion wants accessibility providers blocked.
+pub(crate) fn evasion_is_enabled() -> bool {
+    EVASION_ENABLED.load(Ordering::Acquire)
+}
 static AFFINITY_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -550,6 +555,11 @@ unsafe extern "system" fn overlay_subclass_proc(
                 return LRESULT(MA_NOACTIVATE as isize);
             }
         }
+        WM_GETOBJECT => {
+            if EVASION_ENABLED.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+        }
         WM_SETCURSOR => {
             if CURSOR_LOCK.load(Ordering::Acquire) && hwnd_blocks_activation(hwnd) {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
@@ -591,6 +601,7 @@ fn to_win32_hwnd(window: &WebviewWindow) -> Result<HWND, String> {
 }
 
 fn ensure_subclass_installed(hwnd: HWND) {
+    evasion::harden_accessibility_tree(hwnd);
     let key = hwnd.0 as usize;
     let Ok(mut set) = subclass_registry().lock() else {
         return;

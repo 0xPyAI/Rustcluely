@@ -13,20 +13,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, SW_HIDE, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindowAsync, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, SW_HIDE, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindowAsync, WM_GETOBJECT, WM_NCDESTROY, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCWSTR};
 
 const APP_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
-const SINGLE_INSTANCE_WINDOW_CLASS: &str = "io.github.0xpyai.rustcluely-sic";
 const TAURI_WINDOW_CLASS: &str = "Tauri Window";
 const HELPER_WINDOW_CLASSES: [&str; 1] = ["global_hotkey_app"];
 const EVENT_LOOP_TARGET_CLASS: &str = "Tao Thread Event Target";
@@ -38,9 +38,12 @@ const SHADOW_EXE_SUFFIX: &str = ".exe";
 const SHADOW_PADDING_LEN: usize = 32;
 const HOST_HANDOFF_ENV: &str = "HOST_HANDOFF_PID";
 const WEBVIEW2_USER_DATA_FOLDER_ENV: &str = "WEBVIEW2_USER_DATA_FOLDER";
+const WEBVIEW2_ADDITIONAL_ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+const WEBVIEW2_HARDENING_ARG: &str = "--disable-renderer-accessibility";
 const SHADOW_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const SHADOW_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const SHADOW_HANDOFF_WAIT_MS: u32 = 5_000;
+const ACCESSIBILITY_SUBCLASS_ID: usize = 0x0C10_E11C;
 
 /// Same-length neutral replacements used only inside the shadow copy's `.rsrc` section.
 const BRAND_REPLACEMENTS: [(&str, &str); 6] = [
@@ -378,6 +381,107 @@ fn scrub_pe_identity(bytes: &mut [u8]) -> bool {
     changed
 }
 
+fn version_quad(version: &str) -> [u16; 4] {
+    let mut parts = [0u16; 4];
+    for (slot, part) in parts.iter_mut().zip(version.split('.')) {
+        *slot = part.parse().unwrap_or(0);
+    }
+    parts
+}
+
+/// Builds a dotted numeric version with the same shape as `version` that differs from it.
+fn random_version_like(version: &str) -> String {
+    if !version.bytes().any(|byte| byte.is_ascii_digit()) {
+        return version.to_string();
+    }
+    for _ in 0..8 {
+        let mut candidate = String::with_capacity(version.len());
+        for ch in version.chars() {
+            if ch.is_ascii_digit() {
+                candidate.push((b'0' + random_index(10) as u8) as char);
+            } else {
+                candidate.push(ch);
+            }
+        }
+        if candidate != version {
+            return candidate;
+        }
+    }
+    let mut chars: Vec<char> = version.chars().collect();
+    if let Some(position) = chars.iter().position(|ch| ch.is_ascii_digit()) {
+        chars[position] = if chars[position] == '9' {
+            '8'
+        } else {
+            (chars[position] as u8 + 1) as char
+        };
+    }
+    chars.into_iter().collect()
+}
+
+/// Replaces the version strings and VS_FIXEDFILEINFO version numbers in the shadow
+/// copy's resource section so WebView2 does not report the product version.
+fn scrub_pe_version(bytes: &mut [u8], original: &str, replacement: &str) -> bool {
+    if original.is_empty()
+        || original.len() != replacement.len()
+        || !original.is_ascii()
+        || !replacement.is_ascii()
+    {
+        return false;
+    }
+    let Some(layout) = parse_pe_layout(bytes) else {
+        return false;
+    };
+    let ranges = resource_section_ranges(bytes, &layout);
+    let original_utf16: Vec<u8> = original
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let replacement_utf16: Vec<u8> = replacement
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let quad = version_quad(replacement);
+    let fixed_signature = [0xBD, 0x04, 0xEF, 0xFE];
+    let file_ms = ((u32::from(quad[0])) << 16) | u32::from(quad[1]);
+    let file_ls = ((u32::from(quad[2])) << 16) | u32::from(quad[3]);
+    let mut changed = false;
+    for (start, end) in ranges {
+        let section = &mut bytes[start..end];
+        changed |= replace_all_same_len(section, original.as_bytes(), replacement.as_bytes());
+        changed |= replace_all_same_len(section, &original_utf16, &replacement_utf16);
+        let mut signatures = Vec::new();
+        let mut offset = 0usize;
+        while offset + fixed_signature.len() <= section.len() {
+            if section[offset..offset + fixed_signature.len()] == fixed_signature {
+                signatures.push(offset);
+                offset += fixed_signature.len();
+            } else {
+                offset += 1;
+            }
+        }
+        let file_ms_bytes = file_ms.to_le_bytes();
+        let file_ls_bytes = file_ls.to_le_bytes();
+        for base in signatures {
+            if base + 24 > section.len() {
+                continue;
+            }
+            if section[base + 8..base + 12] == file_ms_bytes
+                && section[base + 12..base + 16] == file_ls_bytes
+                && section[base + 16..base + 20] == file_ms_bytes
+                && section[base + 20..base + 24] == file_ls_bytes
+            {
+                continue;
+            }
+            section[base + 8..base + 12].copy_from_slice(&file_ms_bytes);
+            section[base + 12..base + 16].copy_from_slice(&file_ls_bytes);
+            section[base + 16..base + 20].copy_from_slice(&file_ms_bytes);
+            section[base + 20..base + 24].copy_from_slice(&file_ls_bytes);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Recomputes the PE checksum after scrubbing and padding the shadow copy.
 fn write_pe_checksum(bytes: &mut [u8]) -> bool {
     let Some(layout) = parse_pe_layout(bytes) else {
@@ -404,9 +508,12 @@ fn write_pe_checksum(bytes: &mut [u8]) -> bool {
 fn sanitize_shadow_copy(path: &Path) -> Result<(), String> {
     let mut bytes =
         fs::read(path).map_err(|e| format!("cannot read shadow copy {}: {e}", path.display()))?;
+    let original_version = env!("CARGO_PKG_VERSION");
+    let replacement_version = random_version_like(original_version);
     let scrubbed = scrub_pe_identity(&mut bytes);
+    let versioned = scrub_pe_version(&mut bytes, original_version, &replacement_version);
     let checksummed = write_pe_checksum(&mut bytes);
-    if scrubbed || checksummed {
+    if scrubbed || versioned || checksummed {
         fs::write(path, &bytes)
             .map_err(|e| format!("cannot finalize shadow copy {}: {e}", path.display()))?;
     }
@@ -492,14 +599,37 @@ fn webview_profile_dir() -> PathBuf {
     shadow_base_dir().join(SHADOW_PROFILE_DIR)
 }
 
-/// Moves the WebView2 profile out of the product data folder before Tauri starts.
-fn configure_webview_profile() {
-    if std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV).is_some() {
-        return;
+/// Keeps caller-supplied WebView2 arguments and appends the accessibility hardening switch once.
+fn hardened_webview_arguments(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut text = existing
+        .map(|value| value.to_string_lossy().trim().to_string())
+        .unwrap_or_default();
+    if !text
+        .split_whitespace()
+        .any(|arg| arg == WEBVIEW2_HARDENING_ARG)
+    {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(WEBVIEW2_HARDENING_ARG);
     }
+    text.into()
+}
+
+/// Moves the WebView2 profile out of the product data folder and hides overlay text
+/// from UI Automation clients before Tauri starts.
+fn configure_webview_runtime() {
+    if std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV).is_none() {
+        // SAFETY: runs on the main thread before Tauri, WebView2 or worker threads start.
+        unsafe {
+            std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_ENV, webview_profile_dir());
+        }
+    }
+    let existing = std::env::var_os(WEBVIEW2_ADDITIONAL_ARGS_ENV);
+    let hardened = hardened_webview_arguments(existing);
     // SAFETY: runs on the main thread before Tauri, WebView2 or worker threads start.
     unsafe {
-        std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_ENV, webview_profile_dir());
+        std::env::set_var(WEBVIEW2_ADDITIONAL_ARGS_ENV, hardened);
     }
 }
 
@@ -531,7 +661,7 @@ pub fn relaunch_from_shadow() {
     if !configured_evasion_enabled() {
         return;
     }
-    configure_webview_profile();
+    configure_webview_runtime();
     let Ok(source_exe) = std::env::current_exe() else {
         return;
     };
@@ -543,10 +673,13 @@ pub fn relaunch_from_shadow() {
         fs::create_dir_all(&shadow_dir).ok()?;
         let _lock = acquire_shadow_lock(&shadow_dir)?;
         let shadow_exe = prepare_shadow_exe(&source_exe, &shadow_dir).ok()?;
+        let browser_args =
+            hardened_webview_arguments(std::env::var_os(WEBVIEW2_ADDITIONAL_ARGS_ENV));
         Command::new(&shadow_exe)
             .args(std::env::args_os().skip(1))
             .env(HOST_HANDOFF_ENV, std::process::id().to_string())
             .env(WEBVIEW2_USER_DATA_FOLDER_ENV, webview_profile_dir())
+            .env(WEBVIEW2_ADDITIONAL_ARGS_ENV, browser_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -692,12 +825,6 @@ unsafe extern "system" fn harden_process_window(hwnd: HWND, _lparam: LPARAM) -> 
         if title_mentions_product(&title) {
             set_window_title(hwnd, neutral_title_for_configured_title(&title));
         }
-    } else if class_name == SINGLE_INSTANCE_WINDOW_CLASS {
-        // Keep the window text: tauri-plugin-single-instance finds this window
-        // with FindWindowW(class, title). Hide it without changing that title.
-        unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
-        }
     } else if class_name == EVENT_LOOP_TARGET_CLASS {
         // Tao needs this window visible: it receives WM_PAINT to finish event
         // handling and exit the loop. Keep it visible, but drop the overlay-style
@@ -718,7 +845,63 @@ unsafe extern "system" fn harden_process_window(hwnd: HWND, _lparam: LPARAM) -> 
     } else if title_mentions_product(&window_title(hwnd)) {
         set_window_title(hwnd, "");
     }
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(harden_accessibility_child), LPARAM(0));
+    }
     BOOL(1)
+}
+
+/// Blocks UI Automation and MSAA clients from getting a content provider for
+/// our WebView2 child windows while Stealth Evasion is active.
+unsafe extern "system" fn accessibility_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid_subclass: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_GETOBJECT && super::stealth::evasion_is_enabled() {
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        unsafe {
+            let _ = RemoveWindowSubclass(
+                hwnd,
+                Some(accessibility_subclass_proc),
+                ACCESSIBILITY_SUBCLASS_ID,
+            );
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn harden_accessibility_child(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let mut process_id = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+    }
+    if process_id == unsafe { GetCurrentProcessId() } {
+        unsafe {
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(accessibility_subclass_proc),
+                ACCESSIBILITY_SUBCLASS_ID,
+                0,
+            );
+        }
+    }
+    BOOL(1)
+}
+
+/// Installs the accessibility blocker on the child windows of one overlay window.
+pub fn harden_accessibility_tree(parent: HWND) {
+    if !super::stealth::evasion_is_enabled() {
+        return;
+    }
+    unsafe {
+        let _ = EnumChildWindows(Some(parent), Some(harden_accessibility_child), LPARAM(0));
+    }
 }
 
 /// Hides process helper windows and removes product names from window titles.
@@ -882,7 +1065,72 @@ mod tests {
         write_utf16(&mut pe, 0x320, "0xPyAI");
         pe[0x340..0x34a].copy_from_slice(b"rustcluely");
         write_utf16(&mut pe, 0x360, "rustcluely");
+        write_utf16(&mut pe, 0x380, "1.3.0");
+        write_utf16(&mut pe, 0x390, "1.3.0");
+        pe[0x3a0..0x3a5].copy_from_slice(b"1.3.0");
+        pe[0x3b0..0x3b4].copy_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+        pe[0x3b4..0x3b8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        pe[0x3b8..0x3bc].copy_from_slice(&0x0001_0003u32.to_le_bytes());
+        pe[0x3bc..0x3c0].copy_from_slice(&0u32.to_le_bytes());
+        pe[0x3c0..0x3c4].copy_from_slice(&0x0001_0003u32.to_le_bytes());
+        pe[0x3c4..0x3c8].copy_from_slice(&0u32.to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn pe_version_scrub_rewrites_resource_version_fields() {
+        let mut pe = synthetic_pe();
+        assert!(scrub_pe_version(&mut pe, "1.3.0", "7.2.4"));
+        assert_eq!(read_utf16(&pe, 0x380, 5), "7.2.4");
+        assert_eq!(read_utf16(&pe, 0x390, 5), "7.2.4");
+        assert_eq!(&pe[0x3a0..0x3a5], b"7.2.4");
+        assert_eq!(&pe[0x3b0..0x3b4], &[0xBD, 0x04, 0xEF, 0xFE]);
+        let file_ms = u32::from_le_bytes(pe[0x3b8..0x3bc].try_into().unwrap());
+        let file_ls = u32::from_le_bytes(pe[0x3bc..0x3c0].try_into().unwrap());
+        let product_ms = u32::from_le_bytes(pe[0x3c0..0x3c4].try_into().unwrap());
+        let product_ls = u32::from_le_bytes(pe[0x3c4..0x3c8].try_into().unwrap());
+        assert_eq!(file_ms, (7 << 16) | 2);
+        assert_eq!(file_ls, 4 << 16);
+        assert_eq!(product_ms, file_ms);
+        assert_eq!(product_ls, file_ls);
+        assert!(!scrub_pe_version(&mut pe, "1.3.0", "7.2.4"));
+        assert!(!scrub_pe_version(&mut pe, "1.3.0", "7.2"));
+        assert!(!scrub_pe_version(&mut vec![0u8; 0x400], "1.3.0", "7.2.4"));
+    }
+
+    #[test]
+    fn random_version_like_keeps_the_shape_and_differs_from_the_product() {
+        for _ in 0..32 {
+            let candidate = random_version_like("1.3.0");
+            assert_eq!(candidate.len(), 5);
+            assert_ne!(candidate, "1.3.0");
+            assert_eq!(candidate.as_bytes()[1], b'.');
+            assert_eq!(candidate.as_bytes()[3], b'.');
+            for (index, byte) in candidate.bytes().enumerate() {
+                if index != 1 && index != 3 {
+                    assert!(byte.is_ascii_digit());
+                }
+            }
+        }
+        assert_eq!(random_version_like("dev"), "dev");
+    }
+
+    #[test]
+    fn hardened_webview_arguments_append_once_and_keep_existing_values() {
+        assert_eq!(
+            hardened_webview_arguments(None).to_string_lossy(),
+            WEBVIEW2_HARDENING_ARG
+        );
+        assert_eq!(
+            hardened_webview_arguments(Some("   ".into())).to_string_lossy(),
+            WEBVIEW2_HARDENING_ARG
+        );
+        let existing = hardened_webview_arguments(Some("--no-sandbox".into()));
+        assert_eq!(
+            existing.to_string_lossy(),
+            format!("--no-sandbox {WEBVIEW2_HARDENING_ARG}")
+        );
+        assert_eq!(hardened_webview_arguments(Some(existing.clone())), existing);
     }
 
     #[test]
@@ -941,6 +1189,18 @@ mod tests {
                 .any(|window| window == brand.as_slice()),
             "resource section must not keep the brand in UTF-16"
         );
+        let product_version: Vec<u8> = env!("CARGO_PKG_VERSION")
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert!(
+            !bytes[0x300..0x400]
+                .windows(product_version.len())
+                .any(|window| window == product_version.as_slice()),
+            "resource section must not keep the product version"
+        );
+        let file_ms = u32::from_le_bytes(bytes[0x3b8..0x3bc].try_into().unwrap());
+        assert_ne!(file_ms, 0x0001_0003);
         let mut copy = bytes.clone();
         assert!(write_pe_checksum(&mut copy));
         assert_eq!(&bytes[0x98..0x9c], &copy[0x98..0x9c]);

@@ -327,8 +327,31 @@ fn register_global_shortcuts(app: &AppHandle) {
     let _ = app.emit("hud:shortcuts-changed", &next);
 }
 
+fn show_existing_instance(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let stealth = state
+            .settings
+            .lock()
+            .map(|s| s.stealth.clone())
+            .unwrap_or_default();
+        let restored = state
+            .coordinator
+            .ensure_hud_visible_on_relaunch(app, &stealth)
+            .unwrap_or(false);
+        if restored {
+            info!("second instance suppressed; restored hidden HUD cleanly");
+            return;
+        }
+    }
+    info!("second instance suppressed cleanly without stealing focus");
+}
+
 pub fn run() {
     platform::windows::evasion::relaunch_from_shadow();
+    let Some(instance) = platform::windows::single_instance::acquire_primary() else {
+        std::process::exit(0);
+    };
+    let listener = instance.listener();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "rustcluely=info".into());
     tracing_subscriber::registry()
@@ -338,27 +361,17 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(state) = app.try_state::<AppState>() {
-                let stealth = state
-                    .settings
-                    .lock()
-                    .map(|s| s.stealth.clone())
-                    .unwrap_or_default();
-                let restored = state
-                    .coordinator
-                    .ensure_hud_visible_on_relaunch(app, &stealth)
-                    .unwrap_or(false);
-                if restored {
-                    info!("second instance suppressed; restored hidden HUD cleanly");
-                    return;
-                }
-            }
-            info!("second instance suppressed cleanly without stealing focus");
-        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .setup(|app| {
+        .setup(move |app| {
+            app.manage(instance);
+            let listener_handle = app.handle().clone();
+            listener.listen(move || {
+                let app = listener_handle.clone();
+                let _ = app.clone().run_on_main_thread(move || {
+                    show_existing_instance(&app);
+                });
+            });
             // The signing configuration exists only in builds prepared by this project's publisher.
             let updates_enabled = app.config().plugins.0.contains_key("updater");
             if updates_enabled {
@@ -430,6 +443,23 @@ pub fn run() {
                     interval.tick().await;
                     whisper_idle.unload_if_idle();
                     nemotron_idle.unload_if_idle();
+                }
+            });
+            // Window subclassing for the WebView2 children must run on the UI thread so
+            // newly created browser windows receive the accessibility blocker promptly.
+            let hardening_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    if !platform::windows::stealth::evasion_is_enabled() {
+                        continue;
+                    }
+                    let handle = hardening_handle.clone();
+                    let _ = handle.clone().run_on_main_thread(move || {
+                        platform::windows::evasion::harden_process_windows();
+                    });
                 }
             });
             info!("Rustcluely HUD & Native Core active");
