@@ -41,9 +41,9 @@ The filter is on by default. Change it in **Preferences → Stealth & Keys**. So
 
 **Stealth Evasion** is on by default in **Preferences → Stealth & Keys**. In a release build, Rustcluely starts from a renamed copy at `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe`. The copy has 32 random bytes after the original executable and the runtime DLLs beside it. The original process exits after the copy starts. When the source executable changes, Rustcluely builds a new copy and removes old copies.
 
-While Stealth Evasion is on, Rustcluely hides its helper windows, uses neutral window titles (`Notes`, `Screen Capture`, `Preferences`, `Setup`), prefers the monitor-only display affinity (`WDA_MONITOR`) and keeps non-activating clicks without the `WS_EX_NOACTIVATE` style. Turn it off to restore the configured titles and styles immediately. A restart applies the launch-path change.
+While Stealth Evasion is on, Rustcluely hides its single-instance and global-hotkey helper windows, removes overlay styles from the Tao event-loop helper window, uses neutral window titles (`Notes`, `Screen Capture`, `Preferences`, `Setup`), prefers the monitor-only display affinity (`WDA_MONITOR`) and keeps non-activating clicks without the `WS_EX_NOACTIVATE` style. Turn it off to restore the configured titles and styles immediately. A restart applies the launch-path change.
 
-Stealth Evasion lowers common local detection signals. It does not make Rustcluely undetectable. Kernel drivers, process-tree and memory inspection, screen photography, remote proctoring services, PE metadata and file scans can still find or block it. Appending bytes also makes an optional Authenticode signature invalid on the shadow copy. Security products can also flag a program that copies its own executable.
+Stealth Evasion lowers common local detection signals. It does not make Rustcluely undetectable. Kernel drivers, process-tree and memory inspection, screen photography, remote proctoring services, PE metadata, helper window class names (such as the Tao event-loop window) and file scans can still find or block it. Appending bytes also makes an optional Authenticode signature invalid on the shadow copy. Security products can also flag a program that copies its own executable.
 
 ## Offline captions
 

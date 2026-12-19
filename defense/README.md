@@ -65,7 +65,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\defense\Test-CaptureGu
 
 - `Test-CaptureGuard.ps1` passed 9 of 9 checks.
 - Before Stealth Evasion, a scan against the packaged `Rustcluely_1.3.0` portable app found its `Rustcluely` window with `WDA_EXCLUDEFROMCAPTURE` and score 120. Watch mode with `-Kill -Yes` stopped the packaged app within one cycle.
-- With Stealth Evasion enabled (the default, also when `settings.json` has no `evasionMode`), the portable app exited the launcher and ran from `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe`. The scan found one visible window named `Notes` with `WDA_MONITOR` (1) and score 25, below the default threshold. No known name or hash matched. Other app windows were hidden. Watch mode with `-Kill -Yes` kept the app running for 6 seconds.
+- With Stealth Evasion enabled (the default, also when `settings.json` has no `evasionMode`), the portable app exited the launcher and ran from `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe`. The scan found one visible window named `Notes` with `WDA_MONITOR` (1) and score 25, below the default threshold. No known name or hash matched. The global-hotkey and single-instance helper windows were hidden. The Tao event-loop helper window stayed visible with score 0. Watch mode with `-Kill -Yes` kept the app running for 6 seconds. Quit closed the app in under 0.1 seconds.
 - With `evasionMode` set to false, the app ran from `release-artifacts\portable\rustcluely.exe` with title `Rustcluely`, `WDA_EXCLUDEFROMCAPTURE` (17) and score 80 (capture exclusion plus known process name).
 
 ## Limits

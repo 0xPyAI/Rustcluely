@@ -71,7 +71,7 @@
               </div>
               {#if openInfoKey === 'evasion'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Uses neutral window titles, hidden helper windows, monitor-only capture affinity and a renamed release copy with random trailing bytes. Restart Rustcluely after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks and process inspection can still detect or block it.
+                  Uses neutral window titles, hidden single-instance and hotkey helpers, clean event-loop helper styles, monitor-only capture affinity and a renamed release copy with random trailing bytes. Restart Rustcluely after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks and process inspection can still detect or block it.
                 </p>
               {/if}
             </div>

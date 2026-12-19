@@ -3,6 +3,11 @@ use crate::*;
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<AppState>) {
     let _ = state.pipeline.stop_listening();
+    // Fallback so an event-loop shutdown delay cannot leave the app running.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(0);
+    });
     app.exit(0);
 }
 

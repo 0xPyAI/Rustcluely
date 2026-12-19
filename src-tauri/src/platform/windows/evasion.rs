@@ -19,15 +19,17 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    SW_HIDE, SetWindowTextW, ShowWindowAsync,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, SW_HIDE, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindowAsync, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCWSTR};
 
 const APP_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
 const SINGLE_INSTANCE_WINDOW_CLASS: &str = "io.github.0xpyai.rustcluely-sic";
 const TAURI_WINDOW_CLASS: &str = "Tauri Window";
-const HELPER_WINDOW_CLASSES: [&str; 2] = ["Tao Thread Event Target", "global_hotkey_app"];
+const HELPER_WINDOW_CLASSES: [&str; 1] = ["global_hotkey_app"];
+const EVENT_LOOP_TARGET_CLASS: &str = "Tao Thread Event Target";
 const SHADOW_DIR_NAME: &str = "RuntimeHost";
 const SHADOW_STATE_FILE: &str = "state.json";
 const SHADOW_LOCK_FILE: &str = "launch.lock";
@@ -495,6 +497,18 @@ unsafe extern "system" fn harden_process_window(hwnd: HWND, _lparam: LPARAM) -> 
         unsafe {
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
         }
+    } else if class_name == EVENT_LOOP_TARGET_CLASS {
+        // Tao needs this window visible: it receives WM_PAINT to finish event
+        // handling and exit the loop. Keep it visible, but drop the overlay-style
+        // bits that window scanners score.
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let clean_style = ex_style & !((WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize);
+            if clean_style != ex_style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, clean_style);
+            }
+        }
+        set_window_title(hwnd, "");
     } else if HELPER_WINDOW_CLASSES.contains(&class_name.as_str()) {
         unsafe {
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
