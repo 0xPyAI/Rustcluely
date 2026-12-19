@@ -1,34 +1,63 @@
-// Masks product names in accessible attributes while Stealth Evasion is on.
-// Window titles are neutralized natively; this helper covers names that UI
-// Automation clients read from the web content (document title, alt text,
-// tooltips and aria labels). Visible page text is left unchanged.
+// Masks product names in web content while Stealth Evasion is on. Window titles
+// are neutralized natively; this helper covers names that UI Automation clients
+// read from the web content: the document title, alt text, tooltips, aria
+// labels and static UI text. It also marks the page as aria-hidden so Chromium
+// removes the web content from the accessibility tree. User content inside
+// [data-preserve-text] (answer markdown) and form fields is not rewritten.
 
 const hasProductName = /rustcluely|0xpyai/i;
 const productNamePattern = /rustcluely|0xpyai/gi;
 const neutralName = 'Assistant';
 const maskedAttributes = ['alt', 'title', 'aria-label', 'aria-description'] as const;
 type MaskedAttribute = (typeof maskedAttributes)[number];
+const skipTextSelector =
+  '[data-preserve-text], textarea, input, pre, code, script, style, [contenteditable], .katex';
 
-const originals = new WeakMap<Element, Map<MaskedAttribute, string>>();
+const attributeOriginals = new WeakMap<Element, Map<MaskedAttribute, string>>();
+const textOriginals = new WeakMap<Text, string>();
 let observer: MutationObserver | null = null;
+let hiddenRoots: { element: Element; previous: string | null }[] = [];
 
 function maskElement(element: Element): void {
   for (const attribute of maskedAttributes) {
     const value = element.getAttribute(attribute);
     if (!value || !hasProductName.test(value)) continue;
-    let saved = originals.get(element);
+    let saved = attributeOriginals.get(element);
     if (!saved) {
       saved = new Map();
-      originals.set(element, saved);
+      attributeOriginals.set(element, saved);
     }
     if (!saved.has(attribute)) saved.set(attribute, value);
     element.setAttribute(attribute, value.replace(productNamePattern, neutralName));
   }
 }
 
-export function maskProductAttributes(root: ParentNode): void {
+function maskTextNode(node: Text): void {
+  const value = node.nodeValue;
+  if (!value || !hasProductName.test(value)) return;
+  const parent = node.parentElement;
+  if (parent && parent.closest(skipTextSelector)) return;
+  if (!textOriginals.has(node)) textOriginals.set(node, value);
+  node.nodeValue = value.replace(productNamePattern, neutralName);
+}
+
+function maskNode(root: Node): void {
+  if (root instanceof Text) {
+    maskTextNode(root);
+    return;
+  }
+  if (!(root instanceof Element) && root.nodeType !== Node.DOCUMENT_NODE) return;
   if (root instanceof Element) maskElement(root);
-  for (const element of root.querySelectorAll('*')) maskElement(element);
+  const container = root as ParentNode;
+  for (const element of container.querySelectorAll('*')) maskElement(element);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    maskTextNode(current as Text);
+  }
+}
+
+export function maskProductAttributes(root: ParentNode): void {
+  maskNode(root as Node);
 }
 
 export function restoreProductAttributes(root: ParentNode): void {
@@ -36,32 +65,65 @@ export function restoreProductAttributes(root: ParentNode): void {
   if (root instanceof Element) elements.push(root);
   elements.push(...root.querySelectorAll('*'));
   for (const element of elements) {
-    const saved = originals.get(element);
+    const saved = attributeOriginals.get(element);
     if (!saved) continue;
     for (const [attribute, value] of saved) element.setAttribute(attribute, value);
-    originals.delete(element);
+    attributeOriginals.delete(element);
   }
+  const walker = document.createTreeWalker(root as Node, NodeFilter.SHOW_TEXT);
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    const text = current as Text;
+    const original = textOriginals.get(text);
+    if (original === undefined) continue;
+    text.nodeValue = original;
+    textOriginals.delete(text);
+  }
+}
+
+function setAriaHidden(enabled: boolean): void {
+  if (enabled) {
+    if (hiddenRoots.length > 0) return;
+    // Chromium keeps the accessibility tree when aria-hidden is only on html
+    // or body; the application mount node must carry it too.
+    for (const element of [
+      document.documentElement,
+      document.body,
+      document.getElementById('app'),
+    ]) {
+      if (!element) continue;
+      hiddenRoots.push({ element, previous: element.getAttribute('aria-hidden') });
+      element.setAttribute('aria-hidden', 'true');
+    }
+    return;
+  }
+  for (const { element, previous } of hiddenRoots) {
+    if (previous === null) element.removeAttribute('aria-hidden');
+    else element.setAttribute('aria-hidden', previous);
+  }
+  hiddenRoots = [];
 }
 
 export function setProductMask(enabled: boolean): void {
   if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
   if (enabled) {
-    maskProductAttributes(document);
+    setAriaHidden(true);
+    maskNode(document);
     if (!observer) {
       observer = new MutationObserver((mutations) => {
         for (const mutation of mutations) {
           if (mutation.type === 'attributes' && mutation.target instanceof Element) {
             maskElement(mutation.target);
+          } else if (mutation.type === 'characterData' && mutation.target instanceof Text) {
+            maskTextNode(mutation.target);
           } else if (mutation.type === 'childList') {
-            for (const node of mutation.addedNodes) {
-              if (node instanceof Element) maskProductAttributes(node);
-            }
+            for (const node of mutation.addedNodes) maskNode(node);
           }
         }
       });
       observer.observe(document.documentElement, {
         subtree: true,
         childList: true,
+        characterData: true,
         attributes: true,
         attributeFilter: [...maskedAttributes],
       });
@@ -70,5 +132,6 @@ export function setProductMask(enabled: boolean): void {
   }
   observer?.disconnect();
   observer = null;
+  setAriaHidden(false);
   restoreProductAttributes(document);
 }

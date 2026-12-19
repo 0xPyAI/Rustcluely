@@ -2,7 +2,7 @@
   import { defaultControls, type Controls } from '../lib/controls';
   import PauseControl from '../components/PauseControl.svelte';
   import ProjectByline from '../components/ProjectByline.svelte';
-  import logo from '../assets/rustcluely.svg';
+  import logo from '../assets/app-logo.svg';
   import AboutTab from '../components/settings/AboutTab.svelte';
   import LogsTab from '../components/settings/LogsTab.svelte';
   import ModelsTab from '../components/settings/ModelsTab.svelte';

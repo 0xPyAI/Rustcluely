@@ -342,7 +342,7 @@ describe('offline voice setup', () => {
     expect(target.textContent).toContain('560 ms chunks');
     expect(target.textContent).toContain('Whisper Large v3 Turbo');
     expect(target.textContent).not.toMatch(/fastest|instant/i);
-    click('Launch Rustcluely');
+    click('Launch Assistant');
     expect(count('download_whisper_model')).toBe(0);
     expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
       .toMatchObject({ sttEngine: 'deepgram', whisperLanguage: 'hi' });
@@ -358,7 +358,7 @@ describe('offline voice setup', () => {
     expect(target.textContent).not.toContain('Whisper Base');
     click('Select NVIDIA Nemotron 0.6B');
     click('Select Whisper Small');
-    click('Launch Rustcluely');
+    click('Launch Assistant');
     expect(count('download_whisper_model')).toBe(0);
     expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
       .toMatchObject({ sttEngine: 'local_whisper', whisperModel: 'small.q5_0', whisperLanguage: 'hi' });
@@ -386,7 +386,7 @@ describe('offline voice setup', () => {
     expect(target.querySelector('progress')).toBeNull();
     expect(button('Select NVIDIA Nemotron 0.6B').getAttribute('aria-pressed')).toBe('true');
     expect(target.querySelectorAll('button[aria-label^="Download "]')).toHaveLength(3);
-    click('Launch Rustcluely');
+    click('Launch Assistant');
     expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
       .toMatchObject({ sttEngine: 'local_whisper', whisperModel: nemotron, whisperLanguage: 'en' });
   });
@@ -395,7 +395,7 @@ describe('offline voice setup', () => {
     click('Select NVIDIA Nemotron 0.6B');
     click('Download NVIDIA Nemotron 0.6B');
     progress('downloading', 50);
-    click('Launch Rustcluely');
+    click('Launch Assistant');
     progress('cancelled', 0);
     expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
       .toMatchObject({ sttEngine: 'deepgram', whisperLanguage: 'hi' });
@@ -404,7 +404,7 @@ describe('offline voice setup', () => {
   it.each(['cancelled', 'error'])('retains the previous voice settings after a %s transfer', (status) => {
     click('Download NVIDIA Nemotron 0.6B');
     progress(status, 0);
-    click('Launch Rustcluely');
+    click('Launch Assistant');
     expect(tauri.calls.find((c) => c.cmd === 'complete_onboarding')?.args?.next)
       .toMatchObject({ sttEngine: 'deepgram', whisperLanguage: 'hi' });
   });

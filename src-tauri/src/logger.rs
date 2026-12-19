@@ -181,6 +181,30 @@ impl Visit for EventFieldVisitor {
     }
 }
 
+/// Targets recorded in the in-app log. Framework crates are skipped by name;
+/// this avoids a product-name literal that the shadow copy scrub would change
+/// while dependency names stay unchanged.
+fn is_app_target(target: &str) -> bool {
+    const SKIPPED: [&str; 15] = [
+        "tauri",
+        "tao",
+        "wry",
+        "tokio",
+        "hyper",
+        "reqwest",
+        "rustls",
+        "tungstenite",
+        "tracing",
+        "h2",
+        "http",
+        "windows",
+        "wasapi",
+        "whisper",
+        "sherpa",
+    ];
+    !SKIPPED.iter().any(|prefix| target.starts_with(prefix))
+}
+
 /// Captures `tracing` events directly into the in-app diagnostics logger.
 pub struct CaptureLogLayer;
 
@@ -188,7 +212,7 @@ impl<S: Subscriber> Layer<S> for CaptureLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
         let target = meta.target();
-        if !target.starts_with("rustcluely") {
+        if !is_app_target(target) {
             return;
         }
         let mut visitor = EventFieldVisitor {
@@ -211,6 +235,21 @@ impl<S: Subscriber> Layer<S> for CaptureLogLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_filter_keeps_app_targets_and_skips_framework_crates() {
+        assert!(is_app_target("rustcluely_lib"));
+        assert!(is_app_target("rustcluely_lib::pipeline::speech"));
+        assert!(!is_app_target("tauri::window"));
+        assert!(!is_app_target("tao::event_loop"));
+        assert!(!is_app_target("wry::webview"));
+        assert!(!is_app_target("tokio::runtime"));
+        assert!(!is_app_target("reqwest::async_impl"));
+        assert_eq!(
+            neutralize_brand("Rustcluely rustcluely_lib 0xPyAI"),
+            "HostApp HostApp_lib Vendor"
+        );
+    }
 
     #[test]
     fn ring_buffer_redacts_secrets_and_caps_entries() {

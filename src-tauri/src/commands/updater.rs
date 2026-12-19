@@ -3,6 +3,7 @@ use crate::*;
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<AppState>) {
     let _ = state.pipeline.stop_listening();
+    platform::windows::evasion::schedule_run_dir_cleanup();
     // Fallback so an event-loop shutdown delay cannot leave the app running.
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(2));

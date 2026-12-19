@@ -9,9 +9,11 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -44,6 +46,7 @@ const WEBVIEW2_HARDENING_ARG: &str = "--disable-renderer-accessibility";
 const SHADOW_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const SHADOW_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const SHADOW_HANDOFF_WAIT_MS: u32 = 5_000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ACCESSIBILITY_SUBCLASS_ID: usize = 0x0C10_E11C;
 
 /// Same-length neutral replacements used only inside the shadow copy's `.rsrc` section.
@@ -346,7 +349,7 @@ fn parse_pe_layout(bytes: &[u8]) -> Option<PeLayout> {
     })
 }
 
-fn resource_section_ranges(bytes: &[u8], layout: &PeLayout) -> Vec<(usize, usize)> {
+fn section_ranges(bytes: &[u8], layout: &PeLayout, prefixes: &[&[u8]]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     for index in 0..layout.section_count {
         let Some(header) = layout.section_table.checked_add(index * 40) else {
@@ -355,7 +358,7 @@ fn resource_section_ranges(bytes: &[u8], layout: &PeLayout) -> Vec<(usize, usize
         let Some(name_bytes) = bytes.get(header..header + 8) else {
             continue;
         };
-        if !name_bytes.starts_with(b".rsrc") {
+        if !prefixes.iter().any(|prefix| name_bytes.starts_with(prefix)) {
             continue;
         }
         let raw_size = read_u32_le(bytes, header + 16).map(|value| value as usize);
@@ -373,6 +376,17 @@ fn resource_section_ranges(bytes: &[u8], layout: &PeLayout) -> Vec<(usize, usize
         }
     }
     ranges
+}
+
+fn resource_section_ranges(bytes: &[u8], layout: &PeLayout) -> Vec<(usize, usize)> {
+    section_ranges(bytes, layout, &[b".rsrc"])
+}
+
+/// Sections whose string data can hold product names: resources, read-only
+/// data, data and the export name table. Executable code and unwind tables are
+/// left untouched.
+fn brand_section_ranges(bytes: &[u8], layout: &PeLayout) -> Vec<(usize, usize)> {
+    section_ranges(bytes, layout, &[b".rsrc", b".rdata", b".data", b".edata"])
 }
 
 fn replace_all_same_len(haystack: &mut [u8], needle: &[u8], replacement: &[u8]) -> bool {
@@ -393,12 +407,14 @@ fn replace_all_same_len(haystack: &mut [u8], needle: &[u8], replacement: &[u8]) 
     changed
 }
 
-/// Replaces product names in the shadow copy's version-resource strings.
+/// Replaces product names in the shadow copy's data and resource strings with
+/// same-length neutral words. Lengths stay equal, so Rust string descriptors
+/// and resource tables remain valid.
 fn scrub_pe_identity(bytes: &mut [u8]) -> bool {
     let Some(layout) = parse_pe_layout(bytes) else {
         return false;
     };
-    let ranges = resource_section_ranges(bytes, &layout);
+    let ranges = brand_section_ranges(bytes, &layout);
     let mut changed = false;
     for (start, end) in ranges {
         let section = &mut bytes[start..end];
@@ -740,6 +756,50 @@ pub fn launch_handoff() -> Option<crate::platform::windows::single_instance::Ins
         std::process::exit(0);
     }
     Some(guard)
+}
+
+/// Best-effort removal of the active per-launch run folder after this process
+/// exits. A hidden, detached `cmd.exe` waits two seconds, deletes the folder
+/// and retries once. Only folders named `run-<8 hex>` directly under the
+/// neutral local data folder are touched. A forced process kill can still
+/// leave the folder for the next launch to remove.
+static CLEANUP_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+pub fn schedule_run_dir_cleanup() {
+    if cfg!(debug_assertions) || CLEANUP_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(run_dir) = exe.parent() else {
+        return;
+    };
+    let Some(name) = run_dir.file_name().and_then(|value| value.to_str()) else {
+        return;
+    };
+    if !is_safe_run_dir_name(name) {
+        return;
+    }
+    let root = shadow_base_dir();
+    let root_norm = fs::canonicalize(&root).unwrap_or(root);
+    let run_norm = fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
+    if run_norm.parent() != Some(root_norm.as_path()) {
+        return;
+    }
+    let target = run_dir.to_string_lossy().replace('"', "");
+    let line = format!(
+        "/C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{target}\" & ping -n 2 127.0.0.1 >nul & if exist \"{target}\" rmdir /s /q \"{target}\""
+    );
+    // raw_arg keeps cmd.exe quotes intact; Rust's normal argument escaping uses
+    // backslash quotes that cmd.exe does not understand.
+    let _ = Command::new("cmd.exe")
+        .raw_arg(line)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 const NOTES_TITLES: [&str; 5] = ["Notes", "Scratchpad", "Memo", "Quick Note", "Drafts"];
@@ -1099,37 +1159,47 @@ mod tests {
     }
 
     fn synthetic_pe() -> Vec<u8> {
-        let mut pe = vec![0u8; 0x400];
+        let mut pe = vec![0u8; 0x500];
         pe[..2].copy_from_slice(b"MZ");
         pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        pe[0x46..0x48].copy_from_slice(&2u16.to_le_bytes());
+        pe[0x46..0x48].copy_from_slice(&3u16.to_le_bytes());
         pe[0x54..0x56].copy_from_slice(&0xf0u16.to_le_bytes());
         pe[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
         let sections = 0x58 + 0xf0;
-        pe[sections..sections + 8].copy_from_slice(b".rdata\0\0");
-        pe[sections + 16..sections + 20].copy_from_slice(&0x100u32.to_le_bytes());
-        pe[sections + 20..sections + 24].copy_from_slice(&0x200u32.to_le_bytes());
-        let resource = sections + 40;
-        pe[resource..resource + 8].copy_from_slice(b".rsrc\0\0\0");
-        pe[resource + 16..resource + 20].copy_from_slice(&0x100u32.to_le_bytes());
-        pe[resource + 20..resource + 24].copy_from_slice(&0x300u32.to_le_bytes());
-        // Text section keeps runtime strings; resource section holds version info.
+        for (index, (name, raw)) in [
+            (b".text\0\0\0".as_slice(), 0x200u32),
+            (b".rdata\0\0".as_slice(), 0x300u32),
+            (b".rsrc\0\0\0".as_slice(), 0x400u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let header = sections + index * 40;
+            pe[header..header + 8].copy_from_slice(name);
+            pe[header + 16..header + 20].copy_from_slice(&0x100u32.to_le_bytes());
+            pe[header + 20..header + 24].copy_from_slice(&raw.to_le_bytes());
+        }
+        // Executable code keeps runtime strings; data and resource sections hold
+        // product names and version info that the shadow copy scrub must rewrite.
         write_utf16(&mut pe, 0x200, "Rustcluely");
         pe[0x220..0x22a].copy_from_slice(b"Rustcluely");
         write_utf16(&mut pe, 0x300, "Rustcluely");
         write_utf16(&mut pe, 0x320, "0xPyAI");
         pe[0x340..0x34a].copy_from_slice(b"rustcluely");
         write_utf16(&mut pe, 0x360, "rustcluely");
-        write_utf16(&mut pe, 0x380, "1.3.0");
-        write_utf16(&mut pe, 0x390, "1.3.0");
-        pe[0x3a0..0x3a5].copy_from_slice(b"1.3.0");
-        pe[0x3b0..0x3b4].copy_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
-        pe[0x3b4..0x3b8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-        pe[0x3b8..0x3bc].copy_from_slice(&0x0001_0003u32.to_le_bytes());
-        pe[0x3bc..0x3c0].copy_from_slice(&0u32.to_le_bytes());
-        pe[0x3c0..0x3c4].copy_from_slice(&0x0001_0003u32.to_le_bytes());
-        pe[0x3c4..0x3c8].copy_from_slice(&0u32.to_le_bytes());
+        pe[0x380..0x38a].copy_from_slice(b"Rustcluely");
+        write_utf16(&mut pe, 0x400, "Rustcluely");
+        write_utf16(&mut pe, 0x420, "0xPyAI");
+        write_utf16(&mut pe, 0x440, "1.3.0");
+        write_utf16(&mut pe, 0x450, "1.3.0");
+        pe[0x460..0x465].copy_from_slice(b"1.3.0");
+        pe[0x470..0x474].copy_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+        pe[0x474..0x478].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        pe[0x478..0x47c].copy_from_slice(&0x0001_0003u32.to_le_bytes());
+        pe[0x47c..0x480].copy_from_slice(&0u32.to_le_bytes());
+        pe[0x480..0x484].copy_from_slice(&0x0001_0003u32.to_le_bytes());
+        pe[0x484..0x488].copy_from_slice(&0u32.to_le_bytes());
         pe
     }
 
@@ -1137,21 +1207,21 @@ mod tests {
     fn pe_version_scrub_rewrites_resource_version_fields() {
         let mut pe = synthetic_pe();
         assert!(scrub_pe_version(&mut pe, "1.3.0", "7.2.4"));
-        assert_eq!(read_utf16(&pe, 0x380, 5), "7.2.4");
-        assert_eq!(read_utf16(&pe, 0x390, 5), "7.2.4");
-        assert_eq!(&pe[0x3a0..0x3a5], b"7.2.4");
-        assert_eq!(&pe[0x3b0..0x3b4], &[0xBD, 0x04, 0xEF, 0xFE]);
-        let file_ms = u32::from_le_bytes(pe[0x3b8..0x3bc].try_into().unwrap());
-        let file_ls = u32::from_le_bytes(pe[0x3bc..0x3c0].try_into().unwrap());
-        let product_ms = u32::from_le_bytes(pe[0x3c0..0x3c4].try_into().unwrap());
-        let product_ls = u32::from_le_bytes(pe[0x3c4..0x3c8].try_into().unwrap());
+        assert_eq!(read_utf16(&pe, 0x440, 5), "7.2.4");
+        assert_eq!(read_utf16(&pe, 0x450, 5), "7.2.4");
+        assert_eq!(&pe[0x460..0x465], b"7.2.4");
+        assert_eq!(&pe[0x470..0x474], &[0xBD, 0x04, 0xEF, 0xFE]);
+        let file_ms = u32::from_le_bytes(pe[0x478..0x47c].try_into().unwrap());
+        let file_ls = u32::from_le_bytes(pe[0x47c..0x480].try_into().unwrap());
+        let product_ms = u32::from_le_bytes(pe[0x480..0x484].try_into().unwrap());
+        let product_ls = u32::from_le_bytes(pe[0x484..0x488].try_into().unwrap());
         assert_eq!(file_ms, (7 << 16) | 2);
         assert_eq!(file_ls, 4 << 16);
         assert_eq!(product_ms, file_ms);
         assert_eq!(product_ls, file_ls);
         assert!(!scrub_pe_version(&mut pe, "1.3.0", "7.2.4"));
         assert!(!scrub_pe_version(&mut pe, "1.3.0", "7.2"));
-        assert!(!scrub_pe_version(&mut vec![0u8; 0x400], "1.3.0", "7.2.4"));
+        assert!(!scrub_pe_version(&mut vec![0u8; 0x500], "1.3.0", "7.2.4"));
     }
 
     #[test]
@@ -1190,22 +1260,48 @@ mod tests {
     }
 
     #[test]
-    fn pe_scrub_rewrites_only_resource_brand_strings() {
+    fn pe_scrub_rewrites_data_and_resource_brand_strings_but_not_code() {
         let mut pe = synthetic_pe();
         assert!(scrub_pe_identity(&mut pe));
+        // Read-only data strings are scrubbed.
         assert_eq!(read_utf16(&pe, 0x300, 10), "UtilityApp");
         assert_eq!(read_utf16(&pe, 0x320, 6), "Vendor");
         assert_eq!(&pe[0x340..0x34a], b"utilityapp");
         assert_eq!(read_utf16(&pe, 0x360, 10), "utilityapp");
+        assert_eq!(&pe[0x380..0x38a], b"UtilityApp");
+        // Resource strings are scrubbed.
+        assert_eq!(read_utf16(&pe, 0x400, 10), "UtilityApp");
+        assert_eq!(read_utf16(&pe, 0x420, 6), "Vendor");
+        // Executable code strings stay unchanged.
         assert_eq!(read_utf16(&pe, 0x200, 10), "Rustcluely");
         assert_eq!(&pe[0x220..0x22a], b"Rustcluely");
         assert!(!scrub_pe_identity(&mut pe), "a second pass changes nothing");
 
-        let mut not_a_pe = vec![0u8; 0x400];
-        write_utf16(&mut not_a_pe, 0x300, "Rustcluely");
+        let mut not_a_pe = vec![0u8; 0x500];
+        write_utf16(&mut not_a_pe, 0x400, "Rustcluely");
         assert!(!scrub_pe_identity(&mut not_a_pe));
         assert!(!write_pe_checksum(&mut not_a_pe));
-        assert_eq!(read_utf16(&not_a_pe, 0x300, 10), "Rustcluely");
+        assert_eq!(read_utf16(&not_a_pe, 0x400, 10), "Rustcluely");
+    }
+
+    fn contains_brand(bytes: &[u8]) -> bool {
+        for brand in ["Rustcluely", "rustcluely", "0xPyAI"] {
+            let ascii = brand.as_bytes();
+            let utf16: Vec<u8> = brand
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            if bytes.windows(ascii.len()).any(|window| window == ascii) {
+                return true;
+            }
+            if bytes
+                .windows(utf16.len())
+                .any(|window| window == utf16.as_slice())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[test]
@@ -1230,32 +1326,34 @@ mod tests {
         let shadow_dir = root.join("RuntimeHost");
         fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("rustcluely.exe");
-        fs::write(&source, synthetic_pe()).unwrap();
+        let source_bytes = synthetic_pe();
+        assert!(contains_brand(&source_bytes[0x300..0x500]));
+        fs::write(&source, &source_bytes).unwrap();
 
         let shadow = prepare_shadow_exe(&source, &shadow_dir).unwrap();
         let bytes = fs::read(&shadow).unwrap();
-        assert_eq!(bytes.len(), synthetic_pe().len() + SHADOW_PADDING_LEN);
-        let brand: Vec<u8> = "Rustcluely"
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
+        assert_eq!(bytes.len(), source_bytes.len() + SHADOW_PADDING_LEN);
         assert!(
-            !bytes[0x300..0x400]
-                .windows(brand.len())
-                .any(|window| window == brand.as_slice()),
-            "resource section must not keep the brand in UTF-16"
+            !contains_brand(&bytes[0x300..0x500]),
+            "data and resource sections must not keep a brand in ASCII or UTF-16"
+        );
+        // Code strings at 0x200 stay, so this only checks the scrubbed sections.
+        assert!(
+            bytes[0x200..0x240]
+                .windows(10)
+                .any(|window| window == b"Rustcluely")
         );
         let product_version: Vec<u8> = env!("CARGO_PKG_VERSION")
             .encode_utf16()
             .flat_map(|unit| unit.to_le_bytes())
             .collect();
         assert!(
-            !bytes[0x300..0x400]
+            !bytes[0x400..0x500]
                 .windows(product_version.len())
                 .any(|window| window == product_version.as_slice()),
             "resource section must not keep the product version"
         );
-        let file_ms = u32::from_le_bytes(bytes[0x3b8..0x3bc].try_into().unwrap());
+        let file_ms = u32::from_le_bytes(bytes[0x478..0x47c].try_into().unwrap());
         assert_ne!(file_ms, 0x0001_0003);
         let mut copy = bytes.clone();
         assert!(write_pe_checksum(&mut copy));

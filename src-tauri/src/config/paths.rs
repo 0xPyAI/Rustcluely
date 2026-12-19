@@ -13,10 +13,27 @@ use std::path::{Path, PathBuf};
 pub const DATA_DIR_NAME: &str = "RuntimeHost";
 /// Log file name under `<local data>\logs`.
 pub const LOG_FILE_NAME: &str = "host.log";
-/// Folder that held settings, chats, profile and custom skills before this version.
-pub const LEGACY_ROAMING_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
-/// Folder that held logs, models and the WebView2 profile before this version.
-pub const LEGACY_LOCAL_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
+/// Earlier versions stored data under the product identifier. The name is held
+/// as XOR bytes so the shadow copy scrub does not rewrite it inside the shadow
+/// executable, where legacy migration must still find the old folders.
+const fn xor_bytes<const N: usize>(input: &[u8; N], key: u8) -> [u8; N] {
+    let mut output = [0u8; N];
+    let mut index = 0;
+    while index < N {
+        output[index] = input[index] ^ key;
+        index += 1;
+    }
+    output
+}
+
+const LEGACY_IDENTIFIER_BYTES: [u8; 27] = xor_bytes(b"io.github.0xpyai.rustcluely", 0x33);
+
+fn legacy_identifier() -> String {
+    LEGACY_IDENTIFIER_BYTES
+        .iter()
+        .map(|byte| (byte ^ 0x33) as char)
+        .collect()
+}
 /// Roaming entries migrated to the neutral data folder.
 const ROAMING_ENTRIES: [&str; 5] = [
     "settings.json",
@@ -73,12 +90,12 @@ pub fn log_file_path() -> PathBuf {
 
 /// Legacy roaming folder (`%APPDATA%\io.github.0xpyai.rustcluely`).
 pub fn legacy_roaming_dir() -> PathBuf {
-    env_dir("APPDATA", LEGACY_ROAMING_IDENTIFIER)
+    env_dir("APPDATA", &legacy_identifier())
 }
 
 /// Legacy local folder (`%LOCALAPPDATA%\io.github.0xpyai.rustcluely`).
 pub fn legacy_local_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA", LEGACY_LOCAL_IDENTIFIER)
+    env_dir("LOCALAPPDATA", &legacy_identifier())
 }
 
 /// Moves one file or folder to `destination` unless the destination already
@@ -203,6 +220,15 @@ mod tests {
         assert_eq!(
             settings_path().file_name().unwrap().to_string_lossy(),
             "settings.json"
+        );
+        assert_eq!(legacy_identifier(), "io.github.0xpyai.rustcluely");
+        assert_eq!(
+            legacy_roaming_dir().file_name().unwrap().to_string_lossy(),
+            "io.github.0xpyai.rustcluely"
+        );
+        assert_eq!(
+            legacy_local_dir().file_name().unwrap().to_string_lossy(),
+            "io.github.0xpyai.rustcluely"
         );
     }
 

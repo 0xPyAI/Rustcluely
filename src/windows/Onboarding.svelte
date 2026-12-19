@@ -1,6 +1,6 @@
 <script lang="ts">
   import { defaultControls, assigned, withKey, type Controls } from '../lib/controls';
-  import logo from '../assets/rustcluely.svg';
+  import logo from '../assets/app-logo.svg';
   import OfflineVoiceModels from '../components/OfflineVoiceModels.svelte';
   import { selectVoiceModel } from '../lib/voiceModels';
   import ProjectByline from '../components/ProjectByline.svelte';

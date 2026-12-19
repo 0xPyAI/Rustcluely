@@ -6,7 +6,29 @@ use windows::Win32::Security::Credentials::{
 use windows::core::{HSTRING, PWSTR};
 
 const CREDENTIAL_PREFIX: &str = "HostRuntime:KEY:";
-const LEGACY_CREDENTIAL_PREFIX: &str = "Rustcluely:BYOK:";
+/// Legacy prefix "Rustcluely:BYOK:" stored as XOR bytes so the brand text is
+/// not a plain literal in the executable. Keys saved by earlier versions stay
+/// readable after the shadow copy scrub.
+const LEGACY_PREFIX_XOR: [u8; 17] = [
+    b'R' ^ 0x5a,
+    b'u' ^ 0x5a,
+    b's' ^ 0x5a,
+    b't' ^ 0x5a,
+    b'c' ^ 0x5a,
+    b'l' ^ 0x5a,
+    b'u' ^ 0x5a,
+    b'e' ^ 0x5a,
+    b'l' ^ 0x5a,
+    b'y' ^ 0x5a,
+    b':' ^ 0x5a,
+    b'B' ^ 0x5a,
+    b'Y' ^ 0x5a,
+    b'O' ^ 0x5a,
+    b'K' ^ 0x5a,
+    b':' ^ 0x5a,
+    0,
+];
+const LEGACY_PREFIX_LEN: usize = 16;
 const CREDENTIAL_USER: &str = "local-user";
 
 fn target_name(provider: &str) -> String {
@@ -16,9 +38,17 @@ fn target_name(provider: &str) -> String {
     )
 }
 
+fn legacy_credential_prefix() -> String {
+    LEGACY_PREFIX_XOR[..LEGACY_PREFIX_LEN]
+        .iter()
+        .map(|byte| (byte ^ 0x5a) as char)
+        .collect()
+}
+
 fn legacy_target_name(provider: &str) -> String {
     format!(
-        "{LEGACY_CREDENTIAL_PREFIX}{}",
+        "{}{}",
+        legacy_credential_prefix(),
         provider.trim().to_ascii_lowercase()
     )
 }

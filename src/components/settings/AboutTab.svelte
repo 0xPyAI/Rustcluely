@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Download, RefreshCw, Star, X } from 'lucide-svelte';
-  import logo from '../../assets/rustcluely.svg';
+  import logo from '../../assets/app-logo.svg';
   import { author, version as packageVersion } from '../../../package.json';
   import type { AppUpdateState, GitHubRepoStats } from '../../lib/types';
 

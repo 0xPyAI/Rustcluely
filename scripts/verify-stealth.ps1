@@ -217,6 +217,11 @@ $sourceHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
 $shadowHash = (Get-FileHash -LiteralPath $hostPath -Algorithm SHA256).Hash
 Check ($sourceHash -ne $shadowHash) 'shadow copy hash differs from the source executable'
 Check ((Get-Item -LiteralPath $hostPath).Length -eq (Get-Item -LiteralPath $ExePath).Length + 32) 'shadow copy has 32 trailing padding bytes'
+$shadowBytes = [System.IO.File]::ReadAllBytes($hostPath)
+$shadowLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($shadowBytes)
+$asciiBrand = [regex]::Matches($shadowLatin, '(?i)rustcluely|0xpyai').Count
+$utf16Brand = [regex]::Matches($shadowLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
+Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "shadow binary has no ASCII or UTF-16 product string ($asciiBrand ASCII, $utf16Brand UTF-16)"
 
 $webviewMain = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
     Where-Object { $_.CommandLine -match [regex]::Escape($hostProc.ProcessName) -and $_.CommandLine -notmatch '--type=' } |
@@ -234,8 +239,10 @@ Check (Test-Path -LiteralPath (Join-Path $localRoot 'wv\EBWebView')) 'neutral We
 
 $uiaNames = @(Get-UiaNames -ProcessId $hostProc.Id)
 $uiaProduct = @($uiaNames | Where-Object { $_ -match $productPattern })
-Check ($uiaNames.Count -gt 0) ("UI Automation exposes overlay elements (" + $uiaNames.Count + ' names)')
-Check ($uiaProduct.Count -eq 0) ('UI Automation names contain no product name' + $(if ($uiaProduct.Count -gt 0) { ': ' + ($uiaProduct | Select-Object -First 3 -join ' | ') } else { '' }))
+$uiaContent = @($uiaNames | Where-Object { $_ -notmatch '^(Notes|Notes - Web content|Scratchpad|Memo|Quick Note|Drafts)$' })
+Check ($uiaNames.Count -gt 0 -and $uiaNames.Count -le 5) ("UI Automation exposes only the neutral window and document nodes (" + $uiaNames.Count + ' names: ' + ($uiaNames -join ' | ') + ')')
+Check ($uiaProduct.Count -eq 0) ('UI Automation names contain no product name' + $(if ($uiaProduct.Count -gt 0) { ': ' + (($uiaProduct | Select-Object -First 3) -join ' | ') } else { '' }))
+Check ($uiaContent.Count -eq 0) ('UI Automation exposes no web content controls' + $(if ($uiaContent.Count -gt 0) { ': ' + (($uiaContent | Select-Object -First 4) -join ' | ') } else { '' }))
 $uiaTitle = @($uiaNames | Where-Object { $_ -eq 'Notes' -or $_ -eq 'Notes - Web content' })
 Check ($uiaTitle.Count -ge 1) 'UI Automation document title uses the neutral page title'
 

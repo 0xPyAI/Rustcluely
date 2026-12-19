@@ -1,7 +1,7 @@
 <script lang="ts">
   import { defaultControls, assigned, withKey, type Controls } from '../lib/controls';
   import PauseControl from '../components/PauseControl.svelte';
-  import logo from '../assets/rustcluely.svg';
+  import logo from '../assets/app-logo.svg';
   import { onDestroy } from 'svelte';
   import {
     AlertCircle,

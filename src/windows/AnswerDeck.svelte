@@ -4,7 +4,7 @@
   import { defaultControls, withKey, type Controls } from '../lib/controls';
   import PauseControl from '../components/PauseControl.svelte';
   import 'katex/dist/katex.min.css';
-  import logo from '../assets/rustcluely.svg';
+  import logo from '../assets/app-logo.svg';
   import ProjectByline from '../components/ProjectByline.svelte';
   import { untrack } from 'svelte';
   import {
@@ -686,7 +686,7 @@
                 </div>
               {:else}
                 {#if item.rendered.html.trim()}
-                  <div class="prose-hud space-y-2.5">
+                  <div class="prose-hud space-y-2.5" data-preserve-text>
                     {@html item.rendered.html}
                   </div>
                 {/if}

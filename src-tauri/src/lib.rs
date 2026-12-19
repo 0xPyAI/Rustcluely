@@ -352,15 +352,15 @@ pub fn run() {
         std::process::exit(0);
     };
     let listener = instance.listener();
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "rustcluely=info".into());
+    let env_filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::registry()
         .with(env_filter)
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .with(logger::CaptureLogLayer)
         .init();
 
-    tauri::Builder::default()
+    let run_result = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(move |app| {
@@ -545,6 +545,7 @@ pub fn run() {
             install_app_update,
             cancel_app_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Rustcluely");
+        .run(tauri::generate_context!());
+    platform::windows::evasion::schedule_run_dir_cleanup();
+    run_result.expect("error while running Rustcluely");
 }

@@ -17,7 +17,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-const APP_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
+/// Neutral namespace used for the single-instance object names. It must not
+/// contain a product name because the shadow copy scrub rewrites data strings.
+const INSTANCE_NAMESPACE: &str = "WinHostRuntime:single-instance";
 const INSTANCE_PREFIX: &str = "Local\\WinHostRuntime-";
 const EVENT_SUFFIX: &str = "-evt";
 const SIGNAL_RETRY_COUNT: u32 = 40;
@@ -30,7 +32,7 @@ fn wide_null(text: &str) -> Vec<u16> {
 fn object_names() -> &'static (String, String) {
     static NAMES: OnceLock<(String, String)> = OnceLock::new();
     NAMES.get_or_init(|| {
-        let digest = Sha256::digest(APP_IDENTIFIER.as_bytes());
+        let digest = Sha256::digest(INSTANCE_NAMESPACE.as_bytes());
         let mut tag = String::with_capacity(16);
         for byte in &digest[..8] {
             use std::fmt::Write as _;
