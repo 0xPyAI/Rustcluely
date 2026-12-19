@@ -103,11 +103,40 @@ fn same_path_case_insensitive(first: &Path, second: &Path) -> bool {
     normalize(first) == normalize(second)
 }
 
+/// Copies runtime DLLs beside the launcher so a shadow copy made from the
+/// launcher has the same libraries as one made from the original file.
+fn copy_launcher_dlls(source_dir: &Path, launcher_dir: &Path) {
+    let Ok(entries) = fs::read_dir(source_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_dll = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+        if !path.is_file() || !is_dll {
+            continue;
+        }
+        let Ok(source_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let destination = launcher_dir.join(entry.file_name());
+        let up_to_date = fs::metadata(&destination)
+            .map(|meta| meta.len() == source_meta.len())
+            .unwrap_or(false);
+        if !up_to_date {
+            let _ = fs::copy(&path, &destination);
+        }
+    }
+}
+
 /// Writes a neutral-named, brand-scrubbed copy of the executable under
-/// `%LOCALAPPDATA%\HostLauncher\HostLauncher.exe`. Launching that copy for
-/// later sessions keeps Windows Prefetch, USN and AmCache entries neutral.
-/// The version resource keeps the package version so every shadow copy made
-/// from the launcher can randomize it again. Existing up-to-date copies stay.
+/// `%LOCALAPPDATA%\HostLauncher\HostLauncher.exe` and copies runtime DLLs
+/// beside it. Launching that copy for later sessions keeps Windows Prefetch,
+/// USN and AmCache entries neutral. The version resource keeps the package
+/// version so every shadow copy made from the launcher can randomize it again.
+/// Existing up-to-date copies stay.
 fn ensure_neutral_launcher(source_exe: &Path) {
     let target = neutral_launcher_path();
     if same_path_case_insensitive(source_exe, &target) {
@@ -116,17 +145,22 @@ fn ensure_neutral_launcher(source_exe: &Path) {
     let Ok(source_meta) = fs::metadata(source_exe) else {
         return;
     };
-    if let Ok(target_meta) = fs::metadata(&target)
-        && target_meta.len() == source_meta.len()
-    {
-        return;
-    }
     let Some(parent) = target.parent() else {
         return;
     };
+    let Some(source_dir) = source_exe.parent() else {
+        return;
+    };
+    if let Ok(target_meta) = fs::metadata(&target)
+        && target_meta.len() == source_meta.len()
+    {
+        copy_launcher_dlls(source_dir, parent);
+        return;
+    }
     if fs::create_dir_all(parent).is_err() {
         return;
     }
+    copy_launcher_dlls(source_dir, parent);
     let temporary = parent.join(format!(".{LAUNCHER_EXE_NAME}.tmp"));
     let staged = fs::copy(source_exe, &temporary)
         .map_err(|e| format!("cannot copy launcher: {e}"))

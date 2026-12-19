@@ -237,6 +237,7 @@ if (Test-Path -LiteralPath $launcherPath) {
     $launcherUtf16 = [regex]::Matches($launcherLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
     Check ($launcherAscii -eq 0 -and $launcherUtf16 -eq 0) "neutral launcher binary has no product string ($launcherAscii ASCII, $launcherUtf16 UTF-16)"
     Check ($launcherBytes.Length -eq $shadowBytes.Length - 32) 'neutral launcher length matches the shadow source length'
+    Check (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'HostLauncher\WebView2Loader.dll')) 'neutral launcher has WebView2Loader.dll beside it'
 }
 
 $webviewMain = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
