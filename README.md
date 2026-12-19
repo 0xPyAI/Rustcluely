@@ -39,11 +39,11 @@ The filter is on by default. Change it in **Preferences → Stealth & Keys**. So
 
 ### Stealth evasion
 
-**Stealth Evasion** is on by default in **Preferences → Stealth & Keys**. In a release build, Rustcluely starts from a renamed copy at `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe`. The copy has 32 random bytes after the original executable and the runtime DLLs beside it. The original process exits after the copy starts. When the source executable changes, Rustcluely builds a new copy and removes old copies.
+**Stealth Evasion** is on by default in **Preferences → Stealth & Keys**. In a release build, each launch creates a fresh renamed copy at `%LOCALAPPDATA%\RuntimeHost\<stem>-<8 hex>.exe`. The stem is `HostRuntime`, `NativeHost`, `WindowHost` or `SessionHost`. The copy has 32 random bytes after the original executable, neutral version-resource text in place of product names, and a matching PE checksum. Rustcluely copies the runtime DLLs beside it, starts the copy and exits the original process. Earlier copies, old temporary files and the old `state.json` file are removed at the next launch.
 
-While Stealth Evasion is on, Rustcluely hides its single-instance and global-hotkey helper windows, removes overlay styles from the Tao event-loop helper window, uses neutral window titles (`Notes`, `Screen Capture`, `Preferences`, `Setup`), prefers the monitor-only display affinity (`WDA_MONITOR`) and keeps non-activating clicks without the `WS_EX_NOACTIVATE` style. Turn it off to restore the configured titles and styles immediately. A restart applies the launch-path change.
+While Stealth Evasion is on, Rustcluely hides its single-instance and global-hotkey helper windows and removes overlay styles from the Tao event-loop helper window. It picks one neutral title per window each launch from small pools such as `Notes`/`Scratchpad`/`Memo`, `Screen Capture`/`Screenshot`/`Snip`, `Preferences`/`Settings`/`Options` and `Setup`/`Welcome`/`Getting Started`. It prefers `WDA_EXCLUDEFROMCAPTURE`, so recordings show the desktop behind the overlay instead of a black box, and keeps `WDA_MONITOR` only as the fallback for older drivers. Non-activating clicks stay active without the `WS_EX_NOACTIVATE` style. With `WEBVIEW2_USER_DATA_FOLDER`, the WebView2 profile moves to `%LOCALAPPDATA%\RuntimeHost\wv\EBWebView`, so `msedgewebview2.exe` child command lines do not show the product data folder. The launcher PID passes to the copy through the neutral `HOST_HANDOFF_PID` variable. Turn it off to restore the configured titles and styles immediately. A restart applies the launch-path and WebView2-profile changes.
 
-Stealth Evasion lowers common local detection signals. It does not make Rustcluely undetectable. Kernel drivers, process-tree and memory inspection, screen photography, remote proctoring services, PE metadata, helper window class names (such as the Tao event-loop window) and file scans can still find or block it. Appending bytes also makes an optional Authenticode signature invalid on the shadow copy. Security products can also flag a program that copies its own executable.
+Stealth Evasion lowers common local detection signals. It does not make Rustcluely undetectable. Kernel drivers, process-tree and memory inspection, helper window class names (such as `Tauri Window` and the Tao event-loop window), screen photography, remote proctoring services, app-data files under `%APPDATA%\io.github.0xpyai.rustcluely` and file scans can still find or block it. Appending bytes also makes an optional Authenticode signature invalid on the shadow copy. Security products can also flag a program that copies its own executable. The last shadow copy stays in `%LOCALAPPDATA%\RuntimeHost` until the next launch removes it.
 
 ## Offline captions
 
@@ -78,7 +78,8 @@ Rustcluely has its own Windows application ID and starts with a new profile. Por
 | --- | --- |
 | Settings, chats, profile and custom skills | `%APPDATA%\io.github.0xpyai.rustcluely\` |
 | Local speech models | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\models\` |
-| Stealth Evasion runtime copy | `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe` and copied runtime DLLs |
+| Stealth Evasion runtime copy | `%LOCALAPPDATA%\RuntimeHost\<stem>-<8 hex>.exe` and copied runtime DLLs |
+| Stealth Evasion WebView2 profile | `%LOCALAPPDATA%\RuntimeHost\wv\EBWebView` |
 | Log | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\logs\rustcluely.log` and `rustcluely.log.1` |
 | Provider API keys | Windows Credential Manager, under `Rustcluely:BYOK:` |
 

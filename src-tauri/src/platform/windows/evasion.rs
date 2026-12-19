@@ -5,13 +5,13 @@
 //! kernel drivers, screen photography or server-side checks, and no client-side
 //! technique guarantees that a determined proctoring service cannot detect it.
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -31,22 +31,26 @@ const TAURI_WINDOW_CLASS: &str = "Tauri Window";
 const HELPER_WINDOW_CLASSES: [&str; 1] = ["global_hotkey_app"];
 const EVENT_LOOP_TARGET_CLASS: &str = "Tao Thread Event Target";
 const SHADOW_DIR_NAME: &str = "RuntimeHost";
-const SHADOW_STATE_FILE: &str = "state.json";
+const SHADOW_PROFILE_DIR: &str = "wv";
 const SHADOW_LOCK_FILE: &str = "launch.lock";
-const SHADOW_EXE_PREFIX: &str = "HostRuntime-";
+const SHADOW_EXE_STEMS: [&str; 4] = ["HostRuntime", "NativeHost", "WindowHost", "SessionHost"];
 const SHADOW_EXE_SUFFIX: &str = ".exe";
 const SHADOW_PADDING_LEN: usize = 32;
-const SHADOW_HANDOFF_ENV: &str = "RUSTCLUELY_SHADOW_HANDOFF_PID";
+const HOST_HANDOFF_ENV: &str = "HOST_HANDOFF_PID";
+const WEBVIEW2_USER_DATA_FOLDER_ENV: &str = "WEBVIEW2_USER_DATA_FOLDER";
 const SHADOW_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const SHADOW_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const SHADOW_HANDOFF_WAIT_MS: u32 = 5_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct ShadowState {
-    source_sha256: String,
-    exe_name: String,
-}
+/// Same-length neutral replacements used only inside the shadow copy's `.rsrc` section.
+const BRAND_REPLACEMENTS: [(&str, &str); 6] = [
+    ("Rustcluely", "UtilityApp"),
+    ("rustcluely", "utilityapp"),
+    ("RUSTCLUELY", "UTILITYAPP"),
+    ("0xPyAI", "Vendor"),
+    ("0xpyai", "vendor"),
+    ("0XPYAI", "VENDOR"),
+];
 
 /// Reads the evasion preference before Tauri starts so the process can relaunch itself.
 /// Missing, unreadable or malformed settings use the enabled default from `StealthConfig`.
@@ -132,18 +136,33 @@ fn random_tag() -> String {
     hex(&bytes)
 }
 
-fn shadow_exe_name(tag: &str) -> String {
-    format!("{SHADOW_EXE_PREFIX}{tag}{SHADOW_EXE_SUFFIX}")
+fn random_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut bytes = [0u8; 4];
+    fill_random(&mut bytes);
+    (u32::from_le_bytes(bytes) as usize) % len
+}
+
+fn shadow_exe_name(stem: &str, tag: &str) -> String {
+    format!("{stem}-{tag}{SHADOW_EXE_SUFFIX}")
+}
+
+fn random_shadow_exe_name() -> String {
+    let stem = SHADOW_EXE_STEMS[random_index(SHADOW_EXE_STEMS.len())];
+    shadow_exe_name(stem, &random_tag())
 }
 
 fn is_safe_shadow_name(name: &str) -> bool {
-    let Some(tag) = name
-        .strip_prefix(SHADOW_EXE_PREFIX)
-        .and_then(|rest| rest.strip_suffix(SHADOW_EXE_SUFFIX))
-    else {
+    let Some((stem, rest)) = name.split_once('-') else {
         return false;
     };
-    tag.len() == 8
+    let Some(tag) = rest.strip_suffix(SHADOW_EXE_SUFFIX) else {
+        return false;
+    };
+    SHADOW_EXE_STEMS.contains(&stem)
+        && tag.len() == 8
         && tag
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -215,17 +234,7 @@ fn copy_runtime_dlls(source_dir: &Path, shadow_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
-fn write_state(shadow_dir: &Path, state: &ShadowState) -> Result<(), String> {
-    let path = shadow_dir.join(SHADOW_STATE_FILE);
-    let temporary = shadow_dir.join(format!("{SHADOW_STATE_FILE}.tmp"));
-    let raw = serde_json::to_vec(state).map_err(|e| format!("cannot encode shadow state: {e}"))?;
-    fs::write(&temporary, raw)
-        .map_err(|e| format!("cannot write shadow state {}: {e}", temporary.display()))?;
-    fs::rename(&temporary, &path)
-        .map_err(|e| format!("cannot replace shadow state {}: {e}", path.display()))
-}
-
-fn cleanup_stale_shadow_files(shadow_dir: &Path, keep_exe: &str) {
+fn cleanup_stale_shadow_files(shadow_dir: &Path, keep_exe: Option<&str>) {
     let Ok(entries) = fs::read_dir(shadow_dir) else {
         return;
     };
@@ -234,33 +243,179 @@ fn cleanup_stale_shadow_files(shadow_dir: &Path, keep_exe: &str) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let stale_exe = name.starts_with(SHADOW_EXE_PREFIX)
-            && name.ends_with(SHADOW_EXE_SUFFIX)
-            && name != keep_exe;
-        let stale_temp =
-            name.starts_with(&format!(".{SHADOW_EXE_PREFIX}")) && name.ends_with(".tmp");
-        if stale_exe || stale_temp {
+        let stale_exe = is_safe_shadow_name(name) && Some(name) != keep_exe;
+        let stale_temp = entry.path().is_file() && name.starts_with('.') && name.ends_with(".tmp");
+        // Older builds wrote a state file that linked the copy to the source hash.
+        let legacy_state = name == "state.json";
+        if stale_exe || stale_temp || legacy_state {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// Reuses a matching shadow copy or creates a renamed copy with random trailing bytes.
-fn prepare_shadow_exe(source_exe: &Path, shadow_dir: &Path) -> Result<PathBuf, String> {
-    let source_hash = sha256_file(source_exe)?;
-    let state_path = shadow_dir.join(SHADOW_STATE_FILE);
-    if let Ok(raw) = fs::read_to_string(&state_path)
-        && let Ok(state) = serde_json::from_str::<ShadowState>(&raw)
-        && state.source_sha256 == source_hash
-        && is_safe_shadow_name(&state.exe_name)
-    {
-        let candidate = shadow_dir.join(&state.exe_name);
-        if candidate.is_file() {
-            cleanup_stale_shadow_files(shadow_dir, &state.exe_name);
-            return Ok(candidate);
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+struct PeLayout {
+    checksum_offset: usize,
+    section_table: usize,
+    section_count: usize,
+}
+
+fn parse_pe_layout(bytes: &[u8]) -> Option<PeLayout> {
+    if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = read_u32_le(bytes, 0x3c)? as usize;
+    let signature = bytes.get(pe_offset..pe_offset.checked_add(4)?)?;
+    if signature != b"PE\0\0" {
+        return None;
+    }
+    let section_count = read_u16_le(bytes, pe_offset.checked_add(6)?)? as usize;
+    let optional_size = read_u16_le(bytes, pe_offset.checked_add(20)?)? as usize;
+    let optional = pe_offset.checked_add(24)?;
+    if optional_size < 68 {
+        return None;
+    }
+    let magic = read_u16_le(bytes, optional)?;
+    if magic != 0x10b && magic != 0x20b {
+        return None;
+    }
+    let checksum_offset = optional.checked_add(64)?;
+    if checksum_offset.checked_add(4)? > bytes.len() {
+        return None;
+    }
+    let section_table = optional.checked_add(optional_size)?;
+    let table_end = section_table.checked_add(section_count.checked_mul(40)?)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+    Some(PeLayout {
+        checksum_offset,
+        section_table,
+        section_count,
+    })
+}
+
+fn resource_section_ranges(bytes: &[u8], layout: &PeLayout) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for index in 0..layout.section_count {
+        let Some(header) = layout.section_table.checked_add(index * 40) else {
+            continue;
+        };
+        let Some(name_bytes) = bytes.get(header..header + 8) else {
+            continue;
+        };
+        if !name_bytes.starts_with(b".rsrc") {
+            continue;
+        }
+        let raw_size = read_u32_le(bytes, header + 16).map(|value| value as usize);
+        let raw_ptr = read_u32_le(bytes, header + 20).map(|value| value as usize);
+        let (Some(raw_size), Some(raw_ptr)) = (raw_size, raw_ptr) else {
+            continue;
+        };
+        let Some(end) = raw_ptr.checked_add(raw_size) else {
+            continue;
+        };
+        let start = raw_ptr.min(bytes.len());
+        let end = end.min(bytes.len());
+        if start < end {
+            ranges.push((start, end));
         }
     }
+    ranges
+}
 
+fn replace_all_same_len(haystack: &mut [u8], needle: &[u8], replacement: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() != replacement.len() || needle.len() > haystack.len() {
+        return false;
+    }
+    let mut changed = false;
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        if haystack[offset..offset + needle.len()] == *needle {
+            haystack[offset..offset + needle.len()].copy_from_slice(replacement);
+            changed = true;
+            offset += needle.len();
+        } else {
+            offset += 1;
+        }
+    }
+    changed
+}
+
+/// Replaces product names in the shadow copy's version-resource strings.
+fn scrub_pe_identity(bytes: &mut [u8]) -> bool {
+    let Some(layout) = parse_pe_layout(bytes) else {
+        return false;
+    };
+    let ranges = resource_section_ranges(bytes, &layout);
+    let mut changed = false;
+    for (start, end) in ranges {
+        let section = &mut bytes[start..end];
+        for (brand, neutral) in BRAND_REPLACEMENTS {
+            let mut utf16_brand = Vec::with_capacity(brand.len() * 2);
+            let mut utf16_neutral = Vec::with_capacity(neutral.len() * 2);
+            for unit in brand.encode_utf16() {
+                utf16_brand.extend_from_slice(&unit.to_le_bytes());
+            }
+            for unit in neutral.encode_utf16() {
+                utf16_neutral.extend_from_slice(&unit.to_le_bytes());
+            }
+            changed |= replace_all_same_len(section, brand.as_bytes(), neutral.as_bytes());
+            changed |= replace_all_same_len(section, &utf16_brand, &utf16_neutral);
+        }
+    }
+    changed
+}
+
+/// Recomputes the PE checksum after scrubbing and padding the shadow copy.
+fn write_pe_checksum(bytes: &mut [u8]) -> bool {
+    let Some(layout) = parse_pe_layout(bytes) else {
+        return false;
+    };
+    let offset = layout.checksum_offset;
+    bytes[offset..offset + 4].fill(0);
+    let mut sum = 0u32;
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        sum = sum.wrapping_add(u16::from_le_bytes(*pair) as u32);
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    if let Some(&last) = remainder.first() {
+        sum = sum.wrapping_add(u32::from(last));
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = sum.wrapping_add(bytes.len() as u32);
+    bytes[offset..offset + 4].copy_from_slice(&sum.to_le_bytes());
+    true
+}
+
+fn sanitize_shadow_copy(path: &Path) -> Result<(), String> {
+    let mut bytes =
+        fs::read(path).map_err(|e| format!("cannot read shadow copy {}: {e}", path.display()))?;
+    let scrubbed = scrub_pe_identity(&mut bytes);
+    let checksummed = write_pe_checksum(&mut bytes);
+    if scrubbed || checksummed {
+        fs::write(path, &bytes)
+            .map_err(|e| format!("cannot finalize shadow copy {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Creates a fresh renamed copy with random trailing bytes, neutral version
+/// resources and a matching PE checksum. Previous copies are removed.
+fn prepare_shadow_exe(source_exe: &Path, shadow_dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(shadow_dir)
         .map_err(|e| format!("cannot create shadow folder {}: {e}", shadow_dir.display()))?;
     let source_dir = source_exe
@@ -268,9 +423,9 @@ fn prepare_shadow_exe(source_exe: &Path, shadow_dir: &Path) -> Result<PathBuf, S
         .ok_or_else(|| "application folder unavailable".to_string())?;
     copy_runtime_dlls(source_dir, shadow_dir)?;
 
-    let (exe_name, target) = (0..4)
+    let (exe_name, target) = (0..8)
         .find_map(|_| {
-            let name = shadow_exe_name(&random_tag());
+            let name = random_shadow_exe_name();
             let candidate = shadow_dir.join(&name);
             (!candidate.exists()).then_some((name, candidate))
         })
@@ -280,6 +435,7 @@ fn prepare_shadow_exe(source_exe: &Path, shadow_dir: &Path) -> Result<PathBuf, S
     let staged = fs::copy(source_exe, &temporary)
         .map_err(|e| format!("cannot copy executable to {}: {e}", temporary.display()))
         .and_then(|_| append_random_padding(&temporary))
+        .and_then(|_| sanitize_shadow_copy(&temporary))
         .and_then(|_| {
             fs::rename(&temporary, &target)
                 .map_err(|e| format!("cannot activate shadow copy {}: {e}", target.display()))
@@ -288,15 +444,7 @@ fn prepare_shadow_exe(source_exe: &Path, shadow_dir: &Path) -> Result<PathBuf, S
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-
-    write_state(
-        shadow_dir,
-        &ShadowState {
-            source_sha256: source_hash,
-            exe_name: exe_name.clone(),
-        },
-    )?;
-    cleanup_stale_shadow_files(shadow_dir, &exe_name);
+    cleanup_stale_shadow_files(shadow_dir, Some(exe_name.as_str()));
     Ok(target)
 }
 
@@ -340,9 +488,24 @@ fn acquire_shadow_lock(shadow_dir: &Path) -> Option<ShadowLock> {
     }
 }
 
+fn webview_profile_dir() -> PathBuf {
+    shadow_base_dir().join(SHADOW_PROFILE_DIR)
+}
+
+/// Moves the WebView2 profile out of the product data folder before Tauri starts.
+fn configure_webview_profile() {
+    if std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV).is_some() {
+        return;
+    }
+    // SAFETY: runs on the main thread before Tauri, WebView2 or worker threads start.
+    unsafe {
+        std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_ENV, webview_profile_dir());
+    }
+}
+
 /// Waits for the launching process to exit so the single-instance mutex is free.
 fn wait_for_handoff_parent() {
-    let Ok(raw) = std::env::var(SHADOW_HANDOFF_ENV) else {
+    let Ok(raw) = std::env::var(HOST_HANDOFF_ENV) else {
         return;
     };
     let Ok(pid) = raw.trim().parse::<u32>() else {
@@ -368,6 +531,7 @@ pub fn relaunch_from_shadow() {
     if !configured_evasion_enabled() {
         return;
     }
+    configure_webview_profile();
     let Ok(source_exe) = std::env::current_exe() else {
         return;
     };
@@ -381,7 +545,8 @@ pub fn relaunch_from_shadow() {
         let shadow_exe = prepare_shadow_exe(&source_exe, &shadow_dir).ok()?;
         Command::new(&shadow_exe)
             .args(std::env::args_os().skip(1))
-            .env(SHADOW_HANDOFF_ENV, std::process::id().to_string())
+            .env(HOST_HANDOFF_ENV, std::process::id().to_string())
+            .env(WEBVIEW2_USER_DATA_FOLDER_ENV, webview_profile_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -394,15 +559,49 @@ pub fn relaunch_from_shadow() {
     }
 }
 
-/// Neutral titles used while Stealth Evasion is enabled.
-pub fn neutral_window_title(label: &str) -> &'static str {
+const NOTES_TITLES: [&str; 5] = ["Notes", "Scratchpad", "Memo", "Quick Note", "Drafts"];
+const ANSWER_TITLES: [&str; 5] = ["Notes", "Scratchpad", "Memo", "Quick Note", "Drafts"];
+const CAPTURE_TITLES: [&str; 4] = ["Screen Capture", "Screenshot", "Snip", "Capture"];
+const SETTINGS_TITLES: [&str; 3] = ["Preferences", "Settings", "Options"];
+const ONBOARDING_TITLES: [&str; 3] = ["Setup", "Welcome", "Getting Started"];
+const OTHER_TITLES: [&str; 2] = ["Window", "Notes"];
+
+static PILL_TITLE: OnceLock<&'static str> = OnceLock::new();
+static ANSWER_TITLE: OnceLock<&'static str> = OnceLock::new();
+static CAPTURE_TITLE: OnceLock<&'static str> = OnceLock::new();
+static SETTINGS_TITLE: OnceLock<&'static str> = OnceLock::new();
+static ONBOARDING_TITLE: OnceLock<&'static str> = OnceLock::new();
+static OTHER_TITLE: OnceLock<&'static str> = OnceLock::new();
+
+fn neutral_title_pool(label: &str) -> &'static [&'static str] {
     match label {
-        "pill" | "answer" => "Notes",
-        "snipper" => "Screen Capture",
-        "settings" => "Preferences",
-        "onboarding" => "Setup",
-        _ => "Window",
+        "pill" => &NOTES_TITLES,
+        "answer" => &ANSWER_TITLES,
+        "snipper" => &CAPTURE_TITLES,
+        "settings" => &SETTINGS_TITLES,
+        "onboarding" => &ONBOARDING_TITLES,
+        _ => &OTHER_TITLES,
     }
+}
+
+fn neutral_title_cell(label: &str) -> &'static OnceLock<&'static str> {
+    match label {
+        "pill" => &PILL_TITLE,
+        "answer" => &ANSWER_TITLE,
+        "snipper" => &CAPTURE_TITLE,
+        "settings" => &SETTINGS_TITLE,
+        "onboarding" => &ONBOARDING_TITLE,
+        _ => &OTHER_TITLE,
+    }
+}
+
+/// Picks one neutral title per window label per launch so detectors cannot
+/// fingerprint a fixed title across sessions.
+pub fn neutral_window_title(label: &str) -> &'static str {
+    neutral_title_cell(label).get_or_init(|| {
+        let pool = neutral_title_pool(label);
+        pool[random_index(pool.len())]
+    })
 }
 
 fn configured_window_title(label: &str) -> &'static str {
@@ -467,13 +666,15 @@ fn title_mentions_product(title: &str) -> bool {
 
 fn neutral_title_for_configured_title(title: &str) -> &'static str {
     if title.contains("Preferences") {
-        "Preferences"
+        neutral_window_title("settings")
     } else if title.contains("Setup") {
-        "Setup"
+        neutral_window_title("onboarding")
     } else if title.contains("Capture") {
-        "Screen Capture"
+        neutral_window_title("snipper")
+    } else if title.contains("Answers") {
+        neutral_window_title("answer")
     } else {
-        "Notes"
+        neutral_window_title("pill")
     }
 }
 
@@ -557,14 +758,19 @@ mod tests {
     }
 
     #[test]
-    fn shadow_names_only_accept_the_generated_lowercase_format() {
-        let name = shadow_exe_name("a1b2c3d4");
+    fn shadow_names_only_accept_generated_neutral_stems_and_lowercase_tags() {
+        let name = shadow_exe_name("HostRuntime", "a1b2c3d4");
         assert_eq!(name, "HostRuntime-a1b2c3d4.exe");
         assert!(is_safe_shadow_name(&name));
+        for stem in SHADOW_EXE_STEMS {
+            assert!(is_safe_shadow_name(&shadow_exe_name(stem, "a1b2c3d4")));
+            assert!(!stem.to_ascii_lowercase().contains("cluely"));
+        }
         assert!(!is_safe_shadow_name("HostRuntime-A1B2C3D4.exe"));
         assert!(!is_safe_shadow_name("HostRuntime-../../x.exe"));
         assert!(!is_safe_shadow_name("HostRuntime-a1b2c3d4.tmp"));
         assert!(!is_safe_shadow_name("rustcluely.exe"));
+        assert!(!is_safe_shadow_name("UnknownHost-a1b2c3d4.exe"));
     }
 
     #[test]
@@ -586,16 +792,19 @@ mod tests {
     }
 
     #[test]
-    fn shadow_copy_changes_hash_copies_dlls_and_reuses_state() {
+    fn shadow_copy_is_fresh_per_launch_and_removes_previous_copies() {
         let root = test_directory("shadow");
         let source_dir = root.join("source");
         let shadow_dir = root.join("RuntimeHost");
         fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&shadow_dir).unwrap();
         let source = source_dir.join("rustcluely.exe");
         let source_bytes = b"MZ-test-executable-payload".repeat(32);
         fs::write(&source, &source_bytes).unwrap();
         fs::write(source_dir.join("runtime.dll"), b"runtime-dll").unwrap();
         fs::write(source_dir.join("readme.txt"), b"not copied").unwrap();
+        fs::write(shadow_dir.join("state.json"), b"{}").unwrap();
+        fs::write(shadow_dir.join(".HostRuntime-deadbeef.exe.tmp"), b"stale").unwrap();
 
         let first = prepare_shadow_exe(&source, &shadow_dir).unwrap();
         assert!(first.is_file());
@@ -606,10 +815,11 @@ mod tests {
         assert!(is_safe_shadow_name(
             first.file_name().unwrap().to_str().unwrap()
         ));
-        assert_ne!(sha256_file(&source).unwrap(), sha256_file(&first).unwrap());
+        let first_hash = sha256_file(&first).unwrap();
+        assert_ne!(sha256_file(&source).unwrap(), first_hash);
         assert!(
             fs::read(&first).unwrap().starts_with(&source_bytes),
-            "runtime reads the original image before the random overlay"
+            "a plain source without PE headers is copied unchanged before the random overlay"
         );
         assert_eq!(
             fs::read(&first).unwrap().len(),
@@ -620,28 +830,162 @@ mod tests {
             b"runtime-dll"
         );
         assert!(!shadow_dir.join("readme.txt").exists());
+        assert!(!shadow_dir.join("state.json").exists());
+        assert!(!shadow_dir.join(".HostRuntime-deadbeef.exe.tmp").exists());
 
-        assert_eq!(prepare_shadow_exe(&source, &shadow_dir).unwrap(), first);
-
-        fs::write(&source, b"MZ-updated-executable-payload").unwrap();
         let second = prepare_shadow_exe(&source, &shadow_dir).unwrap();
-        assert_ne!(second, first);
+        assert_ne!(second, first, "each launch gets a fresh shadow name");
         assert!(second.is_file());
-        assert_ne!(sha256_file(&source).unwrap(), sha256_file(&second).unwrap());
-        assert!(!first.exists(), "stale shadow executable is removed");
+        assert_ne!(sha256_file(&second).unwrap(), first_hash);
+        assert!(!first.exists(), "previous shadow executable is removed");
+        assert!(!shadow_dir.join("state.json").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_utf16(buffer: &mut [u8], offset: usize, text: &str) {
+        for (index, unit) in text.encode_utf16().enumerate() {
+            let start = offset + index * 2;
+            buffer[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+
+    fn read_utf16(buffer: &[u8], offset: usize, units: usize) -> String {
+        let values: Vec<u16> = (0..units)
+            .map(|index| {
+                let start = offset + index * 2;
+                u16::from_le_bytes([buffer[start], buffer[start + 1]])
+            })
+            .collect();
+        String::from_utf16(&values).unwrap()
+    }
+
+    fn synthetic_pe() -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x46..0x48].copy_from_slice(&2u16.to_le_bytes());
+        pe[0x54..0x56].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        let sections = 0x58 + 0xf0;
+        pe[sections..sections + 8].copy_from_slice(b".rdata\0\0");
+        pe[sections + 16..sections + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sections + 20..sections + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        let resource = sections + 40;
+        pe[resource..resource + 8].copy_from_slice(b".rsrc\0\0\0");
+        pe[resource + 16..resource + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[resource + 20..resource + 24].copy_from_slice(&0x300u32.to_le_bytes());
+        // Text section keeps runtime strings; resource section holds version info.
+        write_utf16(&mut pe, 0x200, "Rustcluely");
+        pe[0x220..0x22a].copy_from_slice(b"Rustcluely");
+        write_utf16(&mut pe, 0x300, "Rustcluely");
+        write_utf16(&mut pe, 0x320, "0xPyAI");
+        pe[0x340..0x34a].copy_from_slice(b"rustcluely");
+        write_utf16(&mut pe, 0x360, "rustcluely");
+        pe
+    }
+
+    #[test]
+    fn pe_scrub_rewrites_only_resource_brand_strings() {
+        let mut pe = synthetic_pe();
+        assert!(scrub_pe_identity(&mut pe));
+        assert_eq!(read_utf16(&pe, 0x300, 10), "UtilityApp");
+        assert_eq!(read_utf16(&pe, 0x320, 6), "Vendor");
+        assert_eq!(&pe[0x340..0x34a], b"utilityapp");
+        assert_eq!(read_utf16(&pe, 0x360, 10), "utilityapp");
+        assert_eq!(read_utf16(&pe, 0x200, 10), "Rustcluely");
+        assert_eq!(&pe[0x220..0x22a], b"Rustcluely");
+        assert!(!scrub_pe_identity(&mut pe), "a second pass changes nothing");
+
+        let mut not_a_pe = vec![0u8; 0x400];
+        write_utf16(&mut not_a_pe, 0x300, "Rustcluely");
+        assert!(!scrub_pe_identity(&mut not_a_pe));
+        assert!(!write_pe_checksum(&mut not_a_pe));
+        assert_eq!(read_utf16(&not_a_pe, 0x300, 10), "Rustcluely");
+    }
+
+    #[test]
+    fn pe_checksum_is_recomputed_and_stable() {
+        let mut pe = synthetic_pe();
+        assert!(write_pe_checksum(&mut pe));
+        let stored = u32::from_le_bytes(pe[0x98..0x9c].try_into().unwrap());
+        assert_ne!(stored, 0);
+        let mut again = pe.clone();
+        assert!(write_pe_checksum(&mut again));
+        assert_eq!(&pe[0x98..0x9c], &again[0x98..0x9c]);
+        pe[0x200] ^= 0xff;
+        assert!(write_pe_checksum(&mut pe));
+        let changed = u32::from_le_bytes(pe[0x98..0x9c].try_into().unwrap());
+        assert_ne!(stored, changed);
+    }
+
+    #[test]
+    fn shadow_copy_scrubs_pe_identity_and_checksum() {
+        let root = test_directory("pe-shadow");
+        let source_dir = root.join("source");
+        let shadow_dir = root.join("RuntimeHost");
+        fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("rustcluely.exe");
+        fs::write(&source, synthetic_pe()).unwrap();
+
+        let shadow = prepare_shadow_exe(&source, &shadow_dir).unwrap();
+        let bytes = fs::read(&shadow).unwrap();
+        assert_eq!(bytes.len(), synthetic_pe().len() + SHADOW_PADDING_LEN);
+        let brand: Vec<u8> = "Rustcluely"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert!(
+            !bytes[0x300..0x400]
+                .windows(brand.len())
+                .any(|window| window == brand.as_slice()),
+            "resource section must not keep the brand in UTF-16"
+        );
+        let mut copy = bytes.clone();
+        assert!(write_pe_checksum(&mut copy));
+        assert_eq!(&bytes[0x98..0x9c], &copy[0x98..0x9c]);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn neutral_titles_do_not_contain_product_name() {
+    fn neutral_titles_are_stable_and_contain_no_product_name() {
         for label in ["pill", "answer", "snipper", "settings", "onboarding"] {
             let neutral = neutral_window_title(label);
             let original = configured_window_title(label);
             assert!(original.contains("Rustcluely"));
             assert!(!neutral.to_ascii_lowercase().contains("rustcluely"));
             assert!(!neutral.is_empty());
+            assert_eq!(
+                neutral,
+                neutral_window_title(label),
+                "the chosen title must stay stable per launch"
+            );
             assert_eq!(neutral_title_for_configured_title(original), neutral);
+            assert!(neutral_title_pool(label).contains(&neutral));
         }
+        for pool in [
+            NOTES_TITLES.as_slice(),
+            ANSWER_TITLES.as_slice(),
+            CAPTURE_TITLES.as_slice(),
+            SETTINGS_TITLES.as_slice(),
+            ONBOARDING_TITLES.as_slice(),
+            OTHER_TITLES.as_slice(),
+        ] {
+            for title in pool {
+                let lower = title.to_ascii_lowercase();
+                assert!(!title.is_empty());
+                assert!(!lower.contains("rustcluely"));
+                assert!(!lower.contains("0xpyai"));
+            }
+        }
+        let profile = webview_profile_dir();
+        assert!(profile.ends_with(SHADOW_PROFILE_DIR));
+        assert!(
+            !profile
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("rustcluely")
+        );
     }
 
     #[test]

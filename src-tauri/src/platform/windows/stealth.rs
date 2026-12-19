@@ -65,7 +65,6 @@ impl AffinityMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AffinityTarget {
     protect: bool,
-    prefer_monitor: bool,
 }
 
 #[derive(Clone)]
@@ -75,13 +74,14 @@ struct WindowTarget {
     allow_focus: bool,
 }
 
-fn capture_affinity_plan(protect: bool, prefer_monitor: bool) -> &'static [AffinityMode] {
-    if !protect {
-        &[AffinityMode::Off]
-    } else if prefer_monitor {
-        &[AffinityMode::Monitor, AffinityMode::Exclude]
-    } else {
+/// Capture exclusion hides the window itself in recordings and leaves the desktop
+/// behind it intact. `WDA_MONITOR` stays as the fallback for older drivers because
+/// it can appear as a black box in captures.
+fn capture_affinity_plan(protect: bool) -> &'static [AffinityMode] {
+    if protect {
         &[AffinityMode::Exclude, AffinityMode::Monitor]
+    } else {
+        &[AffinityMode::Off]
     }
 }
 
@@ -141,9 +141,8 @@ fn current_display_affinity(hwnd: HWND) -> AffinityMode {
     }
 }
 
-/// Applies and verifies capture protection. Without evasion, the capture-exclusion
-/// mode is preferred and older drivers fall back to the monitor-only affinity mode.
-/// With evasion, the monitor mask is preferred to keep the window score low.
+/// Applies and verifies capture protection. Capture-exclusion mode is preferred
+/// and older drivers fall back to the monitor-only affinity mode.
 fn ensure_hwnd_affinity(hwnd: HWND, target: AffinityTarget) -> AffinityMode {
     let current = current_display_affinity(hwnd);
     if !target.protect {
@@ -154,7 +153,7 @@ fn ensure_hwnd_affinity(hwnd: HWND, target: AffinityTarget) -> AffinityMode {
         }
         return current_display_affinity(hwnd);
     }
-    let plan = capture_affinity_plan(target.protect, target.prefer_monitor);
+    let plan = capture_affinity_plan(target.protect);
     if current == plan[0] && current.is_protected() == target.protect {
         return current;
     }
@@ -199,7 +198,6 @@ fn apply_ex_style_now(hwnd: HWND, config: &StealthConfig, allow_focus: bool) {
 fn register_window_target(hwnd: HWND, config: &StealthConfig, allow_focus: bool) -> AffinityTarget {
     let affinity = AffinityTarget {
         protect: config.exclude_from_capture,
-        prefer_monitor: config.evasion_mode,
     };
     if let Ok(mut targets) = window_targets().lock() {
         targets.insert(
@@ -912,20 +910,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_protection_prefers_exclude_normally_and_monitor_with_evasion() {
+    fn capture_protection_always_prefers_capture_exclusion_with_monitor_fallback() {
         assert_eq!(
-            capture_affinity_plan(true, false),
+            capture_affinity_plan(true),
             &[AffinityMode::Exclude, AffinityMode::Monitor][..]
         );
-        assert_eq!(
-            capture_affinity_plan(true, true),
-            &[AffinityMode::Monitor, AffinityMode::Exclude][..]
-        );
-        assert_eq!(
-            capture_affinity_plan(false, false),
-            &[AffinityMode::Off][..]
-        );
-        assert_eq!(capture_affinity_plan(false, true), &[AffinityMode::Off][..]);
+        assert_eq!(capture_affinity_plan(false), &[AffinityMode::Off][..]);
         assert_eq!(
             AffinityMode::Exclude.api_value().0,
             WDA_EXCLUDEFROMCAPTURE.0
