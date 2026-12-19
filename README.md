@@ -57,6 +57,12 @@ In **Audio & Whisper**, choose **Conversation** for a 600 ms pause or **Dictatio
 
 To revisit Setup, open **Preferences → Guide & Logs → Start from Onboarding**.
 
+## Import a résumé
+
+Open **Preferences → Skills & Profile**. Drop a résumé onto the window or select **Browse files**. Choose one PDF, Word (.docx or .doc), UTF-8 text or Markdown file up to 10 MB. For Google Docs, download a Word or PDF copy first. PDFs can have up to 50 pages. Scanned documents need a searchable text layer. If the text exceeds 50,000 characters, paste selected highlights instead.
+
+Check the extracted text in **Resume summary**. Edit it, use **Undo import** to restore the previous text, or select **Save Local Profile**. The importer reads the file on your PC and saves only the profile text. To share a field with a chat, select it in **Review**.
+
 ## Choose where data goes
 
 - **Answers** use enabled providers with the required configuration. Check **Preferences → AI Models → Answer order** for the order in which Rustcluely can try them. When none are ready, the app explains what to configure and leaves the request unsent.

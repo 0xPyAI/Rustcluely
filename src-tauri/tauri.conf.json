@@ -63,6 +63,7 @@
         "label": "settings",
         "title": "Rustcluely · Preferences",
         "url": "index.html#settings",
+        "dragDropEnabled": false,
         "width": 720,
         "height": 560,
         "resizable": false,

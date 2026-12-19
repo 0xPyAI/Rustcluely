@@ -233,9 +233,6 @@ export function createHudClient(currentChat: () => string | null = () => null) {
       const requestId = crypto.randomUUID();
       return invoke('solve_dropped_file', { requestId, path, sessionId: currentChat() });
     },
-    async readDroppedText(path: string): Promise<string> {
-      return invoke<string>('read_dropped_text', { path });
-    },
     async listWhisperModels(): Promise<WhisperModelSpec[]> {
       return invoke<WhisperModelSpec[]>('list_whisper_models');
     },

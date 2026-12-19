@@ -68,6 +68,7 @@
   );
   let downloadProgress = $state<ModelDownloadProgress | null>(null);
   let appLogs = $state<LogEntry[]>([]);
+  let profileReady = $state(!desktop);
   let profile = $state<CandidateProfile>({ resumeSummary: '', targetRole: '', jobDescription: '' });
   let listening = $state(false);
   let answerOpen = $state(false);
@@ -232,22 +233,10 @@
 
   async function handleDroppedFiles(paths: string[]) {
     const firstPath = paths[0];
-    if (!firstPath || (paused && surface !== "settings")) return;
+    if (!firstPath || paused || (surface !== 'pill' && surface !== 'answer')) return;
 
     try {
-      if (surface === 'settings') {
-        const text = await hud.readDroppedText(firstPath);
-        const nextProfile: CandidateProfile = {
-          ...profile,
-          resumeSummary: text.trim(),
-        };
-        profile = nextProfile;
-        await hud.saveCandidateProfile(nextProfile);
-        const fileName = firstPath.split(/[/\\]/).pop() ?? 'file';
-        showDropFeedback(`Loaded resume from ${fileName}`);
-      } else if (surface === 'pill' || surface === 'answer') {
-        await hud.solveDroppedFile(firstPath);
-      }
+      await hud.solveDroppedFile(firstPath);
     } catch (err) {
       showDropFeedback(err instanceof Error ? err.message : String(err));
     }
@@ -411,7 +400,22 @@
   onMount(() => {
     // Browser previews use the URL hash and defaults. There is no native event bridge there.
     if (!desktop) return dismissFeedback;
+    let profileLoading = false;
+    async function loadProfile() {
+      if (surface !== 'settings' || profileReady || profileLoading) return;
+      profileLoading = true;
+      try {
+        profile = await hud.getCandidateProfile();
+        profileReady = true;
+      } catch {
+        showDropFeedback('Could not load your profile. Reopen Preferences to retry.');
+      } finally {
+        profileLoading = false;
+      }
+    }
+    void loadProfile();
     const onWindowFocus = () => {
+      void loadProfile();
       void refreshLiveReadiness();
     };
     const onDocumentVisibility = () => {
@@ -604,7 +608,7 @@
       await unlistenPromise.catch(() => []);
       try {
         await readDesktopState();
-        if (surface === 'settings' || surface === 'answer') profile = await hud.getCandidateProfile();
+        if (surface === 'answer') profile = await hud.getCandidateProfile();
         if (surface === 'settings') {
           appLogs = await hud.getAppLogs();
         }
@@ -824,7 +828,7 @@
     {updateState}
     requestedTab={requestedSettingsTab}
     logs={appLogs}
-    {fileDragActive}
+    {profileReady}
     {dropFeedback}
     onCheckForUpdate={() => void hud.checkForUpdate().then((st) => (updateState = st)).catch(() => {})}
     onInstallUpdate={() => void hud.installAppUpdate().then((st) => (updateState = st)).catch(() => {})}
@@ -842,9 +846,10 @@
     onCopyText={handleCopy}
     onOpenUrl={(url) => runDesktopAction(() => hud.openExternalUrl(url))}
     onTestRoute={desktop ? hud.testAiRoute : undefined}
-    onSaveProfile={(nextProfile) => {
+    onSaveProfile={async (nextProfile) => {
+      if (!desktop) throw new Error(previewNotice);
+      await hud.saveCandidateProfile(nextProfile);
       profile = nextProfile;
-      runDesktopAction(() => hud.saveCandidateProfile(nextProfile));
     }}
     onResetDefaults={() =>
       runDesktopAction(() => hud.resetSettingsToDefaults().then((boot) => {

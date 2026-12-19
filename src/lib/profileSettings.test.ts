@@ -1,11 +1,20 @@
 // @vitest-environment jsdom
 import { flushSync, mount, unmount } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { defaultSettings } from '../stores/app.svelte';
 import SettingsDrawer from '../windows/SettingsDrawer.svelte';
+import desktopConfig from '../../src-tauri/tauri.conf.json';
 import type { CandidateProfile } from './types';
 
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...(await original<typeof import('@tauri-apps/api/core')>()),
+  isTauri: () => true,
+  invoke,
+}));
+
 function mountSkillsProfileTab(initialProfile: CandidateProfile) {
+  invoke.mockReset();
   const target = document.createElement('div');
   document.body.appendChild(target);
   const onSaveProfile = vi.fn();
@@ -29,21 +38,39 @@ function mountSkillsProfileTab(initialProfile: CandidateProfile) {
   });
   flushSync();
 
-  const skillsTab = Array.from(target.querySelectorAll('button')).find((b) =>
-    b.textContent?.includes('Skills & Profile')
-  ) as HTMLButtonElement;
-  skillsTab.click();
-  flushSync();
+  onTestFinished(async () => {
+    await unmount(instance);
+    target.remove();
+  });
 
+  function click(text: string) {
+    const button = Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.includes(text))!;
+    button.click();
+    flushSync();
+  }
+  click('Skills & Profile');
   return {
     target,
     onSaveProfile,
-    done() {
-      unmount(instance);
-      target.remove();
-    },
+    click,
+    resume: () => target.querySelector<HTMLTextAreaElement>('textarea[aria-label="Resume Summary"]')!,
+    picker: () => target.querySelector<HTMLInputElement>('input[type=file]')!,
   };
 }
+
+function drop(...files: File[]) {
+  const event = new Event('drop', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'dataTransfer', { value: { types: ['Files'], files } });
+  window.dispatchEvent(event);
+  flushSync();
+  expect(event.defaultPrevented).toBe(true);
+}
+
+const initial = {
+  targetRole: 'Data Engineer',
+  resumeSummary: 'Original resume',
+  jobDescription: 'Design pipelines',
+};
 
 describe('Candidate profile Job Description in Settings', () => {
   it('renders and saves jobDescription alongside targetRole and resumeSummary', () => {
@@ -82,7 +109,123 @@ describe('Candidate profile Job Description in Settings', () => {
       jobDescription: 'Own Rust + Tauri desktop capture and low-latency audio routing',
     });
     expect(ui.target.textContent).toContain('Saved profile locally');
+  });
+});
 
-    ui.done();
+describe('Resume file import', () => {
+  it('lets the Preferences webview handle file drops without changing chat drop handling', () => {
+    const domDropWindows = desktopConfig.app.windows
+      .filter((window) => window.dragDropEnabled === false)
+      .map((window) => window.label);
+    expect(domDropWindows).toEqual(['settings']);
+  });
+
+  it('blocks duplicate drops and prevents saving until the file has finished loading', async () => {
+    const ui = mountSkillsProfileTab(initial);
+    let finish!: (text: string) => void;
+    invoke.mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+    drop(new File(['first'], 'first.pdf'));
+    drop(new File(['second'], 'second.pdf'));
+    ui.click('Save Local Profile');
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    expect(ui.resume().disabled).toBe(true);
+    expect(ui.onSaveProfile).not.toHaveBeenCalled();
+    finish('First resume');
+    await vi.waitFor(() => expect(ui.resume().value).toBe('First resume'));
+    expect(ui.resume().disabled).toBe(false);
+  });
+
+  it('opens Skills & Profile on drop, keeps other drafts, and only saves on request', async () => {
+    const ui = mountSkillsProfileTab(initial);
+    const role = ui.target.querySelector<HTMLInputElement>('[aria-label="Target Role"]')!;
+    role.value = 'Updated role';
+    role.dispatchEvent(new Event('input', { bubbles: true }));
+    ui.click('AI Models');
+    expect(ui.resume()).toBeNull();
+
+    invoke.mockResolvedValueOnce('Sample Candidate\nSystems Engineer');
+    const file = new File(['synthetic PDF'], 'sample.PDF');
+    drop(file);
+    await vi.waitFor(() => expect(ui.resume().value).toBe('Sample Candidate\nSystems Engineer'));
+    expect(invoke).toHaveBeenCalledWith('import_resume', await file.arrayBuffer(), {
+      headers: { 'x-resume-format': 'pdf' },
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(ui.target.textContent).toContain('sample.PDF');
+    expect(ui.onSaveProfile).not.toHaveBeenCalled();
+
+    ui.resume().value = 'Reviewed summary';
+    ui.resume().dispatchEvent(new Event('input', { bubbles: true }));
+    ui.click('AI Models');
+    ui.click('Skills & Profile');
+    expect(ui.resume().value).toBe('Reviewed summary');
+    ui.click('Save Local Profile');
+    expect(ui.onSaveProfile).toHaveBeenCalledWith({
+      ...initial, targetRole: 'Updated role', resumeSummary: 'Reviewed summary',
+    });
+    expect(ui.target.textContent).not.toContain('Undo import');
+  });
+
+  it.each(['docx', 'doc', 'txt', 'md', 'markdown'])('accepts .%s via Browse files and supports undo', async (format) => {
+    const ui = mountSkillsProfileTab(initial);
+    ui.resume().value = 'Uncommitted highlights';
+    ui.resume().dispatchEvent(new Event('input', { bubbles: true }));
+    const picker = ui.picker();
+    const click = vi.spyOn(picker, 'click').mockImplementation(() => {});
+    ui.click('Browse files');
+    expect(click).toHaveBeenCalledOnce();
+    expect(picker.accept.split(',')).toContain('.' + format);
+    const file = new File(['test'], 'sample.' + format);
+    Object.defineProperty(picker, 'files', { value: [file] });
+    invoke.mockResolvedValueOnce('Extracted text');
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(ui.resume().value).toBe('Extracted text'));
+    expect(invoke).toHaveBeenCalledWith('import_resume', await file.arrayBuffer(), {
+      headers: { 'x-resume-format': format },
+    });
+    ui.click('Undo import');
+    expect(ui.resume().value).toBe('Uncommitted highlights');
+    expect(ui.onSaveProfile).not.toHaveBeenCalled();
+  });
+
+  it('rejects multiple, oversized, empty and unsupported files before reading any bytes', async () => {
+    const ui = mountSkillsProfileTab(initial);
+    const sample = new File(['text'], 'one.txt');
+    const large = new File(['text'], 'large.pdf');
+    Object.defineProperty(large, 'size', { value: 10 * 1024 * 1024 + 1 });
+    drop(sample, sample);
+    expect(ui.target.textContent).toContain('one resume file');
+    for (const [file, message] of [
+      [new File(['x'], 'cv.exe'), 'Choose a PDF'],
+      [new File([], 'cv.docx'), 'file is empty'],
+      [large, '10 MB'],
+    ] as const) {
+      drop(file);
+      await vi.waitFor(() => expect(ui.target.querySelector('[role=alert]')?.textContent).toContain(message));
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    expect(ui.resume().value).toBe(initial.resumeSummary);
+    expect(ui.onSaveProfile).not.toHaveBeenCalled();
+  });
+
+  it('keeps current text on a failed parse and shows a save failure without clearing the draft', async () => {
+    const ui = mountSkillsProfileTab(initial);
+    invoke.mockRejectedValueOnce('No readable text found.');
+    drop(new File(['image'], 'scan.pdf'));
+    await vi.waitFor(() => expect(ui.target.textContent).toContain('No readable text'));
+    expect(ui.resume().value).toBe(initial.resumeSummary);
+    expect(ui.onSaveProfile).not.toHaveBeenCalled();
+
+    invoke.mockResolvedValueOnce('Reviewed text');
+    drop(new File(['word'], 'cv.docx'));
+    await vi.waitFor(() => expect(ui.resume().value).toBe('Reviewed text'));
+    ui.onSaveProfile.mockRejectedValueOnce(new Error('Save failed'));
+    ui.click('Save Local Profile');
+    await vi.waitFor(() => expect(ui.target.textContent).toContain('Save failed'));
+    expect(ui.target.textContent).not.toContain('Saved profile locally');
+    expect(ui.resume().value).toBe('Reviewed text');
+    ui.click('Save Local Profile');
+    expect(ui.target.textContent).toContain('Saved profile locally');
+    expect(ui.onSaveProfile).toHaveBeenLastCalledWith({ ...initial, resumeSummary: 'Reviewed text' });
   });
 });

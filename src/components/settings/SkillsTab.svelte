@@ -1,11 +1,10 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import { Info } from 'lucide-svelte';
   import DropdownMenu from '../DropdownMenu.svelte';
   import { clonePlain } from '../../lib/clone';
   import { BUILTIN_SKILLS, CODING_LANGUAGES } from '../../lib/catalog';
   import type { Controls } from '../../lib/controls';
-  import type { AppSettings, CandidateProfile } from '../../lib/types';
+  import type { AppSettings } from '../../lib/types';
 
   interface Props {
     draft: AppSettings;
@@ -13,8 +12,6 @@
     controls: Controls;
     openInfoKey: string | null;
     toggleInfo: (key: string) => void;
-    profile: CandidateProfile;
-    onSaveProfile: (profile: CandidateProfile) => void;
   }
 
   let {
@@ -23,22 +20,7 @@
     controls,
     openInfoKey,
     toggleInfo,
-    profile,
-    onSaveProfile,
   }: Props = $props();
-
-  let profileDraft = $state<CandidateProfile>(untrack(() => clonePlain(profile)));
-  let profileStatus = $state<string | null>(null);
-  let profileStatusTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastProfileJson = '';
-
-  $effect(() => {
-    const incomingProfile = JSON.stringify(profile);
-    if (incomingProfile !== lastProfileJson) {
-      lastProfileJson = incomingProfile;
-      profileDraft = clonePlain(profile);
-    }
-  });
 </script>
 
         <div class="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
@@ -286,59 +268,5 @@
                 How it works: when enabled and ticked on a snippet in the Code Sidebar, Windows installs a temporary low-level keyboard hook that intercepts printable letters, numbers, and Space (ignoring Ctrl/Alt/Win shortcuts) and types one character of the selected snippet per tap at your exact hand pace, pausing whenever you stop. Press Esc or untick the snippet box to stop anytime.
               </p>
             {/if}
-          </div>
-
-          <div class="pt-3 border-t border-white/10 space-y-2">
-            <div class="flex items-center gap-1.5 font-medium">
-              <span>Your Resume & Role Context (Optional)</span>
-              <button type="button" onclick={() => toggleInfo('profile')} class="text-slate-400 hover:text-emerald-300 cursor-pointer" title="What does this do?">
-                <Info class="w-3.5 h-3.5" />
-              </button>
-            </div>
-            {#if openInfoKey === 'profile'}
-              <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                Your profile is saved on this PC. Use Review in a chat to share individual fields with its providers. New chats start with all fields off.
-              </p>
-            {/if}
-            <input
-              type="text"
-              aria-label="Target Role"
-              bind:value={profileDraft.targetRole}
-              placeholder="Target Role (e.g. Senior Systems Engineer)"
-              class="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] text-slate-100 outline-none focus:border-emerald-400/50"
-            />
-            <textarea
-              rows="3"
-              aria-label="Resume Summary"
-              bind:value={profileDraft.resumeSummary}
-              placeholder="Add résumé highlights or projects for chats you choose…"
-              class="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] text-slate-100 outline-none focus:border-emerald-400/50 resize-none"
-            ></textarea>
-            <textarea
-              rows="3"
-              aria-label="Job Description"
-              bind:value={profileDraft.jobDescription}
-              placeholder="Job description or requirements (share per chat in Review)"
-              class="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] text-slate-100 outline-none focus:border-emerald-400/50 resize-none"
-            ></textarea>
-            <div class="flex items-center gap-3">
-              <button
-                type="button"
-                onclick={() => {
-                  onSaveProfile(clonePlain(profileDraft));
-                  profileStatus = 'Saved profile locally';
-                  if (profileStatusTimer) clearTimeout(profileStatusTimer);
-                  profileStatusTimer = setTimeout(() => {
-                    profileStatus = null;
-                  }, 3000);
-                }}
-                class="rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 px-3 py-1 text-[11px] font-medium text-emerald-200 cursor-pointer"
-              >
-                Save Local Profile
-              </button>
-              {#if profileStatus}
-                <span class="text-[11px] text-emerald-300">{profileStatus}</span>
-              {/if}
-            </div>
           </div>
         </div>

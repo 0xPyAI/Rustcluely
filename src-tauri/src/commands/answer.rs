@@ -466,8 +466,3 @@ pub async fn solve_dropped_file(
     )
     .await
 }
-
-#[tauri::command]
-pub fn read_dropped_text(path: String) -> Result<String, String> {
-    read_dropped_text_file(&PathBuf::from(path))
-}

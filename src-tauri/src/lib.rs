@@ -33,7 +33,7 @@ use config::chats::{
 use config::secrets;
 use config::settings::{AppSettings, LlmProviderId, WhisperModelId, load_settings, save_settings};
 use logger::LogEntry;
-use pipeline::{CaptureSummary, PipelineRuntime, PromptRunInput, read_dropped_text_file};
+use pipeline::{CaptureSummary, PipelineRuntime, PromptRunInput};
 use platform::traits::{CaptureRect, KeyTyper, StealthStatus, TyperOptions};
 use serde::Serialize;
 use skills::loader::save_custom_skill;
@@ -490,7 +490,6 @@ pub fn run() {
             capture_and_solve,
             ask_ai_prompt,
             solve_dropped_file,
-            read_dropped_text,
             list_whisper_models,
             benchmark_voice_model,
             download_whisper_model,
@@ -503,6 +502,7 @@ pub fn run() {
             log_frontend_event,
             open_external_url,
             test_ai_route,
+            import_resume,
             get_candidate_profile,
             save_candidate_profile,
             list_provider_models,

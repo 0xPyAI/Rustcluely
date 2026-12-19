@@ -45,6 +45,13 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 whisper-rs = "0.16"
 tauri-plugin-updater = "2"
+pdf-extract = "0.12.1"
+undoc = { version = "0.31.1", default-features = false, features = ["docx", "doc", "codepages"] }
+
+[dev-dependencies]
+# Generate in-memory Word fixtures using the same container crates as undoc.
+cfb = "0.17"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.27"

@@ -6,6 +6,7 @@
   import AboutTab from '../components/settings/AboutTab.svelte';
   import LogsTab from '../components/settings/LogsTab.svelte';
   import ModelsTab from '../components/settings/ModelsTab.svelte';
+  import ProfileEditor from '../components/settings/ProfileEditor.svelte';
   import SkillsTab from '../components/settings/SkillsTab.svelte';
   import StealthTab from '../components/settings/StealthTab.svelte';
   import VoiceTab from '../components/settings/VoiceTab.svelte';
@@ -57,7 +58,7 @@
     updateState?: AppUpdateState | null;
     requestedTab?: { tab: 'about'; tick: number } | null;
     logs?: LogEntry[];
-    fileDragActive?: boolean;
+    profileReady?: boolean;
     dropFeedback?: string | null;
     onSave: (next: AppSettings) => void;
     onRemoveKey?: (id: string) => Promise<void>;
@@ -90,7 +91,7 @@
     onOpenUrl?: (url: string) => void;
     /** Sends one short prompt through a route; throws with the reason on failure. */
     onTestRoute?: (route: ProviderRoute, key?: string) => Promise<RouteTestReport>;
-    onSaveProfile: (profile: CandidateProfile) => void;
+    onSaveProfile: (profile: CandidateProfile) => void | Promise<void>;
     onResetDefaults?: () => void;
     onRestartOnboarding?: () => void;
     onClose: () => void;
@@ -110,7 +111,7 @@
     updateState = null,
     requestedTab = null,
     logs = [],
-    fileDragActive = false,
+    profileReady = true,
     dropFeedback = null,
     onSave,
     onRemoveKey,
@@ -137,6 +138,7 @@
     onQuit,
   }: Props = $props();
 
+  let settingsBody: HTMLDivElement;
   let activeTab = $state<'models' | 'voice' | 'skills' | 'stealth' | 'logs' | 'about'>('models');
   let openInfoKey = $state<string | null>(null);
   let resetBanner = $state<string | null>(null);
@@ -233,7 +235,7 @@
 
 <div class="w-full h-full p-2">
   <div
-    class="hud-surface w-full h-full rounded-2xl flex flex-col overflow-hidden text-slate-100 {draft.stealth.opaqueMode ? 'opaque-mode' : ''} {fileDragActive ? 'ring-1 ring-emerald-400/75' : ''}"
+    class="hud-surface w-full h-full rounded-2xl flex flex-col overflow-hidden text-slate-100 {draft.stealth.opaqueMode ? 'opaque-mode' : ''}"
   >
     <!-- Header -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -372,11 +374,7 @@
       </div>
     {/if}
 
-    {#if fileDragActive}
-      <div class="px-4 py-1.5 bg-emerald-500/15 border-b border-emerald-400/30 text-[11px] font-medium text-emerald-200 shrink-0">
-        Drop .txt / .md resume file to import into Candidate Profile
-      </div>
-    {:else if dropFeedback}
+    {#if dropFeedback}
       <div class="px-4 py-1.5 bg-emerald-500/10 border-b border-emerald-400/20 text-[11px] text-emerald-200 shrink-0">
         {dropFeedback}
       </div>
@@ -397,6 +395,7 @@
           type="button"
           onclick={() => {
             activeTab = tab.id as typeof activeTab;
+            settingsBody.scrollTop = 0;
             if (tab.id === 'logs') onRefreshLogs?.();
           }}
           class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer shrink-0 {activeTab === tab.id
@@ -410,7 +409,18 @@
     </div>
 
     <!-- Body -->
-    <div class="flex-1 overflow-y-auto hud-scroll p-4 space-y-4 text-xs">
+    <div bind:this={settingsBody} class="flex-1 overflow-y-auto hud-scroll p-4 space-y-4 text-xs">
+      <!-- Keep the draft mounted when switching tabs. Windows file drops use DOM File objects here. -->
+      <ProfileEditor
+        visible={activeTab === 'skills'}
+        {profile}
+        {profileReady}
+        {onSaveProfile}
+        onReveal={() => {
+          activeTab = 'skills';
+          settingsBody.scrollTop = 0;
+        }}
+      />
       {#if activeTab === 'models'}
         <ModelsTab
           {draft}
@@ -446,7 +456,7 @@
           {commit}
         />
       {:else if activeTab === 'skills'}
-        <SkillsTab {draft} {commit} {controls} {openInfoKey} {toggleInfo} {profile} {onSaveProfile} />
+        <SkillsTab {draft} {commit} {controls} {openInfoKey} {toggleInfo} />
       {:else if activeTab === 'stealth'}
         <StealthTab {draft} {commit} {controls} {openInfoKey} {toggleInfo} />
       {:else if activeTab === 'logs'}
