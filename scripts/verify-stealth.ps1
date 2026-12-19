@@ -226,6 +226,19 @@ $asciiBrand = [regex]::Matches($shadowLatin, '(?i)rustcluely|0xpyai').Count
 $utf16Brand = [regex]::Matches($shadowLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
 Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "shadow binary has no ASCII or UTF-16 product string ($asciiBrand ASCII, $utf16Brand UTF-16)"
 
+$launcherPath = Join-Path $env:LOCALAPPDATA 'HostLauncher\HostLauncher.exe'
+Check (Test-Path -LiteralPath $launcherPath) 'neutral launcher copy exists'
+if (Test-Path -LiteralPath $launcherPath) {
+    $launcherVersion = (Get-Item -LiteralPath $launcherPath).VersionInfo
+    Check ($launcherVersion.ProductName -eq 'UtilityApp' -and $launcherVersion.CompanyName -eq 'Vendor' -and [string]$launcherVersion.LegalCopyright -notmatch $productPattern) 'neutral launcher metadata is neutral'
+    $launcherBytes = [System.IO.File]::ReadAllBytes($launcherPath)
+    $launcherLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($launcherBytes)
+    $launcherAscii = [regex]::Matches($launcherLatin, '(?i)rustcluely|0xpyai').Count
+    $launcherUtf16 = [regex]::Matches($launcherLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
+    Check ($launcherAscii -eq 0 -and $launcherUtf16 -eq 0) "neutral launcher binary has no product string ($launcherAscii ASCII, $launcherUtf16 UTF-16)"
+    Check ($launcherBytes.Length -eq $shadowBytes.Length - 32) 'neutral launcher length matches the shadow source length'
+}
+
 $webviewMain = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
     Where-Object { $_.CommandLine -match [regex]::Escape($hostProc.ProcessName) -and $_.CommandLine -notmatch '--type=' } |
     Select-Object -First 1

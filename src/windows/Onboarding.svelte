@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../lib/brand.svelte';
   import { defaultControls, assigned, withKey, type Controls } from '../lib/controls';
   import logo from '../assets/app-logo.svg';
   import OfflineVoiceModels from '../components/OfflineVoiceModels.svelte';
@@ -225,7 +226,7 @@
         </div>
         <div class="flex flex-col items-center text-center gap-3">
           <img src={logo} alt="" draggable="false" class="size-20 shadow-xl shadow-orange-950/20" />
-          <h1 class="text-3xl font-semibold tracking-tight text-white">Rustcluely</h1>
+          <h1 class="text-3xl font-semibold tracking-tight text-white">{brand.name}</h1>
           <p class="text-sm text-slate-400">Code, screen text and voice in one workspace.</p>
         </div>
         <div class="flex justify-center"><ProjectByline {onOpenUrl} /></div>
@@ -243,7 +244,7 @@
               <GripHorizontal class="w-3.5 h-3.5 text-slate-500" />
               <img src={logo} alt="" draggable="false" class="size-8" />
               <div>
-                <div class="text-sm font-semibold tracking-tight text-white leading-tight">Rustcluely</div>
+                <div class="text-sm font-semibold tracking-tight text-white leading-tight">{brand.name}</div>
                 <div class="text-[9px] font-mono text-slate-400 leading-tight">Setup</div>
               </div>
             </div>
@@ -278,13 +279,13 @@
             <div class="space-y-4">
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <h1 class="text-[22px] font-semibold tracking-tight text-white">Welcome to Rustcluely</h1>
+                  <h1 class="text-[22px] font-semibold tracking-tight text-white">Welcome to {brand.name}</h1>
                   {#if githubStats}
                     <button
                       type="button"
                       onclick={() => onOpenUrl?.(githubStats.repoUrl)}
                       class="inline-flex items-center gap-1.5 text-[11px] text-slate-300 hover:text-orange-200 cursor-pointer"
-                      title="Open Rustcluely on GitHub"
+                      title="Open {brand.name} on GitHub"
                     >
                       <Star class="size-3 text-amber-300" /> {githubStats.stars.toLocaleString()}
                       <Download class="size-3 ml-1" /> {githubStats.downloads.toLocaleString()}
@@ -374,7 +375,7 @@
               {#if activeProvider === 'ollama'}
                 <div class="rounded-xl border border-white/10 bg-black/30 px-3.5 py-3 text-[11px] text-slate-300">
                   Start Ollama and load <span class="font-mono text-orange-300">{draft.routes.find((r) => r.provider === 'ollama')?.model}</span>.
-                  Rustcluely connects to <span class="font-mono text-orange-300 break-all">{draft.routes.find((r) => r.provider === 'ollama')?.baseUrl || 'http://127.0.0.1:11434'}</span>.
+                  {brand.name} connects to <span class="font-mono text-orange-300 break-all">{draft.routes.find((r) => r.provider === 'ollama')?.baseUrl || 'http://127.0.0.1:11434'}</span>.
                 </div>
               {:else}
                 <div class="rounded-xl border border-white/10 bg-black/30 p-3.5 space-y-2">
@@ -534,7 +535,7 @@
               onclick={finish}
               class="inline-flex items-center gap-1.5 rounded-xl bg-orange-300 hover:bg-orange-200 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors cursor-pointer"
             >
-              Launch Rustcluely <ArrowRight class="w-3.5 h-3.5" />
+              Launch {brand.name} <ArrowRight class="w-3.5 h-3.5" />
             </button>
           {/if}
         </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../lib/brand.svelte';
   import { defaultControls, assigned, withKey, type Controls } from '../lib/controls';
   import PauseControl from '../components/PauseControl.svelte';
   import logo from '../assets/app-logo.svg';
@@ -177,7 +178,7 @@
       class="flex items-center gap-1 pl-0.5 pr-1 py-1 cursor-grab active:cursor-grabbing shrink-0"
       title={dropFeedback ?? stealth.summary}
     >
-      <img src={logo} alt="Rustcluely" draggable="false" class="size-5 pointer-events-none" />
+      <img src={logo} alt={brand.name} draggable="false" class="size-5 pointer-events-none" />
       <span
         class="h-2 w-2 rounded-full pointer-events-none transition-colors {settings.stealth.clickThrough
           ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.75)]'
@@ -381,7 +382,7 @@
           onHideAll();
         }}
         class="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-slate-100 transition-colors cursor-pointer"
-        title={withKey(controls,'visibility','Hide Rustcluely') + (assigned(controls,'panic') ? ' · Clear chats ' + assigned(controls,'panic') : '')}
+        title={withKey(controls,'visibility','Hide ' + brand.name) + (assigned(controls,'panic') ? ' · Clear chats ' + assigned(controls,'panic') : '')}
       >
         <EyeOff class="w-3.5 h-3.5" />
       </button>

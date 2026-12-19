@@ -1,10 +1,11 @@
 import type { ShortcutStatus } from './types';
+import { brand } from './brand.svelte';
 
 export const shortcutActions: Record<string,string> = {
   voice: 'Start or stop voice',
   snap: 'Capture full screen',
   snip: 'Select a region',
-  visibility: 'Show or hide Rustcluely',
+  get visibility() { return 'Show or hide ' + brand.name; },
   click_through: 'Toggle click-through',
   chat_focus: 'Open chat',
   settings: 'Open or close Preferences',

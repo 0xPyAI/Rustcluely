@@ -8,6 +8,7 @@
   import { previewVoiceModels } from './lib/voiceModels';
   import { clonePlain } from './lib/clone';
   import { setProductMask } from './lib/productMask';
+  import { brand, setBrand } from './lib/brand.svelte';
   import { applyAnswerDelta, mergeBackendChats, upsertAnswerInit } from './lib/chatSync';
   import { checkAiReadiness, checkVoiceReadiness } from './lib/readiness';
   import { createSingleFlight } from './lib/singleFlight';
@@ -54,7 +55,7 @@
   const surface = resolveSurface();
   const hud = createHudClient(() => bootLoaded ? activeChatId : null);
   const desktop = isTauri();
-  const previewNotice = 'Desktop preview. Open Rustcluely on Windows to use this action.';
+  const previewNotice = `Desktop preview. Open ${brand.name} on Windows to use this action.`;
 
   let settings = $state<AppSettings>(clonePlain(defaultSettings));
   let stealth = $state<StealthStatus>({
@@ -135,12 +136,13 @@
 
   function syncProductIdentity(evasion: boolean) {
     if (!desktop) return;
-    document.title = evasion ? 'Notes' : 'Rustcluely';
+    document.title = evasion ? 'Notes' : brand.name;
     setProductMask(evasion);
   }
 
   function applyBoot(boot: Awaited<ReturnType<typeof hud.bootstrap>>) {
     settings = boot.settings;
+    setBrand(boot.brandName, boot.brandHandle);
     syncProductIdentity(boot.settings.stealth.evasionMode);
     stealth = boot.stealth;
     answerOpen = boot.visibility.answerOpen;
@@ -810,7 +812,7 @@
     />
   {:catch}
     <div role="alert" class="hud-surface p-4 text-slate-100">
-      Rustcluely couldn’t open the chat. Restart the app to try again.
+      {brand.name} couldn’t open the chat. Restart the app to try again.
     </div>
   {/await}
 {:else if surface === 'snipper'}

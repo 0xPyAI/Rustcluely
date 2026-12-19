@@ -1,3 +1,5 @@
+import { setBrand } from './brand.svelte';
+setBrand('Rustcluely', '0xPyAI');
 // @vitest-environment jsdom
 import { flushSync, mount, unmount } from 'svelte';
 import { expect, it, vi } from 'vitest';

@@ -34,6 +34,8 @@ import type {
 export interface AppBootstrapPayload {
   paused?: boolean;
   storageWarning?: string | null;
+  brandName?: string;
+  brandHandle?: string;
   shortcutStatus?: ShortcutStatus[];
   voiceShortcut: string | null;
   os: string;

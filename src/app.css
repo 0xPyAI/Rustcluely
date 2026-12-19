@@ -5,7 +5,7 @@
 @import "tailwindcss";
 
 @font-face {
-  font-family: "RustcluelySystemInter";
+  font-family: "AssistantSystemInter";
   src: local("Inter");
 }
 
@@ -17,7 +17,7 @@
     --hud-opaque-bg: #11141b;
     --hud-border: rgba(255, 255, 255, 0.12);
     --hud-border-subtle: rgba(255, 255, 255, 0.07);
-    font-family: "RustcluelySystemInter", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-family: "AssistantSystemInter", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   }
 
   html,

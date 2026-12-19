@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../../lib/brand.svelte';
   import { RefreshCw, RotateCcw, Sparkles, Trash2 } from 'lucide-svelte';
   import { withKey, type Controls } from '../../lib/controls';
   import type { LogEntry } from '../../lib/types';
@@ -34,12 +35,12 @@
         <div class="space-y-3">
           <div class="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-2">
             <div class="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
-              Getting started with Rustcluely
+              Getting started with {brand.name}
             </div>
             <ol class="list-decimal list-inside space-y-1 text-[11px] text-slate-300 leading-relaxed">
               <li>Enable a provider under <strong class="text-white">AI Models</strong>. Enter your key if needed, then click <strong class="text-white">Test</strong>.</li>
               <li>Use {withKey(controls, 'pause', 'Pause all')} to stop processing. Edit global shortcuts under <strong>Stealth &amp; Keys</strong>.</li>
-              <li>Pick a skill and language on the toolbar. Drag the Rustcluely icon to move it.</li>
+              <li>Pick a skill and language on the toolbar. Drag the {brand.name} icon to move it.</li>
               <li>Use {withKey(controls, 'snip', 'Snip')} to select an area or {withKey(controls, 'snap', 'Snap')} for the full screen.</li>
               <li>Set up a speech model in <strong class="text-white">Audio & Whisper</strong>. Use the microphone button{#if voiceShortcut} or press <kbd class="font-mono">{voiceShortcut}</kbd>{/if} to start or stop listening.</li>
               <li>Use {withKey(controls, 'chat_focus', 'Chat')} to ask a question in the current chat. Use the arrows to switch chats.</li>

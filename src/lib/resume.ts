@@ -29,7 +29,7 @@ export async function importResume(file: File): Promise<string> {
   }
   if (file.size === 0) throw new Error('This file is empty. Choose a different resume.');
   if (file.size > maxBytes) throw new Error('Choose a resume file up to 10 MB.');
-  if (!isTauri()) throw new Error('Open Rustcluely on Windows to import a resume.');
+  if (!isTauri()) throw new Error('Open the desktop app on Windows to import a resume.');
 
   // The desktop parser only needs the file contents and format, never its name or path.
   const content = await readBase64(file);

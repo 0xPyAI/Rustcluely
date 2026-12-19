@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../../lib/brand.svelte';
   import { Eye, Info } from 'lucide-svelte';
   import ShortcutEditor from '../ShortcutEditor.svelte';
   import { clonePlain } from '../../lib/clone';
@@ -42,7 +43,7 @@
               </div>
               {#if openInfoKey === 'hideShare'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Windows hides Rustcluely from supported captures, Alt+Tab and Peek previews. Rustcluely verifies the filter and rechecks it after display, sleep and driver changes. Some capture tools can still show the overlay. Check a preview before sharing sensitive content.
+                  Windows hides {brand.name} from supported captures, Alt+Tab and Peek previews. {brand.name} verifies the filter and rechecks it after display, sleep and driver changes. Some capture tools can still show the overlay. Check a preview before sharing sensitive content.
                 </p>
               {/if}
             </div>
@@ -71,7 +72,7 @@
               </div>
               {#if openInfoKey === 'evasion'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Uses per-launch neutral window titles and run folders, renamed helper window classes, a hidden hotkey helper, clean event-loop helper styles, capture exclusion, a fresh renamed release copy with scrubbed brand strings and version details plus random trailing bytes, neutral data and log paths, neutral credential names, a neutral WebView2 profile path, masked page text and attributes with accessibility hidden on the app root, and neutral single-instance kernel objects. Restart Rustcluely after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks, process memory inspection and WebView2 child window classes can still detect it.
+                  Uses per-launch neutral window titles and run folders, renamed helper window classes, a hidden hotkey helper, clean event-loop helper styles, capture exclusion, a fresh renamed release copy with scrubbed brand strings and version details plus random trailing bytes, neutral data and log paths, neutral credential names, a neutral WebView2 profile path, masked page text and attributes with accessibility hidden on the app root, and neutral single-instance kernel objects. Restart {brand.name} after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks, process memory inspection and WebView2 child window classes can still detect it.
                 </p>
               {/if}
             </div>
@@ -129,7 +130,7 @@
               </div>
               {#if openInfoKey === 'keepFocus'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Keep typing in the active app after using a toolbar button. Click a text field to focus Rustcluely.
+                  Keep typing in the active app after using a toolbar button. Click a text field to focus {brand.name}.
                 </p>
               {/if}
             </div>
@@ -158,7 +159,7 @@
               </div>
               {#if openInfoKey === 'clickThrough'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Lets you click buttons behind Rustcluely without moving it. Use {withKey(controls, "click_through", "the click-through toggle")} to turn clicks back on. Settings stays clickable.
+                  Lets you click buttons behind {brand.name} without moving it. Use {withKey(controls, "click_through", "the click-through toggle")} to turn clicks back on. Settings stays clickable.
                 </p>
               {/if}
             </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../lib/brand.svelte';
   import { defaultControls, type Controls } from '../lib/controls';
   import PauseControl from '../components/PauseControl.svelte';
   import ProjectByline from '../components/ProjectByline.svelte';
@@ -244,7 +245,7 @@
       class="px-4 py-3 border-b border-white/10 bg-white/[0.03] flex items-center justify-between select-none cursor-grab active:cursor-grabbing shrink-0"
     >
       <div class="flex items-center gap-2 min-w-0">
-        <img src={logo} alt="Rustcluely" draggable="false" class="size-5 shrink-0 pointer-events-none" />
+        <img src={logo} alt={brand.name} draggable="false" class="size-5 shrink-0 pointer-events-none" />
         <h1 class="text-xs font-semibold tracking-wide uppercase text-slate-200 pointer-events-none shrink-0">
           Preferences
         </h1>
@@ -256,7 +257,7 @@
             type="button"
             onclick={() => onOpenUrl?.(githubStats.repoUrl)}
             class="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 px-2 py-0.5 text-[10px] font-mono text-amber-200 transition-colors cursor-pointer shrink-0"
-            title="Open Rustcluely on GitHub"
+            title={'Open ' + brand.name + ' on GitHub'}
           >
             <Star class="w-3 h-3 text-amber-300 fill-amber-300" />
             <span>{githubStats.stars.toLocaleString()}</span>
@@ -303,7 +304,7 @@
               ? (updateState.error ?? 'Update check failed. Click to retry')
               : updateState?.status === 'up_to_date'
                 ? `On latest version (v${updateState.currentVersion}). Click to check again`
-                : 'Check for the latest Rustcluely version'}
+                : 'Check for the latest ' + brand.name + ' version'}
           >
             <RefreshCw class="w-3 h-3 {updateState?.status === 'checking' ? 'animate-spin' : ''}" />
             <span>

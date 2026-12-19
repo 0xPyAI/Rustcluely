@@ -1,3 +1,5 @@
+import { setBrand } from './brand.svelte';
+setBrand('Rustcluely', '0xPyAI');
 import { flushSync, mount, unmount } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultSettings } from '../stores/app.svelte';

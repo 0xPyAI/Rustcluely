@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../../lib/brand.svelte';
   import { Info } from 'lucide-svelte';
   import DropdownMenu from '../DropdownMenu.svelte';
   import { clonePlain } from '../../lib/clone';
@@ -32,7 +33,7 @@
                   <Info class="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div class="text-[11px] text-slate-400">Tailors how Rustcluely formats solutions</div>
+              <div class="text-[11px] text-slate-400">Tailors how {brand.name} formats solutions</div>
             </div>
             <DropdownMenu
               compact={false}
@@ -233,7 +234,7 @@
             </div>
             {#if openInfoKey === 'trimIndent'}
               <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                VS Code, LeetCode, and online editors auto-indent after Enter. When ON, Rustcluely clears the editor's guessed indent on each newline and types the snippet's exact spaces so Python dedents and brace languages stay aligned.
+                VS Code, LeetCode, and online editors auto-indent after Enter. When ON, {brand.name} clears the editor's guessed indent on each newline and types the snippet's exact spaces so Python dedents and brace languages stay aligned.
               </p>
             {/if}
           </div>

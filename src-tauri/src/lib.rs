@@ -161,6 +161,8 @@ pub struct AppBootstrapPayload {
     pub paused: bool,
     pub storage_warning: Option<String>,
     pub os: &'static str,
+    pub brand_name: String,
+    pub brand_handle: String,
     pub voice_shortcut: Option<String>,
     pub shortcut_status: Vec<shortcuts::Status>,
     pub settings: AppSettings,
@@ -209,6 +211,11 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
+    let (brand_name, brand_handle) = if settings.stealth.evasion_mode {
+        ("Assistant".to_string(), "Assistant".to_string())
+    } else {
+        ("Rustcluely".to_string(), "0xPyAI".to_string())
+    };
     AppBootstrapPayload {
         paused: state.work.paused(),
         storage_warning: state
@@ -217,6 +224,8 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
         os: std::env::consts::OS,
+        brand_name,
+        brand_handle,
         voice_shortcut: shortcut_status
             .iter()
             .find(|s| s.id == "voice")

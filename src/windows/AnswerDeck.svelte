@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { brand } from '../lib/brand.svelte';
   import ChatSharing from '../components/ChatSharing.svelte';
   import type { CandidateProfile, ChatPreview, ImageReview, ProfileSelection } from '../lib/types';
   import { defaultControls, withKey, type Controls } from '../lib/controls';
@@ -361,7 +362,7 @@
     >
       <div class="flex items-center gap-2 min-w-0">
         <GripHorizontal class="w-3.5 h-3.5 text-slate-500 shrink-0 pointer-events-none" />
-        <img src={logo} alt="Rustcluely" draggable="false" class="size-5 shrink-0 pointer-events-none" />
+        <img src={logo} alt="{brand.name}" draggable="false" class="size-5 shrink-0 pointer-events-none" />
 
         <div class="flex items-center gap-0.5 rounded-md border border-white/10 bg-black/30 px-1 py-0.5 shrink-0">
           <button
@@ -656,7 +657,7 @@
         {#if renderedEntries.length === 0}
           <div class="h-full flex flex-col items-center justify-center text-center gap-2 text-slate-400">
             <img src={logo} alt="" draggable="false" class="size-11 mb-1" />
-            <h2 class="text-sm font-semibold text-slate-200">Ask Rustcluely</h2>
+            <h2 class="text-sm font-semibold text-slate-200">Ask {brand.name}</h2>
             <p class="text-xs max-w-xs text-slate-400 leading-relaxed">
               Type a question, drop a file or use <kbd class="font-mono text-orange-200">{withKey(controls,'snip','Snip')}</kbd> to select part of your screen.
             </p>

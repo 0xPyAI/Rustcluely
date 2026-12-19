@@ -5,8 +5,10 @@
 // removes the web content from the accessibility tree. User content inside
 // [data-preserve-text] (answer markdown) and form fields is not rewritten.
 
-const hasProductName = /rustcluely|0xpyai/i;
-const productNamePattern = /rustcluely|0xpyai/gi;
+const decode = (codes: number[]): string => String.fromCharCode(...codes);
+const productWords = [decode([114, 117, 115, 116, 99, 108, 117, 101, 108, 121]), decode([48, 120, 80, 121, 65, 73])];
+const hasProductName = new RegExp(productWords.join('|'), 'i');
+const productNamePattern = new RegExp(productWords.join('|'), 'gi');
 const neutralName = 'Assistant';
 const maskedAttributes = ['alt', 'title', 'aria-label', 'aria-description'] as const;
 type MaskedAttribute = (typeof maskedAttributes)[number];

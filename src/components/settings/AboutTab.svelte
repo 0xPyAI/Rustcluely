@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Download, RefreshCw, Star, X } from 'lucide-svelte';
   import logo from '../../assets/app-logo.svg';
-  import { author, version as packageVersion } from '../../../package.json';
+  import { version as packageVersion } from '../../../package.json';
+  import { brand } from '../../lib/brand.svelte';
   import type { AppUpdateState, GitHubRepoStats } from '../../lib/types';
 
   interface Props {
@@ -30,7 +31,7 @@
                 <img src={logo} alt="" draggable="false" class="size-12 shrink-0" />
                 <div>
                   <div class="flex items-center gap-2">
-                    <h2 class="text-sm font-semibold text-white">Rustcluely</h2>
+                    <h2 class="text-sm font-semibold text-white">{brand.name}</h2>
                     <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-200">
                       v{updateState?.currentVersion ?? packageVersion}
                     </span>
@@ -81,7 +82,7 @@
                 <div class="text-[11px] text-slate-400">
                   {#if updateState?.status === 'disabled'}
                     Installed version <span class="font-mono text-slate-200">v{updateState.currentVersion}</span>.
-                    Update this local build by running a newer Rustcluely installer.
+                    Update this local build by running a newer {brand.name} installer.
                   {:else if updateState?.status === 'available'}
                     New version <span class="font-mono text-emerald-300">v{updateState.availableVersion}</span> is ready to install.
                   {:else if updateState?.status === 'downloading'}
@@ -154,19 +155,19 @@
             <div class="flex items-center justify-between gap-3">
               <div>
                 <h3 class="text-xs font-semibold text-white">Project</h3>
-                <p class="text-[11px] text-slate-300 mt-1">Maintained by @{author} · MIT license</p>
+                <p class="text-[11px] text-slate-300 mt-1">Maintained by @{brand.handle} · MIT license</p>
               </div>
               <button
                 type="button"
-                onclick={() => onOpenUrl?.('https://github.com/' + author)}
+                onclick={() => onOpenUrl?.('https://github.com/' + brand.handle)}
                 class="rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-[11px] font-medium text-slate-100 cursor-pointer"
               >
-                GitHub · @{author}
+                GitHub · @{brand.handle}
               </button>
             </div>
             <div class="border-t border-white/10 pt-2.5 text-[11px] leading-relaxed text-slate-400">
-              <p>Rustcluely stores your chats, settings and profile on this PC. Windows Credential Manager holds your API keys.</p>
-              <p class="mt-1">If Windows blocks typing into an elevated app, Rustcluely copies the snippet for you to paste with <kbd class="font-mono text-slate-200">Ctrl+V</kbd>.</p>
+              <p>{brand.name} stores your chats, settings and profile on this PC. Windows Credential Manager holds your API keys.</p>
+              <p class="mt-1">If Windows blocks typing into an elevated app, {brand.name} copies the snippet for you to paste with <kbd class="font-mono text-slate-200">Ctrl+V</kbd>.</p>
             </div>
           </div>
         </div>
