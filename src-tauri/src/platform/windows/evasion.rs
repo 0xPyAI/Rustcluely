@@ -27,10 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 const APP_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
-const TAURI_WINDOW_CLASS: &str = "Tauri Window";
+/// Window class names registered by the patched tao, wry and tauri-runtime-wry crates.
+const TAURI_WINDOW_CLASS: &str = "HostWindow";
 const HELPER_WINDOW_CLASSES: [&str; 1] = ["global_hotkey_app"];
-const EVENT_LOOP_TARGET_CLASS: &str = "Tao Thread Event Target";
-const SHADOW_DIR_NAME: &str = "RuntimeHost";
+const EVENT_LOOP_TARGET_CLASS: &str = "EventTargetWindow";
+const SHADOW_RUN_DIR_PREFIX: &str = "run-";
 const SHADOW_PROFILE_DIR: &str = "wv";
 const SHADOW_LOCK_FILE: &str = "launch.lock";
 const SHADOW_EXE_STEMS: [&str; 4] = ["HostRuntime", "NativeHost", "WindowHost", "SessionHost"];
@@ -65,40 +66,76 @@ pub fn evasion_enabled_in_settings_raw(raw: &str) -> bool {
 }
 
 fn configured_evasion_enabled() -> bool {
-    let Some(appdata) = std::env::var_os("APPDATA") else {
-        return true;
-    };
-    let path = PathBuf::from(appdata)
-        .join(APP_IDENTIFIER)
-        .join("settings.json");
-    fs::read_to_string(path)
+    let neutral = crate::config::paths::settings_path();
+    if let Ok(raw) = fs::read_to_string(&neutral) {
+        return evasion_enabled_in_settings_raw(&raw);
+    }
+    let legacy = crate::config::paths::legacy_roaming_dir().join("settings.json");
+    fs::read_to_string(legacy)
         .map(|raw| evasion_enabled_in_settings_raw(&raw))
         .unwrap_or(true)
 }
 
 fn shadow_base_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(SHADOW_DIR_NAME)
+    crate::config::paths::local_dir()
+}
+
+fn is_safe_run_dir_name(name: &str) -> bool {
+    let Some(tag) = name.strip_prefix(SHADOW_RUN_DIR_PREFIX) else {
+        return false;
+    };
+    tag.len() == 8
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn run_dir_name(tag: &str) -> String {
+    format!("{SHADOW_RUN_DIR_PREFIX}{tag}")
+}
+
+/// Removes earlier run folders and legacy root files, keeping the active run
+/// folder, the WebView2 profile, models and logs.
+fn cleanup_stale_run_dirs(root: &Path, keep_run_dir: Option<&str>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            if is_safe_run_dir_name(&name) && Some(name.as_str()) != keep_run_dir {
+                let _ = fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        let legacy_exe = is_safe_shadow_name(&name);
+        let temp = name.starts_with('.') && name.ends_with(".tmp");
+        if legacy_exe || temp || name == "state.json" {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn path_is_within_dir(path: &Path, dir: &Path) -> bool {
-    let normalize = |candidate: &Path| {
+    fn normalize(candidate: &Path) -> PathBuf {
         fs::canonicalize(candidate)
             .or_else(|_| std::path::absolute(candidate))
             .unwrap_or_else(|_| candidate.to_path_buf())
-    };
-    let exe = normalize(path);
-    let Some(exe_parent) = exe.parent() else {
-        return false;
-    };
-    let shadow = normalize(dir);
-    let exe_parent = exe_parent.to_string_lossy();
-    let shadow = shadow.to_string_lossy();
-    exe_parent
+    }
+    let target = normalize(path).to_string_lossy().to_ascii_lowercase();
+    let base = normalize(dir)
+        .to_string_lossy()
         .trim_end_matches(['\\', '/'])
-        .eq_ignore_ascii_case(shadow.trim_end_matches(['\\', '/']))
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    target == base
+        || target.starts_with(&format!("{base}\\"))
+        || target.starts_with(&format!("{base}/"))
 }
 
 /// True when an enabled release launch should hand off to a copy outside the shadow folder.
@@ -652,27 +689,38 @@ fn wait_for_handoff_parent() {
     }
 }
 
-/// Release entry point: when Stealth Evasion is enabled, start from a neutral shadow copy and exit.
-pub fn relaunch_from_shadow() {
-    if cfg!(debug_assertions) {
-        return;
-    }
+/// Release entry point. Creates a fresh per-launch shadow folder when Stealth
+/// Evasion is enabled, removes earlier run folders, and returns the instance
+/// guard for the process that should run the app. Returns `None` for a second
+/// launch, which exits after waking the running instance.
+pub fn launch_handoff() -> Option<crate::platform::windows::single_instance::InstanceGuard> {
     wait_for_handoff_parent();
+    let guard = crate::platform::windows::single_instance::acquire_primary()?;
+    if cfg!(debug_assertions) {
+        return Some(guard);
+    }
     if !configured_evasion_enabled() {
-        return;
+        return Some(guard);
     }
     configure_webview_runtime();
     let Ok(source_exe) = std::env::current_exe() else {
-        return;
+        return Some(guard);
     };
-    let shadow_dir = shadow_base_dir();
-    if !should_relocate(&source_exe, &shadow_dir, true) {
-        return;
+    let root = shadow_base_dir();
+    if !should_relocate(&source_exe, &root, true) {
+        return Some(guard);
     }
     let relocated = (|| -> Option<()> {
-        fs::create_dir_all(&shadow_dir).ok()?;
-        let _lock = acquire_shadow_lock(&shadow_dir)?;
-        let shadow_exe = prepare_shadow_exe(&source_exe, &shadow_dir).ok()?;
+        fs::create_dir_all(&root).ok()?;
+        let _lock = acquire_shadow_lock(&root)?;
+        let (run_name, run_dir) = (0..8).find_map(|_| {
+            let name = run_dir_name(&random_tag());
+            let dir = root.join(&name);
+            (!dir.exists()).then_some((name, dir))
+        })?;
+        cleanup_stale_run_dirs(&root, Some(&run_name));
+        fs::create_dir_all(&run_dir).ok()?;
+        let shadow_exe = prepare_shadow_exe(&source_exe, &run_dir).ok()?;
         let browser_args =
             hardened_webview_arguments(std::env::var_os(WEBVIEW2_ADDITIONAL_ARGS_ENV));
         Command::new(&shadow_exe)
@@ -688,8 +736,10 @@ pub fn relaunch_from_shadow() {
         Some(())
     })();
     if relocated.is_some() {
+        // The shadow copy waits for this PID, then acquires the instance lock.
         std::process::exit(0);
     }
+    Some(guard)
 }
 
 const NOTES_TITLES: [&str; 5] = ["Notes", "Scratchpad", "Memo", "Quick Note", "Drafts"];
@@ -949,6 +999,12 @@ mod tests {
             assert!(is_safe_shadow_name(&shadow_exe_name(stem, "a1b2c3d4")));
             assert!(!stem.to_ascii_lowercase().contains("cluely"));
         }
+        assert!(is_safe_run_dir_name("run-a1b2c3d4"));
+        assert!(!is_safe_run_dir_name("run-A1B2C3D4"));
+        assert!(!is_safe_run_dir_name("wv"));
+        assert!(!is_safe_run_dir_name("models"));
+        assert!(!is_safe_run_dir_name("run-../../x"));
+        assert_eq!(run_dir_name("a1b2c3d4"), "run-a1b2c3d4");
         assert!(!is_safe_shadow_name("HostRuntime-A1B2C3D4.exe"));
         assert!(!is_safe_shadow_name("HostRuntime-../../x.exe"));
         assert!(!is_safe_shadow_name("HostRuntime-a1b2c3d4.tmp"));
@@ -1246,6 +1302,59 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("rustcluely")
         );
+    }
+
+    #[test]
+    fn stale_run_folders_and_legacy_root_files_are_removed_but_data_folders_stay() {
+        let root = test_directory("run-cleanup");
+        for dir in [
+            "run-a1b2c3d4",
+            "run-deadbeef",
+            "wv",
+            "models",
+            "logs",
+            "other",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("run-deadbeef").join("x.exe"), b"old").unwrap();
+        fs::write(root.join("wv").join("keep.bin"), b"profile").unwrap();
+        fs::write(root.join("models").join("keep.bin"), b"models").unwrap();
+        fs::write(root.join("HostRuntime-00112233.exe"), b"legacy").unwrap();
+        fs::write(root.join("state.json"), b"{}").unwrap();
+        fs::write(root.join(".HostRuntime-00112233.exe.tmp"), b"tmp").unwrap();
+        fs::write(root.join("launch.lock"), b"pid").unwrap();
+
+        cleanup_stale_run_dirs(&root, Some("run-a1b2c3d4"));
+        assert!(
+            root.join("run-a1b2c3d4").is_dir(),
+            "active run folder stays"
+        );
+        assert!(
+            !root.join("run-deadbeef").exists(),
+            "earlier run folder is removed"
+        );
+        assert!(root.join("wv").join("keep.bin").is_file());
+        assert!(root.join("models").join("keep.bin").is_file());
+        assert!(root.join("logs").is_dir());
+        assert!(root.join("other").is_dir());
+        assert!(!root.join("HostRuntime-00112233.exe").exists());
+        assert!(!root.join("state.json").exists());
+        assert!(!root.join(".HostRuntime-00112233.exe.tmp").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn relocation_accepts_shadow_copies_inside_a_run_subfolder() {
+        let root = test_directory("relocate-run");
+        fs::create_dir_all(root.join("run-a1b2c3d4")).unwrap();
+        let shadow = root.join("run-a1b2c3d4").join("HostRuntime-a1b2c3d4.exe");
+        fs::write(&shadow, b"shadow").unwrap();
+        assert!(path_is_within_dir(&shadow, &root));
+        assert!(!should_relocate(&shadow, &root, true));
+        let outside = root.parent().unwrap().join("outside.exe");
+        assert!(!path_is_within_dir(&outside, &root));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

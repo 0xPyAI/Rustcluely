@@ -7,6 +7,7 @@
   import { createHudClient, defaultSettings } from './stores/app.svelte';
   import { previewVoiceModels } from './lib/voiceModels';
   import { clonePlain } from './lib/clone';
+  import { setProductMask } from './lib/productMask';
   import { applyAnswerDelta, mergeBackendChats, upsertAnswerInit } from './lib/chatSync';
   import { checkAiReadiness, checkVoiceReadiness } from './lib/readiness';
   import { createSingleFlight } from './lib/singleFlight';
@@ -132,8 +133,15 @@
     voiceShortcut = next.find(s => s.id === 'voice')?.registered ?? null;
   }
 
+  function syncProductIdentity(evasion: boolean) {
+    if (!desktop) return;
+    document.title = evasion ? 'Notes' : 'Rustcluely';
+    setProductMask(evasion);
+  }
+
   function applyBoot(boot: Awaited<ReturnType<typeof hud.bootstrap>>) {
     settings = boot.settings;
+    syncProductIdentity(boot.settings.stealth.evasionMode);
     stealth = boot.stealth;
     answerOpen = boot.visibility.answerOpen;
     apiKeysConfigured = boot.apiKeysConfigured;
@@ -463,6 +471,7 @@
         if (settings.sttEngine !== next.sttEngine || settings.localOnly !== next.localOnly
           || settings.whisperModel !== next.whisperModel) liveTranscript = null;
         settings = next;
+        syncProductIdentity(next.stealth.evasionMode);
         void refreshLiveReadiness();
       }),
       hud.onStealthChanged((next) => {

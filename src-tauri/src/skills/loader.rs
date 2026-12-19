@@ -1,7 +1,7 @@
 use crate::config::chats::replace_file;
 use std::fs;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 fn is_pseudocode_lang(lang: &str) -> bool {
     matches!(
@@ -66,7 +66,7 @@ pub fn builtin_skill_prompt(skill_id: &str, coding_language: &str) -> String {
     }
 }
 
-/// Loads user override Markdown prompt if present under `%APPDATA%\io.github.0xpyai.rustcluely\skills\<skill>.md`.
+/// Loads user override Markdown prompt if present under `%APPDATA%\RuntimeHost\skills\<skill>.md`.
 pub fn resolve_system_prompt(
     app: Option<&AppHandle>,
     skill_id: &str,
@@ -74,7 +74,7 @@ pub fn resolve_system_prompt(
     resume_context: Option<&str>,
 ) -> String {
     let custom_override = app
-        .and_then(|h| h.path().app_config_dir().ok())
+        .map(|_| crate::config::paths::config_dir())
         .map(|dir| dir.join("skills").join(format!("{skill_id}.md")))
         .filter(|p| p.is_file())
         .and_then(|p| fs::read_to_string(p).ok())
@@ -96,15 +96,11 @@ pub fn resolve_system_prompt(
 }
 
 pub fn save_custom_skill(
-    app: &AppHandle,
+    _app: &AppHandle,
     skill_id: &str,
     markdown: &str,
 ) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("failed resolving config dir: {e}"))?
-        .join("skills");
+    let dir = crate::config::paths::config_dir().join("skills");
     fs::create_dir_all(&dir).map_err(|e| format!("failed creating skills dir: {e}"))?;
     let safe_id: String = skill_id
         .chars()

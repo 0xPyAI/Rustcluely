@@ -2,7 +2,7 @@ use crate::config::chats::replace_file;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -60,12 +60,8 @@ impl CandidateProfile {
     }
 }
 
-fn profile_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("failed resolving config dir: {e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("failed creating config dir: {e}"))?;
+fn profile_path(_app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = crate::config::paths::config_dir();
     Ok(dir.join("profile.json"))
 }
 

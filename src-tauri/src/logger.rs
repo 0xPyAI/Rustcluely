@@ -75,13 +75,33 @@ fn rotate_log_if_needed(path: &Path) {
     let _ = fs::rename(path, &rotated);
 }
 
+/// Replaces product names with a neutral word for log output, ignoring ASCII case.
+fn neutralize_brand(text: &str) -> String {
+    let mut out = text.to_string();
+    for (needle, replacement) in [
+        ("rustcluely", "HostApp"),
+        ("0xpyai", "Vendor"),
+        ("utilityapp", "HostApp"),
+    ] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(position) = lower.find(needle) else {
+                break;
+            };
+            out.replace_range(position..position + needle.len(), replacement);
+        }
+    }
+    out
+}
+
 /// Appends a sanitized log entry to the in-memory ring buffer and optional log file.
 pub fn record(level: &str, source: &str, message: &str) {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return;
     }
-    let safe_msg = redact_sensitive_tokens(trimmed);
+    let safe_msg = neutralize_brand(&redact_sensitive_tokens(trimmed));
+    let source = neutralize_brand(source);
     let normalized_level = match level.to_ascii_uppercase().as_str() {
         "ERROR" => "ERROR",
         "WARN" | "WARNING" => "WARN",

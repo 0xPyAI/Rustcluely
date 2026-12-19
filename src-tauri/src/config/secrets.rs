@@ -5,11 +5,20 @@ use windows::Win32::Security::Credentials::{
 };
 use windows::core::{HSTRING, PWSTR};
 
-const CREDENTIAL_PREFIX: &str = "Rustcluely:BYOK:";
+const CREDENTIAL_PREFIX: &str = "HostRuntime:KEY:";
+const LEGACY_CREDENTIAL_PREFIX: &str = "Rustcluely:BYOK:";
+const CREDENTIAL_USER: &str = "local-user";
 
 fn target_name(provider: &str) -> String {
     format!(
         "{CREDENTIAL_PREFIX}{}",
+        provider.trim().to_ascii_lowercase()
+    )
+}
+
+fn legacy_target_name(provider: &str) -> String {
+    format!(
+        "{LEGACY_CREDENTIAL_PREFIX}{}",
         provider.trim().to_ascii_lowercase()
     )
 }
@@ -22,8 +31,9 @@ pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
     }
 
     let target = HSTRING::from(target_name(provider));
+    let legacy = HSTRING::from(legacy_target_name(provider));
     let mut secret_bytes = trimmed.as_bytes().to_vec();
-    let user = HSTRING::from("rustcluely-local-user");
+    let user = HSTRING::from(CREDENTIAL_USER);
 
     let cred = CREDENTIALW {
         Flags: Default::default(),
@@ -40,16 +50,21 @@ pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
         UserName: PWSTR(user.as_ptr().cast_mut()),
     };
 
-    unsafe { CredWriteW(&cred, 0) }
-        .map_err(|e| format!("CredWriteW failed for provider `{provider}`: {e}"))
+    let stored = unsafe { CredWriteW(&cred, 0) };
+    match stored {
+        Ok(()) => {
+            // Remove the old product-named entry when a key is re-saved.
+            let _ = delete_credential(&legacy);
+            Ok(())
+        }
+        Err(e) => Err(format!("CredWriteW failed for provider `{provider}`: {e}")),
+    }
 }
 
-/// Retrieves a provider API key from Windows Credential Manager if stored.
-pub fn load_api_key(provider: &str) -> Option<String> {
-    let target = HSTRING::from(target_name(provider));
+fn read_credential(target: &HSTRING) -> Option<String> {
     let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
 
-    let ok = unsafe { CredReadW(&target, CRED_TYPE_GENERIC, None, &mut cred_ptr) };
+    let ok = unsafe { CredReadW(target, CRED_TYPE_GENERIC, None, &mut cred_ptr) };
     if ok.is_err() || cred_ptr.is_null() {
         return None;
     }
@@ -70,14 +85,28 @@ pub fn load_api_key(provider: &str) -> Option<String> {
     extracted.filter(|s| !s.is_empty())
 }
 
-/// Removes a stored provider API key from Windows Credential Manager.
-pub fn delete_api_key(provider: &str) -> Result<(), String> {
+/// Retrieves a provider API key from Windows Credential Manager if stored.
+/// Keys saved by earlier versions under the product-named target are moved to
+/// the neutral target on first read.
+pub fn load_api_key(provider: &str) -> Option<String> {
     let target = HSTRING::from(target_name(provider));
+    if let Some(secret) = read_credential(&target) {
+        return Some(secret);
+    }
+    let legacy = HSTRING::from(legacy_target_name(provider));
+    let secret = read_credential(&legacy)?;
+    if store_api_key(provider, &secret).is_ok() {
+        let _ = delete_credential(&legacy);
+    }
+    Some(secret)
+}
+
+fn delete_credential(target: &HSTRING) -> Result<(), String> {
     confirm_delete(
-        unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) },
+        unsafe { CredDeleteW(target, CRED_TYPE_GENERIC, None) },
         || {
             let mut credential = std::ptr::null_mut();
-            match unsafe { CredReadW(&target, CRED_TYPE_GENERIC, None, &mut credential) } {
+            match unsafe { CredReadW(target, CRED_TYPE_GENERIC, None, &mut credential) } {
                 Ok(()) => {
                     if !credential.is_null() {
                         unsafe {
@@ -95,6 +124,16 @@ pub fn delete_api_key(provider: &str) -> Result<(), String> {
             }
         },
     )
+}
+
+/// Removes a stored provider API key from Windows Credential Manager,
+/// including any entry left under the old product-named target.
+pub fn delete_api_key(provider: &str) -> Result<(), String> {
+    let target = HSTRING::from(target_name(provider));
+    let first = delete_credential(&target);
+    let legacy = HSTRING::from(legacy_target_name(provider));
+    let second = delete_credential(&legacy);
+    first.and(second)
 }
 
 fn confirm_delete(
@@ -461,9 +500,17 @@ mod tests {
     }
 
     #[test]
-    fn credentials_are_scoped_to_rustcluely() {
-        assert_eq!(target_name(" Gemini "), "Rustcluely:BYOK:gemini");
+    fn credentials_use_neutral_targets_and_legacy_entries_stay_discoverable() {
+        assert_eq!(target_name(" Gemini "), "HostRuntime:KEY:gemini");
+        assert_eq!(legacy_target_name(" Gemini "), "Rustcluely:BYOK:gemini");
         assert_ne!(target_name("gemini"), target_name("groq"));
+        assert_ne!(target_name("gemini"), legacy_target_name("gemini"));
+        assert!(!CREDENTIAL_USER.to_ascii_lowercase().contains("rustcluely"));
+        assert!(
+            !CREDENTIAL_PREFIX
+                .to_ascii_lowercase()
+                .contains("rustcluely")
+        );
     }
 
     #[test]

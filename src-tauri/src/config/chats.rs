@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 pub const MAX_HISTORY_MESSAGES: usize = 30;
 /// Replay history stays inside this character budget, so small local models do not
@@ -359,12 +359,8 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn chats_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("failed resolving config directory: {e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("failed creating config directory: {e}"))?;
+pub fn chats_file_path(_app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = crate::config::paths::config_dir();
     Ok(dir.join("chats.json"))
 }
 

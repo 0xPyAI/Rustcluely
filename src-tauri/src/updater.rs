@@ -161,7 +161,7 @@ impl UpdaterRuntime {
                 if let Ok(mut slot) = self.pending_update.lock() {
                     *slot = Some(update);
                 }
-                info!(version = %version, "new Rustcluely release available");
+                info!(version = %version, "new release available");
                 self.update_and_emit(app, |s| {
                     s.status = "available";
                     s.available_version = Some(version);

@@ -347,8 +347,8 @@ fn show_existing_instance(app: &AppHandle) {
 }
 
 pub fn run() {
-    platform::windows::evasion::relaunch_from_shadow();
-    let Some(instance) = platform::windows::single_instance::acquire_primary() else {
+    config::paths::migrate_legacy_install();
+    let Some(instance) = platform::windows::evasion::launch_handoff() else {
         std::process::exit(0);
     };
     let listener = instance.listener();
@@ -356,7 +356,7 @@ pub fn run() {
         .unwrap_or_else(|_| "rustcluely=info".into());
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_target(false))
         .with(logger::CaptureLogLayer)
         .init();
 
@@ -381,11 +381,8 @@ pub fn run() {
             let loaded = load_settings(app.handle());
             let profile = load_profile(app.handle());
             let (chats, storage_warning) = load_chats(app.handle());
-            let local_data = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("Rustcluely"));
-            logger::init_log_file(local_data.join("logs").join("rustcluely.log"));
+            let local_data = config::paths::local_data_dir();
+            logger::init_log_file(config::paths::log_file_path());
             let models_dir = local_data.join("models");
 
             let coordinator = WindowCoordinator::default();
@@ -462,7 +459,7 @@ pub fn run() {
                     });
                 }
             });
-            info!("Rustcluely HUD & Native Core active");
+            info!("HUD & Native Core active");
             Ok(())
         })
         .on_window_event(|window, event| {

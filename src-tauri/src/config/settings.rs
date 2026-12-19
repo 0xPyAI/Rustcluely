@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,12 +361,8 @@ pub fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
-pub fn settings_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("failed resolving config directory: {e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("failed creating config directory: {e}"))?;
+pub fn settings_file_path(_app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = crate::config::paths::config_dir();
     Ok(dir.join("settings.json"))
 }
 
