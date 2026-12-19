@@ -169,10 +169,11 @@ function Get-UiaNames {
 }
 
 Write-Host "Launching $ExePath"
-$debugPort = Get-Random -Minimum 20000 -Maximum 60000
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$debugPort"
+$exitTrigger = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-stealth-exit-" + [Guid]::NewGuid().ToString('N') + ".flag")
+Remove-Item -LiteralPath $exitTrigger -Force -ErrorAction SilentlyContinue
+$env:HOST_EXIT_WHEN_FILE = $exitTrigger
 Start-Process -FilePath $ExePath | Out-Null
-Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+Remove-Item Env:\HOST_EXIT_WHEN_FILE -ErrorAction SilentlyContinue
 
 $hostProc = $null
 for ($attempt = 0; $attempt -lt 40; $attempt++) {
@@ -225,6 +226,16 @@ $shadowLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($shadowBytes
 $asciiBrand = [regex]::Matches($shadowLatin, '(?i)rustcluely|0xpyai').Count
 $utf16Brand = [regex]::Matches($shadowLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
 Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "shadow binary has no ASCII or UTF-16 product string ($asciiBrand ASCII, $utf16Brand UTF-16)"
+
+$distDir = Join-Path $repoRoot 'dist'
+$distBrand = 0
+if (Test-Path -LiteralPath $distDir) {
+    foreach ($distFile in Get-ChildItem -LiteralPath $distDir -Recurse -File) {
+        $distLatin = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($distFile.FullName))
+        $distBrand += [regex]::Matches($distLatin, '(?i)rustcluely|0xpyai').Count
+    }
+}
+Check ($distBrand -eq 0 -and (Test-Path -LiteralPath $distDir)) "built frontend bundle has no product string ($distBrand matches)"
 
 $launcherPath = Join-Path $env:LOCALAPPDATA 'HostLauncher\HostLauncher.exe'
 Check (Test-Path -LiteralPath $launcherPath) 'neutral launcher copy exists'
@@ -312,36 +323,58 @@ if ($hostRecords.Count -ge 1) {
     Check ($first.KnownName -eq $false -and $first.KnownHash -eq $false) 'CaptureGuard matches no known name or hash'
 }
 
-# Quit through the real app command over the loopback debugging port that this
-# check passed to WebView2. A normal quit must stop the host and remove the
-# active run folder without external cleanup.
-$quitScript = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-stealth-quit-" + [Guid]::NewGuid().ToString('N') + ".mjs")
-@'
-const port = process.argv[2];
-const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-const target = targets.find((item) => item.type === 'page');
-if (!target) process.exit(2);
-const socket = new WebSocket(target.webSocketDebuggerUrl);
-await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: "window.__TAURI_INTERNALS__.invoke('quit_app'); 'sent'", returnByValue: true } }));
-socket.onmessage = (event) => { const data = JSON.parse(event.data); if (data.id === 1) process.exit(0); };
-setTimeout(() => process.exit(3), 3000);
-'@ | Set-Content -Path $quitScript -Encoding UTF8
-& node $quitScript $debugPort | Out-Null
-$quitInvoked = $LASTEXITCODE -eq 0
-Remove-Item -LiteralPath $quitScript -Force -ErrorAction SilentlyContinue
+# Create the hook file this check passed to the app. The app exits through its
+# normal event loop and must stop the host and remove the run folder without
+# external cleanup or an open debug port.
 $quitCleaned = $false
-if ($quitInvoked) {
-    for ($tick = 0; $tick -lt 12; $tick++) {
-        Start-Sleep -Seconds 1
-        $stillAlive = Get-Process -Id $hostProc.Id -ErrorAction SilentlyContinue
-        if (-not $stillAlive -and -not (Test-Path -LiteralPath $hostDir)) {
-            $quitCleaned = $true
+Set-Content -LiteralPath $exitTrigger -Value 'exit' -Encoding ASCII
+for ($tick = 0; $tick -lt 12; $tick++) {
+    Start-Sleep -Seconds 1
+    $stillAlive = Get-Process -Id $hostProc.Id -ErrorAction SilentlyContinue
+    if (-not $stillAlive -and -not (Test-Path -LiteralPath $hostDir)) {
+        $quitCleaned = $true
+        break
+    }
+}
+Remove-Item -LiteralPath $exitTrigger -Force -ErrorAction SilentlyContinue
+Check $quitCleaned 'normal exit stops the host and removes the active run folder'
+
+# Launch the neutral launcher copy end to end and stop it with the same file hook.
+$launcherTrigger = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-stealth-launcher-" + [Guid]::NewGuid().ToString('N') + ".flag")
+Remove-Item -LiteralPath $launcherTrigger -Force -ErrorAction SilentlyContinue
+$beforeIds = @(Get-HostProcesses | ForEach-Object { $_.Id })
+$launcherStarted = $false
+$launcherCleaned = $false
+if (Test-Path -LiteralPath $launcherPath) {
+    $env:HOST_EXIT_WHEN_FILE = $launcherTrigger
+    Start-Process -FilePath $launcherPath | Out-Null
+    Remove-Item Env:\HOST_EXIT_WHEN_FILE -ErrorAction SilentlyContinue
+    $launcherHost = $null
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        Start-Sleep -Milliseconds 500
+        $launcherHost = @(Get-HostProcesses | Where-Object { $beforeIds -notcontains $_.Id }) | Select-Object -First 1
+        if ($null -ne $launcherHost) {
+            $launcherStarted = $true
             break
         }
     }
+    if ($launcherStarted) {
+        Start-Sleep -Milliseconds 800
+        $launcherDir = Split-Path -Parent ([string]$launcherHost.Path)
+        Set-Content -LiteralPath $launcherTrigger -Value 'exit' -Encoding ASCII
+        for ($tick = 0; $tick -lt 12; $tick++) {
+            Start-Sleep -Seconds 1
+            $stillAlive = Get-Process -Id $launcherHost.Id -ErrorAction SilentlyContinue
+            if (-not $stillAlive -and -not (Test-Path -LiteralPath $launcherDir)) {
+                $launcherCleaned = $true
+                break
+            }
+        }
+    }
+    Remove-Item -LiteralPath $launcherTrigger -Force -ErrorAction SilentlyContinue
 }
-Check ($quitInvoked -and $quitCleaned) 'normal quit stops the host and removes the active run folder'
+Check $launcherStarted 'neutral launcher starts a shadow host'
+Check $launcherCleaned 'host started from the neutral launcher removes its run folder on exit'
 
 Write-Host ''
 Write-Host "Checks passed: $script:Passed"

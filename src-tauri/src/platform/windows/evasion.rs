@@ -44,7 +44,18 @@ const SHADOW_PADDING_LEN: usize = 32;
 const HOST_HANDOFF_ENV: &str = "HOST_HANDOFF_PID";
 const WEBVIEW2_USER_DATA_FOLDER_ENV: &str = "WEBVIEW2_USER_DATA_FOLDER";
 const WEBVIEW2_ADDITIONAL_ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-const WEBVIEW2_HARDENING_ARG: &str = "--disable-renderer-accessibility";
+const WEBVIEW2_HARDENING_ARGS: [&str; 3] = [
+    "--disable-renderer-accessibility",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+];
+/// Debugger switches an inherited environment cannot inject into the hardened browser.
+const WEBVIEW2_BLOCKED_ARG_PREFIXES: [&str; 4] = [
+    "--remote-debugging-port",
+    "--remote-debugging-pipe",
+    "--remote-allow-origins",
+    "--auto-open-devtools-for-tabs",
+];
 const SHADOW_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const SHADOW_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const SHADOW_HANDOFF_WAIT_MS: u32 = 5_000;
@@ -151,9 +162,16 @@ fn ensure_neutral_launcher(source_exe: &Path) {
     let Some(source_dir) = source_exe.parent() else {
         return;
     };
-    if let Ok(target_meta) = fs::metadata(&target)
-        && target_meta.len() == source_meta.len()
-    {
+    let launcher_is_current = match fs::metadata(&target) {
+        Ok(target_meta) if target_meta.len() == source_meta.len() => {
+            match (source_meta.modified().ok(), target_meta.modified().ok()) {
+                (Some(source_time), Some(target_time)) => target_time >= source_time,
+                _ => true,
+            }
+        }
+        _ => false,
+    };
+    if launcher_is_current {
         copy_launcher_dlls(source_dir, parent);
         return;
     }
@@ -754,21 +772,28 @@ fn webview_profile_dir() -> PathBuf {
     shadow_base_dir().join(SHADOW_PROFILE_DIR)
 }
 
-/// Keeps caller-supplied WebView2 arguments and appends the accessibility hardening switch once.
+/// Keeps harmless caller-supplied WebView2 arguments, drops remote debugging
+/// and DevTools switches, and appends the accessibility and crash-reporting
+/// hardening switches once.
 fn hardened_webview_arguments(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
-    let mut text = existing
-        .map(|value| value.to_string_lossy().trim().to_string())
+    let existing = existing
+        .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if !text
+    let mut args: Vec<String> = existing
         .split_whitespace()
-        .any(|arg| arg == WEBVIEW2_HARDENING_ARG)
-    {
-        if !text.is_empty() {
-            text.push(' ');
+        .filter(|arg| {
+            !WEBVIEW2_BLOCKED_ARG_PREFIXES
+                .iter()
+                .any(|prefix| arg.starts_with(prefix))
+        })
+        .map(str::to_string)
+        .collect();
+    for required in WEBVIEW2_HARDENING_ARGS {
+        if !args.iter().any(|arg| arg == required) {
+            args.push(required.to_string());
         }
-        text.push_str(WEBVIEW2_HARDENING_ARG);
     }
-    text.into()
+    args.join(" ").into()
 }
 
 /// Moves the WebView2 profile out of the product data folder and hides overlay text
@@ -1352,21 +1377,35 @@ mod tests {
     }
 
     #[test]
-    fn hardened_webview_arguments_append_once_and_keep_existing_values() {
-        assert_eq!(
-            hardened_webview_arguments(None).to_string_lossy(),
-            WEBVIEW2_HARDENING_ARG
-        );
+    fn hardened_webview_arguments_append_once_keep_safe_values_and_block_debugging() {
+        let expected = WEBVIEW2_HARDENING_ARGS.join(" ");
+        assert_eq!(hardened_webview_arguments(None).to_string_lossy(), expected);
         assert_eq!(
             hardened_webview_arguments(Some("   ".into())).to_string_lossy(),
-            WEBVIEW2_HARDENING_ARG
+            expected
         );
         let existing = hardened_webview_arguments(Some("--no-sandbox".into()));
         assert_eq!(
             existing.to_string_lossy(),
-            format!("--no-sandbox {WEBVIEW2_HARDENING_ARG}")
+            format!("--no-sandbox {expected}")
         );
         assert_eq!(hardened_webview_arguments(Some(existing.clone())), existing);
+        let debug = hardened_webview_arguments(Some(
+            "--remote-debugging-port=9333 --remote-debugging-pipe --remote-allow-origins=* --auto-open-devtools-for-tabs --lang=en-US".into(),
+        ));
+        let debug_text = debug.to_string_lossy();
+        assert!(!debug_text.contains("remote-debugging"));
+        assert!(!debug_text.contains("remote-allow-origins"));
+        assert!(!debug_text.contains("devtools"));
+        assert!(debug_text.starts_with("--lang=en-US "));
+        assert_eq!(
+            hardened_webview_arguments(Some(
+                "--disable-renderer-accessibility --disable-breakpad --disable-crash-reporter"
+                    .into(),
+            ))
+            .to_string_lossy(),
+            expected
+        );
     }
 
     #[test]

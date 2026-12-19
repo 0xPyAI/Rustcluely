@@ -195,6 +195,16 @@ fn key_presence_map() -> HashMap<String, bool> {
     map
 }
 
+/// Display name and handle passed to the web UI. The frontend bundle contains
+/// no product-name literal; the Rust payload supplies it in normal mode only.
+fn brand_identity(evasion: bool) -> (&'static str, &'static str) {
+    if evasion {
+        ("Assistant", "Assistant")
+    } else {
+        ("Rustcluely", "0xPyAI")
+    }
+}
+
 fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let stealth = state.coordinator.current_stealth_status(&settings.stealth);
@@ -211,11 +221,7 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    let (brand_name, brand_handle) = if settings.stealth.evasion_mode {
-        ("Assistant".to_string(), "Assistant".to_string())
-    } else {
-        ("Rustcluely".to_string(), "0xPyAI".to_string())
-    };
+    let (brand_name, brand_handle) = brand_identity(settings.stealth.evasion_mode);
     AppBootstrapPayload {
         paused: state.work.paused(),
         storage_warning: state
@@ -224,8 +230,8 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
         os: std::env::consts::OS,
-        brand_name,
-        brand_handle,
+        brand_name: brand_name.to_string(),
+        brand_handle: brand_handle.to_string(),
         voice_shortcut: shortcut_status
             .iter()
             .find(|s| s.id == "voice")
@@ -468,6 +474,22 @@ pub fn run() {
                     });
                 }
             });
+            // Verification hook: when HOST_EXIT_WHEN_FILE names a path, exit
+            // through the normal event loop once that file exists. This lets
+            // scripts test graceful exit without opening a debug port.
+            if let Ok(trigger_path) = std::env::var("HOST_EXIT_WHEN_FILE") {
+                let exit_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        if std::path::Path::new(&trigger_path).exists() {
+                            platform::windows::evasion::schedule_run_dir_cleanup();
+                            exit_handle.exit(0);
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    }
+                });
+            }
             info!("HUD & Native Core active");
             Ok(())
         })
@@ -557,4 +579,15 @@ pub fn run() {
         .run(tauri::generate_context!());
     platform::windows::evasion::schedule_run_dir_cleanup();
     run_result.expect("error while running Rustcluely");
+}
+
+#[cfg(test)]
+mod brand_tests {
+    use super::brand_identity;
+
+    #[test]
+    fn brand_identity_is_neutral_under_evasion_and_keeps_the_product_name_otherwise() {
+        assert_eq!(brand_identity(true), ("Assistant", "Assistant"));
+        assert_eq!(brand_identity(false), ("Rustcluely", "0xPyAI"));
+    }
 }

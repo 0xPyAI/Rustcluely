@@ -53,6 +53,18 @@ fn legacy_target_name(provider: &str) -> String {
     )
 }
 
+/// Overwrites secret bytes with volatile writes so the compiler cannot remove
+/// the clearing when the buffer is dropped.
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference for the loop body.
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Persists a provider API key inside Windows Credential Manager (`CRED_TYPE_GENERIC`).
 pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
     let trimmed = secret.trim();
@@ -81,6 +93,7 @@ pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
     };
 
     let stored = unsafe { CredWriteW(&cred, 0) };
+    zeroize_bytes(&mut secret_bytes);
     match stored {
         Ok(()) => {
             // Remove the old product-named entry when a key is re-saved.
@@ -104,9 +117,13 @@ fn read_credential(target: &HSTRING) -> Option<String> {
         if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
             None
         } else {
-            let bytes =
-                slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-            String::from_utf8(bytes.to_vec()).ok()
+            let size = cred.CredentialBlobSize as usize;
+            let bytes = slice::from_raw_parts(cred.CredentialBlob, size);
+            let value = String::from_utf8(bytes.to_vec()).ok();
+            // Clear the CredRead buffer before CredFree releases it.
+            let blob = slice::from_raw_parts_mut(cred.CredentialBlob, size);
+            zeroize_bytes(blob);
+            value
         }
     };
     unsafe {
@@ -500,6 +517,14 @@ pub fn redact_sensitive_tokens(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeroize_bytes_clears_the_whole_buffer() {
+        let mut buffer = b"secret-key-value".to_vec();
+        zeroize_bytes(&mut buffer);
+        assert!(buffer.iter().all(|byte| *byte == 0));
+        assert_eq!(buffer.len(), 16);
+    }
 
     #[test]
     fn deleting_missing_key_is_idempotent_and_access_denied_is_visible() {
