@@ -51,6 +51,35 @@
               <div class="flex items-center justify-between">
                 <div>
                   <div class="flex items-center gap-1.5 font-medium">
+                    <span>Stealth Evasion</span>
+                    <button type="button" onclick={() => toggleInfo('evasion')} class="text-slate-400 hover:text-emerald-300 cursor-pointer" title="What does this do?">
+                      <Info class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div class="text-[11px] text-slate-400">Lower local detection signals and use a randomized release copy</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.stealth.evasionMode}
+                  onchange={(e) => {
+                    const next = clonePlain(draft);
+                    next.stealth.evasionMode = e.currentTarget.checked;
+                    commit(next);
+                  }}
+                  class="accent-emerald-400 cursor-pointer"
+                />
+              </div>
+              {#if openInfoKey === 'evasion'}
+                <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
+                  Uses neutral window titles, hidden helper windows, monitor-only capture affinity and a renamed release copy with random trailing bytes. Restart Rustcluely after you turn this on to use the renamed copy. Kernel tools, screen photos, remote checks and process inspection can still detect or block it.
+                </p>
+              {/if}
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <div>
+                  <div class="flex items-center gap-1.5 font-medium">
                     <span>Solid Background (Higher Privacy)</span>
                     <button type="button" onclick={() => toggleInfo('solidMode')} class="text-slate-400 hover:text-emerald-300 cursor-pointer" title="What does this do?">
                       <Info class="w-3.5 h-3.5" />

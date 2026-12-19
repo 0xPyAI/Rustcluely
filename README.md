@@ -37,6 +37,14 @@ Windows hides Rustcluely overlay windows from supported screen captures through 
 
 The filter is on by default. Change it in **Preferences → Stealth & Keys**. Some capture tools, remote desktop sessions and virtual machines can still show or detect the overlay. Preview the result before sharing sensitive content.
 
+### Stealth evasion
+
+**Stealth Evasion** is on by default in **Preferences → Stealth & Keys**. In a release build, Rustcluely starts from a renamed copy at `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe`. The copy has 32 random bytes after the original executable and the runtime DLLs beside it. The original process exits after the copy starts. When the source executable changes, Rustcluely builds a new copy and removes old copies.
+
+While Stealth Evasion is on, Rustcluely hides its helper windows, uses neutral window titles (`Notes`, `Screen Capture`, `Preferences`, `Setup`), prefers the monitor-only display affinity (`WDA_MONITOR`) and keeps non-activating clicks without the `WS_EX_NOACTIVATE` style. Turn it off to restore the configured titles and styles immediately. A restart applies the launch-path change.
+
+Stealth Evasion lowers common local detection signals. It does not make Rustcluely undetectable. Kernel drivers, process-tree and memory inspection, screen photography, remote proctoring services, PE metadata and file scans can still find or block it. Appending bytes also makes an optional Authenticode signature invalid on the shadow copy. Security products can also flag a program that copies its own executable.
+
 ## Offline captions
 
 Nemotron uses a CPU-based INT8 model that processes new audio in 560 ms chunks. The chunk length is part of the model configuration. How soon you see text also depends on speech detection, caption timing and CPU load. Whisper transcribes the growing sentence again at each caption update. Turning off live captions lets Whisper transcribe just once per sentence.
@@ -64,6 +72,7 @@ Rustcluely has its own Windows application ID and starts with a new profile. Por
 | --- | --- |
 | Settings, chats, profile and custom skills | `%APPDATA%\io.github.0xpyai.rustcluely\` |
 | Local speech models | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\models\` |
+| Stealth Evasion runtime copy | `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe` and copied runtime DLLs |
 | Log | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\logs\rustcluely.log` and `rustcluely.log.1` |
 | Provider API keys | Windows Credential Manager, under `Rustcluely:BYOK:` |
 

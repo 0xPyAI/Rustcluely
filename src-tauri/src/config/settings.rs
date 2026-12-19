@@ -539,12 +539,14 @@ mod tests {
         };
         s.stealth.opaque_mode = true;
         s.stealth.opacity = 0.85;
+        s.stealth.evasion_mode = false;
 
         let json = serde_json::to_string(&s).expect("serialize settings");
         let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(parsed.coding_language, "rust");
         assert!(parsed.stealth.opaque_mode);
         assert!((parsed.stealth.opacity - 0.85).abs() < f32::EPSILON);
+        assert!(!parsed.stealth.evasion_mode);
     }
 
     #[test]
@@ -745,6 +747,23 @@ mod tests {
 
         let parsed: AppSettings = serde_json::from_value(value).expect("deserialize old settings");
         assert!(parsed.live_captions);
+    }
+
+    #[test]
+    fn settings_saved_before_evasion_mode_enable_it_and_keep_other_stealth_values() {
+        let mut value = serde_json::to_value(AppSettings {
+            ..Default::default()
+        })
+        .expect("serialize settings");
+        let stealth = value["stealth"].as_object_mut().expect("stealth object");
+        stealth.remove("evasionMode");
+        stealth.insert("opaqueMode".to_string(), serde_json::Value::Bool(true));
+        stealth.insert("opacity".to_string(), serde_json::json!(0.55));
+
+        let parsed: AppSettings = serde_json::from_value(value).expect("deserialize old settings");
+        assert!(parsed.stealth.evasion_mode);
+        assert!(parsed.stealth.opaque_mode);
+        assert!((parsed.stealth.opacity - 0.55).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use tauri::WebviewWindow;
+
+use super::evasion;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute,
@@ -60,30 +62,74 @@ impl AffinityMode {
     }
 }
 
-fn capture_affinity_plan(protect: bool) -> &'static [AffinityMode] {
-    if protect {
-        &[AffinityMode::Exclude, AffinityMode::Monitor]
-    } else {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AffinityTarget {
+    protect: bool,
+    prefer_monitor: bool,
+}
+
+#[derive(Clone)]
+struct WindowTarget {
+    affinity: AffinityTarget,
+    config: StealthConfig,
+    allow_focus: bool,
+}
+
+fn capture_affinity_plan(protect: bool, prefer_monitor: bool) -> &'static [AffinityMode] {
+    if !protect {
         &[AffinityMode::Off]
+    } else if prefer_monitor {
+        &[AffinityMode::Monitor, AffinityMode::Exclude]
+    } else {
+        &[AffinityMode::Exclude, AffinityMode::Monitor]
     }
 }
 
 static NON_ACTIVATING_LOCK: AtomicBool = AtomicBool::new(true);
 static CURSOR_LOCK: AtomicBool = AtomicBool::new(true);
 static FOCUS_UNLOCKED: AtomicBool = AtomicBool::new(false);
+static EVASION_ENABLED: AtomicBool = AtomicBool::new(false);
 static AFFINITY_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-/// Desired capture protection per top-level HWND. False is kept as an explicit
-/// target so turning the filter off also cancels any pending re-assertion.
-static AFFINITY_TARGETS: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+static NON_ACTIVATING_HWNDS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+/// Desired stealth state per top-level HWND. Disabled capture protection stays
+/// as an explicit target so pending re-assertion is cancelled too.
+static WINDOW_TARGETS: OnceLock<Mutex<HashMap<usize, WindowTarget>>> = OnceLock::new();
 
 fn subclass_registry() -> &'static Mutex<HashSet<usize>> {
     SUBCLASSED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn affinity_targets() -> &'static Mutex<HashMap<usize, bool>> {
-    AFFINITY_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+fn non_activating_windows() -> &'static Mutex<HashSet<usize>> {
+    NON_ACTIVATING_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn window_targets() -> &'static Mutex<HashMap<usize, WindowTarget>> {
+    WINDOW_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_hwnd_block_activation(hwnd: HWND, block: bool) {
+    if let Ok(mut set) = non_activating_windows().lock() {
+        let key = hwnd.0 as usize;
+        if block {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+}
+
+fn hwnd_in_non_activating_set(hwnd: HWND) -> bool {
+    non_activating_windows()
+        .lock()
+        .map(|set| set.contains(&(hwnd.0 as usize)))
+        .unwrap_or(false)
+}
+
+fn hwnd_blocks_activation(hwnd: HWND) -> bool {
+    NON_ACTIVATING_LOCK.load(Ordering::Acquire)
+        && (hwnd_has_noactivate(hwnd) || hwnd_in_non_activating_set(hwnd))
 }
 
 fn current_display_affinity(hwnd: HWND) -> AffinityMode {
@@ -95,11 +141,12 @@ fn current_display_affinity(hwnd: HWND) -> AffinityMode {
     }
 }
 
-/// Applies and verifies capture protection. Older drivers fall back to the
-/// monitor-only affinity mode, which still hides the overlay from captures.
-fn ensure_hwnd_affinity(hwnd: HWND, protect: bool) -> AffinityMode {
+/// Applies and verifies capture protection. Without evasion, the capture-exclusion
+/// mode is preferred and older drivers fall back to the monitor-only affinity mode.
+/// With evasion, the monitor mask is preferred to keep the window score low.
+fn ensure_hwnd_affinity(hwnd: HWND, target: AffinityTarget) -> AffinityMode {
     let current = current_display_affinity(hwnd);
-    if !protect {
+    if !target.protect {
         if current != AffinityMode::Off {
             unsafe {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
@@ -107,10 +154,14 @@ fn ensure_hwnd_affinity(hwnd: HWND, protect: bool) -> AffinityMode {
         }
         return current_display_affinity(hwnd);
     }
-    if current.is_protected() {
+    let plan = capture_affinity_plan(target.protect, target.prefer_monitor);
+    if current == plan[0] && current.is_protected() == target.protect {
         return current;
     }
-    for mode in capture_affinity_plan(true) {
+    for mode in plan {
+        if *mode == current && current.is_protected() {
+            return current;
+        }
         if unsafe { SetWindowDisplayAffinity(hwnd, mode.api_value()) }.is_err() {
             continue;
         }
@@ -122,46 +173,104 @@ fn ensure_hwnd_affinity(hwnd: HWND, protect: bool) -> AffinityMode {
     current_display_affinity(hwnd)
 }
 
-fn register_affinity_target(hwnd: HWND, protect: bool) {
-    if let Ok(mut targets) = affinity_targets().lock() {
-        targets.insert(hwnd.0 as usize, protect);
+fn apply_ex_style_now(hwnd: HWND, config: &StealthConfig, allow_focus: bool) {
+    let current_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let next_ex = compute_ex_style_bits(current_ex, config, allow_focus);
+    if next_ex == current_ex {
+        return;
     }
-    ensure_affinity_watchdog();
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+        if (next_ex & (WS_EX_LAYERED.0 as isize)) != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
-fn eject_affinity_target(hwnd: HWND) {
-    if let Ok(mut targets) = affinity_targets().lock() {
+fn register_window_target(hwnd: HWND, config: &StealthConfig, allow_focus: bool) -> AffinityTarget {
+    let affinity = AffinityTarget {
+        protect: config.exclude_from_capture,
+        prefer_monitor: config.evasion_mode,
+    };
+    if let Ok(mut targets) = window_targets().lock() {
+        targets.insert(
+            hwnd.0 as usize,
+            WindowTarget {
+                affinity,
+                config: config.clone(),
+                allow_focus,
+            },
+        );
+    }
+    ensure_affinity_watchdog();
+    affinity
+}
+
+fn update_window_allow_focus(hwnd: HWND, allow_focus: bool) {
+    if let Ok(mut targets) = window_targets().lock()
+        && let Some(target) = targets.get_mut(&(hwnd.0 as usize))
+    {
+        target.allow_focus = allow_focus;
+    }
+}
+
+fn eject_window_target(hwnd: HWND) {
+    if let Ok(mut targets) = window_targets().lock() {
         targets.remove(&(hwnd.0 as usize));
+    }
+    if let Ok(mut set) = non_activating_windows().lock() {
+        set.remove(&(hwnd.0 as usize));
     }
 }
 
 fn reassert_affinity_for(hwnd: HWND) -> Option<AffinityMode> {
-    let protect = affinity_targets()
-        .lock()
-        .ok()
-        .and_then(|targets| targets.get(&(hwnd.0 as usize)).copied())?;
-    Some(ensure_hwnd_affinity(hwnd, protect))
+    let target = window_targets().lock().ok().and_then(|targets| {
+        targets
+            .get(&(hwnd.0 as usize))
+            .map(|target| target.affinity)
+    })?;
+    Some(ensure_hwnd_affinity(hwnd, target))
 }
 
-fn reassert_all_window_affinities() {
-    let targets: Vec<(usize, bool)> = match affinity_targets().lock() {
+fn reassert_window_target(hwnd: HWND) -> Option<AffinityMode> {
+    let target = window_targets()
+        .lock()
+        .ok()
+        .and_then(|targets| targets.get(&(hwnd.0 as usize)).cloned())?;
+    let mode = ensure_hwnd_affinity(hwnd, target.affinity);
+    apply_ex_style_now(hwnd, &target.config, target.allow_focus);
+    Some(mode)
+}
+
+fn reassert_all_window_targets() {
+    let targets: Vec<(usize, WindowTarget)> = match window_targets().lock() {
         Ok(targets) => targets
             .iter()
-            .map(|(&raw, &protect)| (raw, protect))
+            .map(|(&raw, target)| (raw, target.clone()))
             .collect(),
         Err(_) => return,
     };
     let mut stale = Vec::new();
-    for (raw, protect) in targets {
+    for (raw, target) in targets {
         let hwnd = HWND(raw as *mut c_void);
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             stale.push(raw);
             continue;
         }
-        let _ = ensure_hwnd_affinity(hwnd, protect);
+        let _ = ensure_hwnd_affinity(hwnd, target.affinity);
+        apply_ex_style_now(hwnd, &target.config, target.allow_focus);
     }
     if !stale.is_empty()
-        && let Ok(mut targets) = affinity_targets().lock()
+        && let Ok(mut targets) = window_targets().lock()
     {
         for raw in stale {
             targets.remove(&raw);
@@ -181,7 +290,10 @@ fn ensure_affinity_watchdog() {
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_millis(AFFINITY_REASSERT_INTERVAL_MS));
-                reassert_all_window_affinities();
+                reassert_all_window_targets();
+                if EVASION_ENABLED.load(Ordering::Acquire) {
+                    evasion::harden_process_windows();
+                }
             }
         });
     if spawned.is_err() {
@@ -409,7 +521,7 @@ pub fn compute_ex_style_bits(
     style |= WS_EX_TOOLWINDOW.0 as isize;
     style &= !(WS_EX_APPWINDOW.0 as isize);
 
-    if config.non_activating && !focus_unlocked {
+    if config.non_activating && !focus_unlocked && !config.evasion_mode {
         style |= WS_EX_NOACTIVATE.0 as isize;
     } else {
         style &= !(WS_EX_NOACTIVATE.0 as isize);
@@ -436,12 +548,12 @@ unsafe extern "system" fn overlay_subclass_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => {
-            if NON_ACTIVATING_LOCK.load(Ordering::Acquire) && hwnd_has_noactivate(hwnd) {
+            if hwnd_blocks_activation(hwnd) {
                 return LRESULT(MA_NOACTIVATE as isize);
             }
         }
         WM_SETCURSOR => {
-            if CURSOR_LOCK.load(Ordering::Acquire) && hwnd_has_noactivate(hwnd) {
+            if CURSOR_LOCK.load(Ordering::Acquire) && hwnd_blocks_activation(hwnd) {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
                 if hit_test == HTCLIENT
                     && let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) }
@@ -459,7 +571,7 @@ unsafe extern "system" fn overlay_subclass_proc(
             let _ = reassert_affinity_for(hwnd);
         }
         WM_NCDESTROY => {
-            eject_affinity_target(hwnd);
+            eject_window_target(hwnd);
             if let Ok(mut set) = subclass_registry().lock() {
                 set.remove(&(hwnd.0 as usize));
             }
@@ -498,7 +610,12 @@ pub fn show_window_no_activate(window: &WebviewWindow, topmost: bool) -> Result<
     run_on_owning_thread(window, move |win| {
         let hwnd = to_win32_hwnd(win)?;
         ensure_subclass_installed(hwnd);
-        let _ = reassert_affinity_for(hwnd);
+        let _ = reassert_window_target(hwnd);
+        evasion::apply_evasion_window_title(
+            hwnd,
+            win.label(),
+            EVASION_ENABLED.load(Ordering::Acquire),
+        );
         hide_from_peek_and_thumbnails(hwnd);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -522,6 +639,8 @@ pub fn hide_window_instant(window: &WebviewWindow) -> Result<(), String> {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         let _ = win.hide();
+        // Tao may restore its own extended styles on hide; keep evasion bits clean.
+        let _ = reassert_window_target(hwnd);
         Ok(())
     })
 }
@@ -535,19 +654,19 @@ pub fn show_window_focused_synced(
         let _ = win.set_focusable(true);
         let hwnd = to_win32_hwnd(win)?;
         ensure_subclass_installed(hwnd);
+        let mut local_cfg = cfg.clone();
+        local_cfg.click_through = false;
+        EVASION_ENABLED.store(local_cfg.evasion_mode, Ordering::Release);
+        set_hwnd_block_activation(hwnd, false);
         // Apply display affinity, peek exclusion and style bits *before* showing so no initial frame leaks.
-        let _ = ensure_hwnd_affinity(hwnd, cfg.exclude_from_capture);
-        register_affinity_target(hwnd, cfg.exclude_from_capture);
+        let target = register_window_target(hwnd, &local_cfg, true);
+        let _ = ensure_hwnd_affinity(hwnd, target);
         hide_from_peek_and_thumbnails(hwnd);
+        evasion::apply_evasion_window_title(hwnd, win.label(), local_cfg.evasion_mode);
+        let _ = win.show();
+        // Tao reapplies its own extended window styles on show; restore stealth bits after it.
+        apply_ex_style_now(hwnd, &local_cfg, true);
         unsafe {
-            let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let mut local_cfg = cfg.clone();
-            local_cfg.click_through = false;
-            let next_ex = compute_ex_style_bits(current_ex, &local_cfg, true);
-            if next_ex != current_ex {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-            }
-            let _ = win.show();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetWindowPos(
                 hwnd,
@@ -579,8 +698,14 @@ pub fn focus_window_synced(window: &WebviewWindow) -> Result<(), String> {
 pub fn set_window_focusable_style(window: &WebviewWindow, focusable: bool) -> Result<(), String> {
     run_on_owning_thread(window, move |win| {
         let hwnd = to_win32_hwnd(win)?;
+        update_window_allow_focus(hwnd, focusable);
+        set_hwnd_block_activation(
+            hwnd,
+            !focusable && NON_ACTIVATING_LOCK.load(Ordering::Acquire),
+        );
         let current_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-        let next_ex = if focusable {
+        let evasion_enabled = EVASION_ENABLED.load(Ordering::Acquire);
+        let next_ex = if focusable || evasion_enabled {
             current_ex & !(WS_EX_NOACTIVATE.0 as isize)
         } else {
             current_ex | (WS_EX_NOACTIVATE.0 as isize)
@@ -644,31 +769,18 @@ impl WindowsStealth {
         run_on_owning_thread(window, move |win| {
             let hwnd = to_win32_hwnd(win)?;
 
+            EVASION_ENABLED.store(cfg.evasion_mode, Ordering::Release);
             NON_ACTIVATING_LOCK.store(cfg.non_activating, Ordering::Release);
             CURSOR_LOCK.store(cfg.lock_cursor, Ordering::Release);
             ensure_subclass_installed(hwnd);
-            register_affinity_target(hwnd, cfg.exclude_from_capture);
-            let affinity_mode = ensure_hwnd_affinity(hwnd, cfg.exclude_from_capture);
+            set_hwnd_block_activation(hwnd, cfg.non_activating && !allow_focus);
+            let target = register_window_target(hwnd, &cfg, allow_focus);
+            let affinity_mode = ensure_hwnd_affinity(hwnd, target);
             hide_from_peek_and_thumbnails(hwnd);
-
-            let current_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-            let next_ex = compute_ex_style_bits(current_ex, &cfg, allow_focus);
-            if next_ex != current_ex {
-                unsafe {
-                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-                    if (next_ex & (WS_EX_LAYERED.0 as isize)) != 0 {
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                    }
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
+            apply_ex_style_now(hwnd, &cfg, allow_focus);
+            evasion::apply_evasion_window_title(hwnd, win.label(), cfg.evasion_mode);
+            if cfg.evasion_mode {
+                evasion::harden_process_windows();
             }
 
             let capture_excluded = cfg.exclude_from_capture && affinity_mode.is_protected();
@@ -724,8 +836,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_ex_style_sets_noactivate_and_toolwindow_without_unattributed_layered() {
+    fn compute_ex_style_strips_noactivate_when_evasion_is_enabled() {
         let cfg = StealthConfig::default();
+        let next = compute_ex_style_bits(
+            (WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE).0 as isize,
+            &cfg,
+            false,
+        );
+        assert_ne!(next & (WS_EX_TOOLWINDOW.0 as isize), 0);
+        assert_eq!(next & (WS_EX_APPWINDOW.0 as isize), 0);
+        assert_eq!(next & (WS_EX_NOACTIVATE.0 as isize), 0);
+        assert_eq!(next & (WS_EX_LAYERED.0 as isize), 0);
+        assert_eq!(next & (WS_EX_TRANSPARENT.0 as isize), 0);
+    }
+
+    #[test]
+    fn compute_ex_style_sets_noactivate_only_without_evasion_when_focus_is_locked() {
+        let cfg = StealthConfig {
+            evasion_mode: false,
+            ..Default::default()
+        };
         let next = compute_ex_style_bits((WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize, &cfg, false);
         assert_ne!(next & (WS_EX_TOOLWINDOW.0 as isize), 0);
         assert_eq!(next & (WS_EX_APPWINDOW.0 as isize), 0);
@@ -735,7 +865,20 @@ mod tests {
     }
 
     #[test]
-    fn click_through_enables_transparent_layered_and_focus_unlock_drops_noactivate() {
+    fn evasion_click_through_keeps_noactivate_clear() {
+        let cfg = StealthConfig {
+            click_through: true,
+            ..Default::default()
+        };
+        let next = compute_ex_style_bits(WS_EX_NOACTIVATE.0 as isize, &cfg, false);
+        assert_ne!(next & (WS_EX_TOOLWINDOW.0 as isize), 0);
+        assert_ne!(next & (WS_EX_LAYERED.0 as isize), 0);
+        assert_ne!(next & (WS_EX_TRANSPARENT.0 as isize), 0);
+        assert_eq!(next & (WS_EX_NOACTIVATE.0 as isize), 0);
+    }
+
+    #[test]
+    fn click_through_enables_transparent_layered_and_focus_unlock_keeps_noactivate_clear() {
         let cfg = StealthConfig {
             opaque_mode: true,
             click_through: true,
@@ -769,12 +912,20 @@ mod tests {
     }
 
     #[test]
-    fn capture_protection_prefers_exclude_then_monitor_and_clears_when_disabled() {
+    fn capture_protection_prefers_exclude_normally_and_monitor_with_evasion() {
         assert_eq!(
-            capture_affinity_plan(true),
+            capture_affinity_plan(true, false),
             &[AffinityMode::Exclude, AffinityMode::Monitor][..]
         );
-        assert_eq!(capture_affinity_plan(false), &[AffinityMode::Off][..]);
+        assert_eq!(
+            capture_affinity_plan(true, true),
+            &[AffinityMode::Monitor, AffinityMode::Exclude][..]
+        );
+        assert_eq!(
+            capture_affinity_plan(false, false),
+            &[AffinityMode::Off][..]
+        );
+        assert_eq!(capture_affinity_plan(false, true), &[AffinityMode::Off][..]);
         assert_eq!(
             AffinityMode::Exclude.api_value().0,
             WDA_EXCLUDEFROMCAPTURE.0

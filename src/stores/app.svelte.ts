@@ -69,6 +69,7 @@ export const defaultSettings: AppSettings = {
     clickThrough: false,
     lockCursor: true,
     opacity: 0.94,
+    evasionMode: true,
   },
   windowGapPx: 10,
   routes: [

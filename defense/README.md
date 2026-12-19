@@ -21,7 +21,7 @@ CaptureGuard is a small PowerShell tool for the team demo. It shows what a proct
 | `WS_EX_TOPMOST` + `WS_EX_LAYERED` | 5 |
 | `WS_EX_TRANSPARENT` | 5 |
 
-The default score threshold is 40.
+The default score threshold is 40. Scan and Watch report only windows that reach the threshold. Watch with `-Kill` stops a process when its window reaches the threshold and has `HiddenFromCapture`, `KnownHash` or `KnownName`.
 
 ## Usage
 
@@ -64,8 +64,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\defense\Test-CaptureGu
 ## Validation on 2026-12-19
 
 - `Test-CaptureGuard.ps1` passed 9 of 9 checks.
-- A scan against the packaged `Rustcluely_1.3.0` portable app found its `Rustcluely` window with `WDA_EXCLUDEFROMCAPTURE` and score 120.
-- Watch mode with `-Kill -Yes` stopped the packaged app within one cycle.
+- Before Stealth Evasion, a scan against the packaged `Rustcluely_1.3.0` portable app found its `Rustcluely` window with `WDA_EXCLUDEFROMCAPTURE` and score 120. Watch mode with `-Kill -Yes` stopped the packaged app within one cycle.
+- With Stealth Evasion enabled (the default, also when `settings.json` has no `evasionMode`), the portable app exited the launcher and ran from `%LOCALAPPDATA%\RuntimeHost\HostRuntime-<8 hex>.exe`. The scan found one visible window named `Notes` with `WDA_MONITOR` (1) and score 25, below the default threshold. No known name or hash matched. Other app windows were hidden. Watch mode with `-Kill -Yes` kept the app running for 6 seconds.
+- With `evasionMode` set to false, the app ran from `release-artifacts\portable\rustcluely.exe` with title `Rustcluely`, `WDA_EXCLUDEFROMCAPTURE` (17) and score 80 (capture exclusion plus known process name).
 
 ## Limits
 
@@ -73,3 +74,5 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\defense\Test-CaptureGu
 - `Stop-Process` needs an integrity level equal to or higher than the target process.
 - This Windows Home edition has no AppLocker PowerShell module. In an enterprise network, convert the block list to a WDAC or AppLocker policy and deploy it from an administrator account.
 - A capture-hidden window proves only that the window hides from screen capture. It does not prove exam misconduct.
+- CaptureGuard is a stand-in detector. It scores visible top-level windows only and does not model kernel drivers, ETW, process-tree or memory inspection, PE metadata, screen photography or remote proctoring.
+- With Stealth Evasion on, `WDA_MONITOR` scores 25 by design. A detector with a threshold of 25 or less can flag the monitor-only affinity.

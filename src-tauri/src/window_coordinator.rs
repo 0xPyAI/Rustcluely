@@ -86,6 +86,7 @@ pub fn stealth_hw_changed(prev: &StealthConfig, next: &StealthConfig) -> bool {
         || prev.opaque_mode != next.opaque_mode
         || prev.click_through != next.click_through
         || prev.lock_cursor != next.lock_cursor
+        || prev.evasion_mode != next.evasion_mode
 }
 
 fn per_window_stealth_config(label: &str, config: &StealthConfig) -> StealthConfig {
@@ -929,6 +930,15 @@ mod tests {
 
         next.click_through = true;
         assert!(stealth_hw_changed(&StealthConfig::default(), &next));
+
+        let disabled_evasion = StealthConfig {
+            evasion_mode: false,
+            ..Default::default()
+        };
+        assert!(stealth_hw_changed(
+            &StealthConfig::default(),
+            &disabled_evasion
+        ));
     }
 
     #[test]

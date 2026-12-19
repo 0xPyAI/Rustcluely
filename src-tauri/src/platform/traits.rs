@@ -3,7 +3,7 @@ use tauri::WebviewWindow;
 
 /// User-configurable stealth and presentation options applied across overlay surfaces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct StealthConfig {
     pub exclude_from_capture: bool,
     pub non_activating: bool,
@@ -11,6 +11,8 @@ pub struct StealthConfig {
     pub click_through: bool,
     pub lock_cursor: bool,
     pub opacity: f32,
+    /// Lowers client-side detection signals and launches release builds from a shadow copy.
+    pub evasion_mode: bool,
 }
 
 impl Default for StealthConfig {
@@ -22,6 +24,7 @@ impl Default for StealthConfig {
             click_through: false,
             lock_cursor: true,
             opacity: 0.94,
+            evasion_mode: true,
         }
     }
 }

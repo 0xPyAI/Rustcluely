@@ -328,6 +328,7 @@ fn register_global_shortcuts(app: &AppHandle) {
 }
 
 pub fn run() {
+    platform::windows::evasion::relaunch_from_shadow();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "rustcluely=info".into());
     tracing_subscriber::registry()

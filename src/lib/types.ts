@@ -31,6 +31,7 @@ export interface StealthConfig {
   clickThrough: boolean;
   lockCursor: boolean;
   opacity: number;
+  evasionMode: boolean;
 }
 
 export interface StealthStatus {
