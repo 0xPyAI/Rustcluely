@@ -688,7 +688,14 @@ fn configure_webview_runtime() {
 
 /// Waits for the launching process to exit so the single-instance mutex is free.
 fn wait_for_handoff_parent() {
-    let Ok(raw) = std::env::var(HOST_HANDOFF_ENV) else {
+    let raw = std::env::var(HOST_HANDOFF_ENV).ok();
+    // SAFETY: called once on the main thread before Tauri, WebView2 or worker
+    // threads start. Removing the variable after the read keeps it out of the
+    // WebView2 child processes this process starts later.
+    unsafe {
+        std::env::remove_var(HOST_HANDOFF_ENV);
+    }
+    let Some(raw) = raw else {
         return;
     };
     let Ok(pid) = raw.trim().parse::<u32>() else {

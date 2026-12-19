@@ -169,7 +169,10 @@ function Get-UiaNames {
 }
 
 Write-Host "Launching $ExePath"
+$debugPort = Get-Random -Minimum 20000 -Maximum 60000
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$debugPort"
 Start-Process -FilePath $ExePath | Out-Null
+Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
 
 $hostProc = $null
 for ($attempt = 0; $attempt -lt 40; $attempt++) {
@@ -294,6 +297,37 @@ if ($hostRecords.Count -ge 1) {
     Check ($first.Score -eq 60) "CaptureGuard score is 60 from capture exclusion only (got $($first.Score))"
     Check ($first.KnownName -eq $false -and $first.KnownHash -eq $false) 'CaptureGuard matches no known name or hash'
 }
+
+# Quit through the real app command over the loopback debugging port that this
+# check passed to WebView2. A normal quit must stop the host and remove the
+# active run folder without external cleanup.
+$quitScript = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-stealth-quit-" + [Guid]::NewGuid().ToString('N') + ".mjs")
+@'
+const port = process.argv[2];
+const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+const target = targets.find((item) => item.type === 'page');
+if (!target) process.exit(2);
+const socket = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: "window.__TAURI_INTERNALS__.invoke('quit_app'); 'sent'", returnByValue: true } }));
+socket.onmessage = (event) => { const data = JSON.parse(event.data); if (data.id === 1) process.exit(0); };
+setTimeout(() => process.exit(3), 3000);
+'@ | Set-Content -Path $quitScript -Encoding UTF8
+& node $quitScript $debugPort | Out-Null
+$quitInvoked = $LASTEXITCODE -eq 0
+Remove-Item -LiteralPath $quitScript -Force -ErrorAction SilentlyContinue
+$quitCleaned = $false
+if ($quitInvoked) {
+    for ($tick = 0; $tick -lt 12; $tick++) {
+        Start-Sleep -Seconds 1
+        $stillAlive = Get-Process -Id $hostProc.Id -ErrorAction SilentlyContinue
+        if (-not $stillAlive -and -not (Test-Path -LiteralPath $hostDir)) {
+            $quitCleaned = $true
+            break
+        }
+    }
+}
+Check ($quitInvoked -and $quitCleaned) 'normal quit stops the host and removes the active run folder'
 
 Write-Host ''
 Write-Host "Checks passed: $script:Passed"
