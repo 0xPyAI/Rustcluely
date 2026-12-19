@@ -1,17 +1,56 @@
 import { describe, expect, it } from 'vitest';
-import capability from '../../src-tauri/capabilities/default.json';
+import pill from '../../src-tauri/capabilities/pill.json';
+import answer from '../../src-tauri/capabilities/answer.json';
+import snipper from '../../src-tauri/capabilities/snipper.json';
+import settings from '../../src-tauri/capabilities/settings.json';
+import onboarding from '../../src-tauri/capabilities/onboarding.json';
 
 type Permission = string | { identifier: string };
+interface Capability {
+  windows: string[];
+  description: string;
+  permissions: Permission[];
+}
 
-const permissions = (capability.permissions as Permission[]).map((p) =>
-  typeof p === 'string' ? p : p.identifier,
-);
+const capabilities: Record<string, Capability> = { pill, answer, snipper, settings, onboarding };
 
-describe('window capability', () => {
-  it('lets the windows copy text but not read the clipboard', () => {
-    // The UI only copies answers and code (writeText). Nothing reads the clipboard, so no
+const permissions = (capability: Capability): string[] =>
+  (capability.permissions as Permission[]).map((p) => (typeof p === 'string' ? p : p.identifier));
+
+describe('window capabilities', () => {
+  it('gives each window only its own capability with the event bridge', () => {
+    for (const [label, capability] of Object.entries(capabilities)) {
+      expect(capability.windows).toEqual([label]);
+      expect(permissions(capability)).toContain('core:default');
+    }
+  });
+
+  it('lets only the answer and settings windows copy text and never read the clipboard', () => {
+    // The UI only copies answers, code snippets and logs. Nothing reads the clipboard, so no
     // window gets that permission.
-    expect(permissions).toContain('clipboard-manager:allow-write-text');
-    expect(permissions).not.toContain('clipboard-manager:allow-read-text');
+    for (const label of ['answer', 'settings']) {
+      expect(permissions(capabilities[label])).toContain('clipboard-manager:allow-write-text');
+    }
+    for (const label of ['pill', 'snipper', 'onboarding']) {
+      expect(permissions(capabilities[label])).not.toContain('clipboard-manager:allow-write-text');
+    }
+    for (const capability of Object.values(capabilities)) {
+      expect(permissions(capability)).not.toContain('clipboard-manager:allow-read-text');
+    }
+  });
+
+  it('grants dragging only to windows with a draggable toolbar', () => {
+    for (const label of ['pill', 'answer', 'settings', 'onboarding']) {
+      expect(permissions(capabilities[label])).toContain('core:window:allow-start-dragging');
+    }
+    expect(permissions(capabilities.snipper)).not.toContain('core:window:allow-start-dragging');
+  });
+
+  it('does not grant unused window positioning or global shortcut commands', () => {
+    for (const capability of Object.values(capabilities)) {
+      const list = permissions(capability);
+      expect(list).not.toContain('core:window:allow-set-position');
+      expect(list.some((p) => p.startsWith('global-shortcut:'))).toBe(false);
+    }
   });
 });

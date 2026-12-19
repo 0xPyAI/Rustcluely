@@ -227,7 +227,6 @@ fn exe_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot find the app folder".to_string())
 }
 
-#[cfg(windows)]
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -235,7 +234,6 @@ fn wide(path: &Path) -> Vec<u16> {
 
 /// Full path of a loaded module, found by its file name or full path, or `None` when no such
 /// module is loaded in this process.
-#[cfg(windows)]
 pub(crate) fn loaded_module_path(name: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -247,7 +245,6 @@ pub(crate) fn loaded_module_path(name: &Path) -> Option<PathBuf> {
 }
 
 /// Finds the C function `$name` in the sherpa-onnx DLL, with its type `ffi::$name`.
-#[cfg(windows)]
 macro_rules! sherpa_function {
     ($module:expr, $name:ident) => {
         match unsafe {
@@ -272,7 +269,6 @@ macro_rules! sherpa_function {
 
 /// Accepts only the version that the declarations in [`ffi`] are for. `found` is `None` when
 /// the DLL gives no version.
-#[cfg(windows)]
 fn check_version(found: Option<&str>) -> Result<(), String> {
     match found {
         Some(SHERPA_VERSION) => Ok(()),
@@ -287,7 +283,6 @@ fn check_version(found: Option<&str>) -> Result<(), String> {
 impl SherpaApi {
     /// Loads `onnxruntime.dll` and then `sherpa-onnx-c-api.dll` by full path from `dir`, and
     /// checks the sherpa-onnx version. On an error both libraries are freed again.
-    #[cfg(windows)]
     pub fn load(dir: &Path) -> Result<Self, String> {
         use windows::Win32::Foundation::{FreeLibrary, HMODULE};
         use windows::Win32::System::LibraryLoader::{
@@ -358,11 +353,6 @@ impl SherpaApi {
             free(sherpa);
             free(ort);
         })
-    }
-
-    #[cfg(not(windows))]
-    pub fn load(_dir: &Path) -> Result<Self, String> {
-        Err("The sherpa-onnx runtime is available on Windows only.".to_string())
     }
 }
 
@@ -555,7 +545,7 @@ mod layout_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

@@ -8,7 +8,7 @@ Built with Rust, Tauri 2 and Svelte 5. Maintained by **0xPyAI** at <https://gith
 
 ## Get started
 
-Use Windows 10 or 11 on an x64 PC with an AVX2-capable CPU and Microsoft Edge WebView2.
+Rustcluely supports Windows 10 or 11 on an x64 PC only. It needs an AVX2-capable CPU and Microsoft Edge WebView2.
 
 1. Run the **Rustcluely** setup executable for a per-user installation. For a portable copy, extract the entire ZIP and open `rustcluely.exe` with its DLLs alongside it. The installer can download WebView2 if needed.
 2. In **Setup**, choose an AI provider. Select **Local Ollama** if you already run a model on this PC. For a hosted model, enter your own API key and use **Test**.
@@ -58,10 +58,12 @@ Rustcluely has its own Windows application ID and starts with a new profile. Por
 | --- | --- |
 | Settings, chats, profile and custom skills | `%APPDATA%\io.github.0xpyai.rustcluely\` |
 | Local speech models | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\models\` |
-| Log | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\logs\rustcluely.log` |
+| Log | `%LOCALAPPDATA%\io.github.0xpyai.rustcluely\logs\rustcluely.log` and `rustcluely.log.1` |
 | Provider API keys | Windows Credential Manager, under `Rustcluely:BYOK:` |
 
-Rustcluely writes chats through a temporary file and retains a last good backup. If the primary file is damaged, the app loads a valid backup in memory and shows a warning. Choose **Save again** to restore it to disk or retry a failed save. Deleting chats clears recovery copies. Resolve any save warning before quitting.
+Rustcluely writes chats through a temporary file and retains a last good backup. If the primary file is damaged, the app loads a valid backup in memory and shows a warning. Choose **Save again** to restore it to disk or retry a failed save. Deleting chats clears recovery copies. Resolve any save warning before quitting. Settings, profile and custom skill files use the same temporary-file replacement. The log file rotates to `rustcluely.log.1` when it exceeds 512 KiB and keeps one previous file.
+
+Streamed answers save partial text every 1.5 seconds or 2,048 characters. An interrupted answer keeps the text that arrived. Follow-up requests keep the newest turns within 30 messages and a 24,000-character budget; the newest turn always stays. Diagnostic log entries and provider key-check errors redact API keys, bearer tokens, URL credentials and password fields.
 
 Settings, chat history and profile files are plain text. Use the API key field for secrets. Custom endpoint URLs, extra headers and request options are stored in `settings.json`.
 
@@ -90,7 +92,7 @@ npm run desktop:build
 npm run desktop:package
 ```
 
-The last command places the installer, portable ZIP and `SHA256SUMS.txt` in `release-artifacts`. Run `release-artifacts\portable\rustcluely.exe` to try the app without installing it. Local builds have no update feed. See `CONTRIBUTING.md` for release signing and `SECURITY.md` for private reporting.
+The last command places the installer, portable ZIP and `SHA256SUMS.txt` in `release-artifacts`. Run `release-artifacts\portable\rustcluely.exe` to try the app without installing it. Local builds have no update feed. See `CONTRIBUTING.md` for release and Authenticode signing, and `SECURITY.md` for private reporting.
 
 ### Check offline recognition and model repair
 

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,6 +55,26 @@ pub fn init_log_file(path: PathBuf) {
     }
 }
 
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Moves an oversized log to `<name>.1`, keeping one previous file. A failed
+/// rename leaves the active log in place instead of destroying its contents.
+fn rotate_log_if_needed(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= MAX_LOG_FILE_BYTES {
+        return;
+    }
+    let rotated = rotated_log_path(path);
+    let _ = fs::remove_file(&rotated);
+    let _ = fs::rename(path, &rotated);
+}
+
 /// Appends a sanitized log entry to the in-memory ring buffer and optional log file.
 pub fn record(level: &str, source: &str, message: &str) {
     let trimmed = message.trim();
@@ -87,11 +107,7 @@ pub fn record(level: &str, source: &str, message: &str) {
     if let Ok(file_guard) = log_file_slot().lock()
         && let Some(path) = file_guard.as_ref()
     {
-        if let Ok(meta) = fs::metadata(path)
-            && meta.len() > MAX_LOG_FILE_BYTES
-        {
-            let _ = fs::write(path, b"");
-        }
+        rotate_log_if_needed(path);
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(
                 f,
@@ -196,5 +212,38 @@ mod tests {
         assert_eq!(list_entries().len(), MAX_LOG_ENTRIES);
         clear_entries();
         assert!(list_entries().is_empty());
+    }
+
+    #[test]
+    fn oversized_log_rotates_to_one_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcluely-log-rotation-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rustcluely.log");
+        let rotated = rotated_log_path(&path);
+        let oversized = vec![b'a'; MAX_LOG_FILE_BYTES as usize + 1];
+
+        fs::write(&path, &oversized).unwrap();
+        rotate_log_if_needed(&path);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::metadata(&rotated).unwrap().len(),
+            oversized.len() as u64
+        );
+
+        fs::write(&path, b"small").unwrap();
+        rotate_log_if_needed(&path);
+        assert_eq!(fs::read(&path).unwrap(), b"small");
+
+        let second = vec![b'b'; MAX_LOG_FILE_BYTES as usize + 1];
+        fs::write(&path, &second).unwrap();
+        rotate_log_if_needed(&path);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&rotated).unwrap(), second);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

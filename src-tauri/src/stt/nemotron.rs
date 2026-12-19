@@ -524,21 +524,18 @@ mod tests {
 
         // The runtime came from the folder of `runtime_dir`, and the older onnxruntime.dll of
         // Windows did not load.
-        #[cfg(windows)]
-        {
-            use crate::stt::sherpa_runtime::{loaded_module_path, runtime_dir};
-            let dir = runtime_dir().unwrap();
-            let ort = loaded_module_path(Path::new("onnxruntime.dll")).expect("loaded");
-            assert_eq!(ort, dir.join("onnxruntime.dll"));
-            let sherpa = loaded_module_path(Path::new("sherpa-onnx-c-api.dll")).expect("loaded");
-            assert_eq!(sherpa, dir.join("sherpa-onnx-c-api.dll"));
-            let windows_dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-            let system_ort = windows_dir.join("System32").join("onnxruntime.dll");
-            assert!(
-                loaded_module_path(&system_ort).is_none(),
-                "{} loaded",
-                system_ort.display()
-            );
-        }
+        use crate::stt::sherpa_runtime::{loaded_module_path, runtime_dir};
+        let dir = runtime_dir().unwrap();
+        let ort = loaded_module_path(Path::new("onnxruntime.dll")).expect("loaded");
+        assert_eq!(ort, dir.join("onnxruntime.dll"));
+        let sherpa = loaded_module_path(Path::new("sherpa-onnx-c-api.dll")).expect("loaded");
+        assert_eq!(sherpa, dir.join("sherpa-onnx-c-api.dll"));
+        let windows_dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let system_ort = windows_dir.join("System32").join("onnxruntime.dll");
+        assert!(
+            loaded_module_path(&system_ort).is_none(),
+            "{} loaded",
+            system_ort.display()
+        );
     }
 }

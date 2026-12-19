@@ -1,0 +1,216 @@
+use crate::*;
+
+/// Sends one short prompt through a route (Settings -> AI Models -> Test). A key typed in the
+/// field is used before it is saved; otherwise the stored key.
+#[tauri::command]
+pub async fn test_ai_route(
+    state: State<'_, AppState>,
+    route: config::settings::ProviderRoute,
+    api_key: Option<String>,
+) -> Result<ai::route_test::RouteTestReport, String> {
+    let key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| secrets::load_api_key(ai::router::provider_name(route.provider)));
+    let (job, client) = state.provider_client(route.provider, route.base_url.as_deref())?;
+    job.run(ai::route_test::test_route(client, &route, key.as_deref()))
+        .await
+}
+
+#[tauri::command]
+pub async fn verify_provider_key(
+    state: State<'_, AppState>,
+    provider: LlmProviderId,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    advanced: Option<config::settings::CustomAdvanced>,
+) -> Result<String, String> {
+    let provider_str = match provider {
+        LlmProviderId::Gemini => "gemini",
+        LlmProviderId::Groq => "groq",
+        LlmProviderId::Openrouter => "openrouter",
+        LlmProviderId::Openai => "openai",
+        LlmProviderId::Anthropic => "anthropic",
+        LlmProviderId::Ollama => "ollama",
+        LlmProviderId::Custom => "custom",
+    };
+    let effective_key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| secrets::load_api_key(provider_str))
+        .unwrap_or_default();
+
+    let (job, client) = state.provider_client(provider, base_url.as_deref())?;
+    job.run(verify_provider_api_key(
+        client,
+        provider,
+        base_url.as_deref(),
+        &effective_key,
+        &advanced.unwrap_or_default(),
+    ))
+    .await
+}
+
+#[tauri::command]
+pub fn get_app_logs() -> Vec<LogEntry> {
+    logger::list_entries()
+}
+
+#[tauri::command]
+pub fn clear_app_logs() {
+    logger::clear_entries();
+}
+
+#[tauri::command]
+pub fn log_frontend_event(level: String, source: String, message: String) {
+    logger::record(&level, &source, &message);
+}
+
+/// Accepts only valid `http(s)` URLs with a non-empty host and no control characters,
+/// preventing local file, protocol, or shell-control injection.
+fn checked_web_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("Only http/https URLs are permitted".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Only http/https URLs are permitted".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("Only http/https URLs are permitted".to_string());
+    }
+    Ok(parsed.into())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = checked_web_url(&url)?;
+    // ShellExecuteW passes the URL directly to the default browser handler without invoking cmd.exe,
+    // so `&`, `|`, and `^` in query strings cannot be interpreted as shell command separators.
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let link = HSTRING::from(safe_url.as_str());
+    // SAFETY: `open` literal and `HSTRING` remain valid NUL-terminated UTF-16 strings across the call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &link,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as usize;
+    if code <= 32 {
+        return Err(format!(
+            "failed opening browser (ShellExecute error {code})"
+        ));
+    }
+    Ok(())
+}
+
+/// Model ids that the provider lists, for the model picker of a route. A key typed in the
+/// field is used before it is saved; otherwise the stored key. `advanced` holds the Custom
+/// route's Advanced settings as the drawer shows them, also before they are saved.
+#[tauri::command]
+pub async fn list_provider_models(
+    state: State<'_, AppState>,
+    provider: LlmProviderId,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    advanced: Option<config::settings::CustomAdvanced>,
+) -> Result<Vec<String>, String> {
+    let key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| secrets::load_api_key(ai::router::provider_name(provider)));
+    let (job, client) = state.provider_client(provider, base_url.as_deref())?;
+    job.run(ai::model_list::list_provider_models(
+        client,
+        provider,
+        base_url.as_deref(),
+        key.as_deref(),
+        &advanced.unwrap_or_default(),
+    ))
+    .await
+}
+
+#[tauri::command]
+pub fn get_candidate_profile(state: State<AppState>) -> CandidateProfile {
+    state.profile.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+#[tauri::command(async)]
+pub fn save_candidate_profile(
+    app: AppHandle,
+    state: State<AppState>,
+    profile: CandidateProfile,
+) -> Result<(), String> {
+    save_profile(&app, &profile)?;
+    if let Ok(chats) = state.chats.lock() {
+        for chat in &chats.sessions {
+            if chat.profile_fields != ProfileSelection::default() {
+                state.work.cancel_chat(&chat.id);
+            }
+        }
+    }
+    if let Ok(mut guard) = state.profile.lock() {
+        *guard = profile;
+    }
+    let _ = app.emit("hud:profile-changed", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn save_skill_prompt(
+    app: AppHandle,
+    skill_id: String,
+    markdown: String,
+) -> Result<String, String> {
+    let path = save_custom_skill(&app, &skill_id, &markdown)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_must_be_web_links() {
+        for url in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:privacy",
+            "C:\\Windows\\notepad.exe",
+            "https://",
+            "http://",
+            "https://example.com/\r\ncalc",
+            "https://example.com/\0calc",
+            "",
+            "   ",
+        ] {
+            assert!(
+                open_external_url(url.to_string()).is_err(),
+                "{url:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn web_links_keep_query_parameters_and_shell_metacharacters_intact() {
+        assert_eq!(
+            checked_web_url("  https://github.com/0xPyAI/Rustcluely/issues?q=is%3Aopen&page=2 ")
+                .as_deref(),
+            Ok("https://github.com/0xPyAI/Rustcluely/issues?q=is%3Aopen&page=2")
+        );
+        assert_eq!(
+            checked_web_url("https://example.com/?a=1&calc").as_deref(),
+            Ok("https://example.com/?a=1&calc")
+        );
+        assert_eq!(
+            checked_web_url("http://127.0.0.1:1420/").as_deref(),
+            Ok("http://127.0.0.1:1420/")
+        );
+    }
+}

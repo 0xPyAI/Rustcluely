@@ -553,6 +553,18 @@ pub async fn verify_provider_api_key(
     api_key: &str,
     advanced: &CustomAdvanced,
 ) -> Result<String, String> {
+    verify_provider_api_key_inner(client, provider, base_url, api_key, advanced)
+        .await
+        .map_err(|err| redact_sensitive_tokens(&err))
+}
+
+async fn verify_provider_api_key_inner(
+    client: &reqwest::Client,
+    provider: LlmProviderId,
+    base_url: Option<&str>,
+    api_key: &str,
+    advanced: &CustomAdvanced,
+) -> Result<String, String> {
     let key = api_key.trim();
     if key.is_empty() && !matches!(provider, LlmProviderId::Ollama | LlmProviderId::Custom) {
         return Err("No API key stored for this provider".to_string());

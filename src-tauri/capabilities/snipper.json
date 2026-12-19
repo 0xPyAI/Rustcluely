@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "snipper",
+  "description": "Region capture overlay: event bridge only",
+  "windows": ["snipper"],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -4,12 +4,10 @@ use crate::platform::traits::{StealthConfig, StealthStatus};
 use serde::Serialize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(target_os = "windows")]
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tracing::warn;
 
-#[cfg(target_os = "windows")]
 use crate::platform::windows::stealth::{
     WindowsStealth, any_mouse_button_down, begin_window_drag_windows, cursor_inside_window_raw,
     cursor_position_raw, focus_window_synced, foreground_hwnd_raw, hide_window_instant,
@@ -136,17 +134,10 @@ impl WindowCoordinator {
         let Some(win) = app.get_webview_window(label) else {
             return false;
         };
-        #[cfg(target_os = "windows")]
-        {
-            win.hwnd()
-                .ok()
-                .map(|raw| is_window_visible_raw(raw.0 as usize))
-                .unwrap_or_else(|| win.is_visible().unwrap_or(false))
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            win.is_visible().unwrap_or(false)
-        }
+        win.hwnd()
+            .ok()
+            .map(|raw| is_window_visible_raw(raw.0 as usize))
+            .unwrap_or_else(|| win.is_visible().unwrap_or(false))
     }
 
     pub fn initialize_hud(
@@ -429,7 +420,6 @@ impl WindowCoordinator {
         let watch_gen = POPOVER_WATCH_GEN
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
-        #[cfg(target_os = "windows")]
         if expanded && let Ok(raw_hwnd) = pill.hwnd() {
             let pill_hwnd = raw_hwnd.0 as usize;
             let initial_fg = foreground_hwnd_raw();
@@ -559,27 +549,18 @@ impl WindowCoordinator {
             .ok_or_else(|| "snipper window unavailable".to_string())?;
 
         // Choose the monitor currently under the user's mouse cursor, falling back to pill/primary monitor.
-        let cursor_mon = {
-            #[cfg(target_os = "windows")]
-            {
-                cursor_position_raw().and_then(|(cx, cy)| {
-                    snipper.available_monitors().ok().and_then(|mons| {
-                        mons.into_iter().find(|m| {
-                            let p = m.position();
-                            let s = m.size();
-                            cx >= p.x
-                                && cx < p.x + s.width as i32
-                                && cy >= p.y
-                                && cy < p.y + s.height as i32
-                        })
-                    })
+        let cursor_mon = cursor_position_raw().and_then(|(cx, cy)| {
+            snipper.available_monitors().ok().and_then(|mons| {
+                mons.into_iter().find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    cx >= p.x
+                        && cx < p.x + s.width as i32
+                        && cy >= p.y
+                        && cy < p.y + s.height as i32
                 })
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                None
-            }
-        };
+            })
+        });
 
         let monitor = cursor_mon
             .or_else(|| {
@@ -685,23 +666,13 @@ impl WindowCoordinator {
         let per_win = per_window_stealth_config(label, &settings.stealth);
         let status = apply_window_stealth_state(&win, &per_win, unlocked)?;
         if unlocked {
-            #[cfg(target_os = "windows")]
             let _ = focus_window_synced(&win);
-            #[cfg(not(target_os = "windows"))]
-            let _ = win.set_focus();
         }
         Ok(status)
     }
 
     pub fn begin_window_drag(&self, window: &WebviewWindow) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            begin_window_drag_windows(window)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            window.start_dragging().map_err(|e| e.to_string())
-        }
+        begin_window_drag_windows(window)
     }
 
     fn position_pill_top_center(
@@ -752,51 +723,19 @@ fn apply_window_stealth_state(
     config: &StealthConfig,
     allow_focus: bool,
 ) -> Result<StealthStatus, String> {
-    #[cfg(target_os = "windows")]
-    {
-        WindowsStealth.apply_with_focus_state(window, config, allow_focus)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = allow_focus;
-        platform::apply_window_stealth(window, config)
-    }
+    WindowsStealth.apply_with_focus_state(window, config, allow_focus)
 }
 
 fn show_focused_window(window: &WebviewWindow, config: &StealthConfig) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        show_window_focused_synced(window, config)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = config;
-        let _ = window.show();
-        window.set_focus().map_err(|e| e.to_string())
-    }
+    show_window_focused_synced(window, config)
 }
 
 fn show_no_activate(window: &WebviewWindow, topmost: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        show_window_no_activate(window, topmost)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = topmost;
-        window.show().map_err(|e| e.to_string())
-    }
+    show_window_no_activate(window, topmost)
 }
 
 fn hide_instant(window: &WebviewWindow) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        hide_window_instant(window)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        window.hide().map_err(|e| e.to_string())
-    }
+    hide_window_instant(window)
 }
 
 fn set_rect_no_activate(
@@ -806,45 +745,17 @@ fn set_rect_no_activate(
     w: i32,
     h: i32,
 ) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        set_window_rect_no_activate(window, x, y, w, h)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        use tauri::{PhysicalPosition, PhysicalSize};
-        window
-            .set_position(PhysicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        window
-            .set_size(PhysicalSize::new(w as u32, h as u32))
-            .map_err(|e| e.to_string())
-    }
+    set_window_rect_no_activate(window, x, y, w, h)
 }
 
 fn set_focus_unlock_flag(unlocked: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        set_runtime_focus_unlock(unlocked);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = unlocked;
-    }
+    set_runtime_focus_unlock(unlocked);
 }
 
 fn set_focusable_flag(window: &WebviewWindow, focusable: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = set_window_focusable_style(window, focusable);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = window.set_focusable(focusable);
-    }
+    let _ = set_window_focusable_style(window, focusable);
 }
 
-#[cfg(target_os = "windows")]
 async fn watch_popover_outside_interaction(
     app: AppHandle,
     pill_hwnd: usize,

@@ -5,6 +5,7 @@ use speech_queue::SpeechQueue;
 
 use crate::ai::providers::{ChatMessage, InferenceRequest};
 use crate::ai::router::{StreamDelta, run_with_failover};
+use crate::config::chats::trim_history;
 use crate::config::secrets;
 use crate::config::settings::{AppSettings, AudioSourceMode, SttEngineMode};
 use crate::platform::traits::{
@@ -24,18 +25,14 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-#[cfg(target_os = "windows")]
 use crate::platform::windows::{
     audio::WindowsAudioCapture,
     capture::{WindowsScreenGrabber, encode_frame_jpeg, frame_fingerprint},
     ocr::WindowsOcrEngine,
 };
-#[cfg(target_os = "windows")]
 use crate::stt::gemini_live::GeminiLiveConfig;
-#[cfg(target_os = "windows")]
 use gemini_live_worker::{VoiceUpdate, run_gemini_live_worker};
 
-const MAX_HISTORY_MESSAGES: usize = 30;
 const MAX_DROPPED_TEXT_BYTES: u64 = 512 * 1024;
 const MAX_DROPPED_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -158,7 +155,6 @@ impl VoiceSession {
 
 struct ActiveAudioPipeline {
     /// Shared with the Gemini Live worker, which stops it when the service refuses the session.
-    #[cfg(target_os = "windows")]
     capture: Arc<WindowsAudioCapture>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     task: tauri::async_runtime::JoinHandle<()>,
@@ -233,9 +229,7 @@ impl PipelineRuntime {
     pub fn set_history(&self, messages: Vec<ChatMessage>) {
         if let Ok(mut guard) = self.history.lock() {
             *guard = messages;
-            while guard.len() > MAX_HISTORY_MESSAGES {
-                guard.remove(0);
-            }
+            trim_history(&mut guard);
         }
     }
 
@@ -261,9 +255,7 @@ impl PipelineRuntime {
                 role: "assistant".to_string(),
                 text: assistant,
             });
-            while guard.len() > MAX_HISTORY_MESSAGES {
-                guard.remove(0);
-            }
+            trim_history(&mut guard);
         }
     }
 
@@ -319,7 +311,6 @@ impl PipelineRuntime {
             _ => None,
         };
 
-        #[cfg(target_os = "windows")]
         {
             let warning_session = session.clone();
             let warning_app = app.clone();
@@ -541,12 +532,6 @@ impl PipelineRuntime {
             }
             Ok(())
         }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (app, settings, gemini_live_key);
-            Err("Audio capture implemented on Windows in Milestone 1".to_string())
-        }
     }
 
     pub fn stop_listening(&self) -> Result<(), String> {
@@ -556,10 +541,7 @@ impl PipelineRuntime {
             .map_err(|_| "audio worker lock poisoned".to_string())?
             .take();
         if let Some(mut worker) = taken {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = worker.capture.stop();
-            }
+            let _ = worker.capture.stop();
             if let Some(stop_tx) = worker.stop_tx.take() {
                 // Signal worker to drain buffered speech via TurnDetector::drain() and exit cleanly.
                 let _ = stop_tx.send(());
@@ -604,10 +586,7 @@ impl PipelineRuntime {
             .take();
         if let Some(worker) = taken {
             worker.task.abort();
-            #[cfg(target_os = "windows")]
-            {
-                let _ = worker.capture.stop();
-            }
+            let _ = worker.capture.stop();
         }
         Ok(())
     }
@@ -695,45 +674,33 @@ impl PipelineRuntime {
         settings: &AppSettings,
         skip_if_unchanged: bool,
     ) -> Result<(CaptureSummary, String, Option<Vec<u8>>), String> {
-        #[cfg(target_os = "windows")]
+        let frame = WindowsScreenGrabber::with_scale_and_origin(scale_factor, origin_override)
+            .capture_screen(rect)?;
+        let hash = frame_fingerprint(&frame.rgba);
+
+        if skip_if_unchanged
+            && let Ok(guard) = self.last_watch_hash.lock()
+            && guard.as_ref() == Some(&hash)
         {
-            let frame = WindowsScreenGrabber::with_scale_and_origin(scale_factor, origin_override)
-                .capture_screen(rect)?;
-            let hash = frame_fingerprint(&frame.rgba);
-
-            if skip_if_unchanged
-                && let Ok(guard) = self.last_watch_hash.lock()
-                && guard.as_ref() == Some(&hash)
-            {
-                return Ok((
-                    CaptureSummary {
-                        skipped_unchanged: true,
-                        used_ocr_fast_path: false,
-                        ocr_elapsed_ms: None,
-                        ocr_preview: String::new(),
-                    },
-                    String::new(),
-                    None,
-                ));
-            }
-            if let Ok(mut guard) = self.last_watch_hash.lock() {
-                *guard = Some(hash);
-            }
-
-            analyze_captured_frame(&frame, settings, "captured screen")
+            return Ok((
+                CaptureSummary {
+                    skipped_unchanged: true,
+                    used_ocr_fast_path: false,
+                    ocr_elapsed_ms: None,
+                    ocr_preview: String::new(),
+                },
+                String::new(),
+                None,
+            ));
         }
 
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (
-                scale_factor,
-                rect,
-                origin_override,
-                settings,
-                skip_if_unchanged,
-            );
-            Err("Screen capture implemented on Windows in Milestone 1".to_string())
+        let analyzed = analyze_captured_frame(&frame, settings, "captured screen")?;
+        // Only an Auto-Watch frame that was analyzed sets the baseline. A normal
+        // question or a failed OCR leaves the next Auto-Watch check untouched.
+        if skip_if_unchanged && let Ok(mut guard) = self.last_watch_hash.lock() {
+            *guard = Some(hash);
         }
+        Ok(analyzed)
     }
 
     /// Reads an OS-dropped image or text file and converts it into a structured AI prompt payload.
@@ -817,71 +784,61 @@ fn analyze_captured_frame(
     settings: &AppSettings,
     source_label: &str,
 ) -> Result<(CaptureSummary, String, Option<Vec<u8>>), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let text_only = settings.image_policy == crate::config::settings::ImagePolicy::TextOnly;
-        if text_only || settings.ocr_prefer_text_fast_path {
-            match WindowsOcrEngine.extract_text(frame) {
-                Ok(ocr) if use_ocr_text(&ocr.text, text_only) => {
-                    let preview = ocr.text.chars().take(120).collect::<String>();
-                    let prompt = format!(
-                        "Analyze this extracted {source_label} content ({} lines, {}ms local OCR) and provide the best solution:\n\n{}",
-                        ocr.line_count, ocr.elapsed_ms, ocr.text
-                    );
-                    return Ok((
-                        CaptureSummary {
-                            skipped_unchanged: false,
-                            used_ocr_fast_path: true,
-                            ocr_elapsed_ms: Some(ocr.elapsed_ms),
-                            ocr_preview: preview,
-                        },
-                        prompt,
-                        None,
-                    ));
-                }
-                Ok(_) | Err(_) if text_only => {
-                    return Err(
-                        "Text only is on and local OCR found no usable text. No image was sent."
-                            .into(),
-                    );
-                }
-                Ok(ocr) => {
-                    let jpeg = encode_frame_jpeg(frame, 1600, 84)?;
-                    return Ok((
-                        CaptureSummary {
-                            skipped_unchanged: false,
-                            used_ocr_fast_path: false,
-                            ocr_elapsed_ms: Some(ocr.elapsed_ms),
-                            ocr_preview: ocr.text,
-                        },
-                        format!("Analyze this {source_label} and solve or explain clearly."),
-                        Some(jpeg),
-                    ));
-                }
-                Err(err) => {
-                    warn!(error = %err, "Windows.Media.Ocr fallback to JPEG vision");
-                }
+    let text_only = settings.image_policy == crate::config::settings::ImagePolicy::TextOnly;
+    if text_only || settings.ocr_prefer_text_fast_path {
+        match WindowsOcrEngine.extract_text(frame) {
+            Ok(ocr) if use_ocr_text(&ocr.text, text_only) => {
+                let preview = ocr.text.chars().take(120).collect::<String>();
+                let prompt = format!(
+                    "Analyze this extracted {source_label} content ({} lines, {}ms local OCR) and provide the best solution:\n\n{}",
+                    ocr.line_count, ocr.elapsed_ms, ocr.text
+                );
+                return Ok((
+                    CaptureSummary {
+                        skipped_unchanged: false,
+                        used_ocr_fast_path: true,
+                        ocr_elapsed_ms: Some(ocr.elapsed_ms),
+                        ocr_preview: preview,
+                    },
+                    prompt,
+                    None,
+                ));
+            }
+            Ok(_) | Err(_) if text_only => {
+                return Err(
+                    "Text only is on and local OCR found no usable text. No image was sent.".into(),
+                );
+            }
+            Ok(ocr) => {
+                let jpeg = encode_frame_jpeg(frame, 1600, 84)?;
+                return Ok((
+                    CaptureSummary {
+                        skipped_unchanged: false,
+                        used_ocr_fast_path: false,
+                        ocr_elapsed_ms: Some(ocr.elapsed_ms),
+                        ocr_preview: ocr.text,
+                    },
+                    format!("Analyze this {source_label} and solve or explain clearly."),
+                    Some(jpeg),
+                ));
+            }
+            Err(err) => {
+                warn!(error = %err, "Windows.Media.Ocr fallback to JPEG vision");
             }
         }
-
-        let jpeg = encode_frame_jpeg(frame, 1600, 84)?;
-        Ok((
-            CaptureSummary {
-                skipped_unchanged: false,
-                used_ocr_fast_path: false,
-                ocr_elapsed_ms: None,
-                ocr_preview: String::new(),
-            },
-            format!("Analyze this {source_label} and solve or explain clearly."),
-            Some(jpeg),
-        ))
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (frame, settings, source_label);
-        Err("Image OCR and capture encoding implemented on Windows in Milestone 1".to_string())
-    }
+    let jpeg = encode_frame_jpeg(frame, 1600, 84)?;
+    Ok((
+        CaptureSummary {
+            skipped_unchanged: false,
+            used_ocr_fast_path: false,
+            ocr_elapsed_ms: None,
+            ocr_preview: String::new(),
+        },
+        format!("Analyze this {source_label} and solve or explain clearly."),
+        Some(jpeg),
+    ))
 }
 
 async fn transcribe_turn(
@@ -961,20 +918,17 @@ const VAD_FRAME_SAMPLES: usize = 512;
 const MAX_CAPTION_BACKLOG_SAMPLES: usize = 16_000 * 3 / 10;
 
 /// True when the audio still queued is too long to spend time on a live caption now.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn caption_backlog_too_long(queued_chunks: usize, chunk_samples: usize) -> bool {
     queued_chunks.saturating_mul(chunk_samples.max(1)) > MAX_CAPTION_BACKLOG_SAMPLES
 }
 
 /// One audio source in the voice worker: its unread samples, its VAD and its turn detector.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct VoiceChannel {
     buf: Vec<f32>,
     scorer: Box<dyn VadScorer>,
     detector: TurnDetector,
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl VoiceChannel {
     fn new(scorer: Box<dyn VadScorer>, vad_silence_ms: u32) -> Self {
         Self {
@@ -1002,7 +956,6 @@ impl VoiceChannel {
 
 /// Stop drain: feeds the audio still queued and returns every turn that ends inside it. The
 /// old drain dropped these turns, and the detector reset then hid them from `drain()` too.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn drain_queued_audio(
     queued: impl IntoIterator<Item = AudioChunk>,
     mic: &mut VoiceChannel,
@@ -1024,7 +977,6 @@ fn drain_queued_audio(
 }
 
 /// Ends the utterances that are still open on both channels.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn flush_open_turns(
     mic: &mut VoiceChannel,
     loopback: &mut VoiceChannel,

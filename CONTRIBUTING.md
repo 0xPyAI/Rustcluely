@@ -1,13 +1,15 @@
 # Contributing to Rustcluely
 
-Start with the Windows toolchain in `README.md`. Work on a branch based on `main`. Describe the behavior you want to change, how to reproduce it and the checks you ran.
+Start with the Windows toolchain in `README.md`. Rustcluely builds for Windows x64 only; other targets fail to compile. Work on a branch based on `main`. Describe the behavior you want to change, how to reproduce it and the checks you ran.
 
 ## Project layout
 
-- `src/windows` contains the toolbar, setup, preferences, screen selection and answer windows.
+- `src/windows` contains the toolbar, setup, preferences, screen selection and answer windows. The preference tabs are separate components in `src/components/settings`.
 - `src/lib` contains shared frontend logic and tests. `src/stores` connects Svelte to Tauri commands and events.
-- `src-tauri/src` contains Windows integration, model routing, audio, OCR, speech recognition, settings, chat storage and the optional updater.
+- `src-tauri/src` contains Windows integration, model routing, audio, OCR, speech recognition, settings, chat storage and the optional updater. Tauri commands live in focused modules under `src-tauri/src/commands`; `lib.rs` holds shared state, shortcut registration and startup.
+- `src-tauri/capabilities` contains one capability file per window. Add or change permissions in the matching window file and update `src/lib/capabilities.test.ts`. The snipper window uses only `core:default`. Clipboard write access is limited to the answer and settings windows, and no window can read the clipboard.
 - `scripts` contains build helpers and runtime verification. The CPU settings shared by Windows builds live in `src-tauri/.cargo/config.toml`.
+- `deny.toml` sets the dependency policy for `cargo deny check`.
 
 ## Run and test
 
@@ -23,6 +25,8 @@ npm run desktop:check
 
 `desktop:check` runs rustfmt, Clippy with warnings treated as errors, and the Rust tests with the locked dependencies. Run `npm run desktop:dev` to try native windows, hotkeys and file drops. The Vite preview can show the interface without Windows integration.
 
+The `CI` workflow runs `npm audit --audit-level=high`, the frontend check, tests and build, and the Rust formatting, Clippy and test checks. The `CodeQL & Dependency Security` workflow runs CodeQL, `cargo audit`, `cargo deny check` with `deny.toml` and pull request dependency review. `deny.toml` denies yanked crates, wildcard dependencies and unknown registries or Git sources, and it lists the allowed licenses. Keep all third-party workflow actions pinned to a commit SHA.
+
 For changes to the speech runtime, run `npm run fetch:sherpa-onnx`. The optional Nemotron integration test uses the directory in `NEMOTRON_MODEL_DIR`, including the model's sample WAV. Run `npm run desktop:check -- real_model_gives_the_same_text -- --ignored` to select that test. The separate Gemini Live integration test sends audio to Google and requires explicit test credentials and a suitable sample. Routine checks use simulated responses.
 
 Check changed windows at their sizes in `src-tauri/tauri.conf.json`. Use fictional content for screenshots and fixtures. Describe changes to data storage, network requests, keyboard shortcuts or hardware requirements in your pull request.
@@ -31,7 +35,21 @@ Check changed windows at their sizes in `src-tauri/tauri.conf.json`. Use fiction
 
 1. Set the same version in the npm and Cargo manifests and lockfiles and in `src-tauri/tauri.conf.json`. The frontend suite checks for drift.
 2. Run `npm run desktop:build` and `npm run desktop:package`. Test the installer and portable archive on Windows. Keep build output and signing files out of Git.
-3. In a published repository, the release workflow validates a tag of the form `v<version>`. A manual run defaults to a dry run. A tag push publishes to the repository that runs the workflow.
+3. In a published repository, the release workflow validates a tag of the form `v<version>`. A manual run defaults to a dry run. A tag push publishes to the repository that runs the workflow. The workflow repeats the audit and test checks, and it attests build provenance for the installer and portable ZIP on tag releases. Verify a download with `gh attestation verify <file> --repo <owner/repo>`.
+
+### Optional Authenticode signing
+
+`npm run desktop:package` signs `rustcluely.exe` before it builds the portable ZIP, and it signs the NSIS installer. It then checks both signatures with `Get-AuthenticodeSignature`. Signing is optional. Without a certificate, the command still produces unsigned files.
+
+| Value | Use |
+| --- | --- |
+| `RUSTCLUELY_SIGN_PFX` | Local path to a PFX or P12 certificate file |
+| `RUSTCLUELY_SIGN_PFX_BASE64` | Base64-encoded PFX; the release workflow reads it from a repository secret |
+| `RUSTCLUELY_SIGN_PFX_PASSWORD` | Password for the PFX; the release workflow reads it from a repository secret |
+| `RUSTCLUELY_SIGN_THUMBPRINT` | SHA-1 thumbprint of a certificate in the Windows certificate store |
+| `RUSTCLUELY_TIMESTAMP_URL` | Optional timestamp server; the default is `http://timestamp.digicert.com` |
+
+Signing needs `signtool.exe` from the Windows SDK. The script removes a temporary PFX file when it finishes. Authenticode signing is separate from the updater signature below.
 
 ### Optional signed updates
 

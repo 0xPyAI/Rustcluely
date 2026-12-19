@@ -113,23 +113,319 @@ fn confirm_delete(
     }
 }
 
-/// Redacts common API key prefixes and bearer secrets before writing diagnostics or logs.
-pub fn redact_sensitive_tokens(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            let lower = token.to_ascii_lowercase();
-            if token.starts_with("AIza")
-                || token.starts_with("sk-")
-                || token.starts_with("gsk_")
-                || lower.starts_with("bearer=")
-            {
-                "[REDACTED]".to_string()
-            } else {
-                token.to_string()
+/// Key names whose values never belong in a diagnostic message, compared after
+/// removing `-` and `_` and lower-casing.
+fn is_sensitive_key(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "key"
+            | "apikey"
+            | "xapikey"
+            | "xgoogapikey"
+            | "authorization"
+            | "auth"
+            | "bearer"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "sessiontoken"
+            | "secret"
+            | "clientsecret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "credential"
+            | "credentials"
+            | "awssecretaccesskey"
+    )
+}
+
+/// Prefixes of provider keys and access tokens that can appear without a key name.
+const SECRET_PREFIXES: &[&str] = &[
+    "AIza",
+    "sk-",
+    "gsk_",
+    "xai-",
+    "hf_",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "AKIA",
+    "ya29.",
+    "sk_live_",
+    "rk_live_",
+    "glpat-",
+];
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~')
+}
+
+fn is_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b',' | b';'
+                | b'&'
+                | b'#'
+                | b'"'
+                | b'\''
+                | b')'
+                | b']'
+                | b'}'
+                | b'<'
+                | b'>'
+                | b'|'
+                | b'\\'
+                | b'`'
+        )
+}
+
+/// True at a word start: the previous byte is not part of an identifier.
+fn is_boundary(bytes: &[u8], i: usize) -> bool {
+    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+}
+
+fn secret_token_len(text: &str, i: usize) -> Option<usize> {
+    let rest = &text[i..];
+    let bytes = text.as_bytes();
+    let mut len = None;
+    for prefix in SECRET_PREFIXES {
+        if rest.starts_with(prefix) {
+            let mut end = prefix.len();
+            while i + end < bytes.len() && is_token_char(bytes[i + end]) {
+                end += 1;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            // Reject the bare prefix or a tiny fragment in ordinary prose.
+            if end >= prefix.len() + 2 && end >= 6 {
+                len = Some(end);
+            }
+            break;
+        }
+    }
+    if len.is_none() && rest.starts_with("eyJ") {
+        // A JSON Web Token has three dot-separated parts.
+        let mut end = 0;
+        while end < rest.len() && is_token_char(rest.as_bytes()[end]) {
+            end += 1;
+        }
+        let token = &rest[..end];
+        if end >= 20 && token.bytes().filter(|b| *b == b'.').count() >= 2 {
+            len = Some(end);
+        }
+    }
+    len
+}
+
+/// Detects `Bearer <token>` or `Basic <token>` at `i`, keeping the scheme word.
+fn standalone_scheme(text: &str, i: usize) -> Option<(usize, String)> {
+    let rest = &text[i..];
+    let bytes = text.as_bytes();
+    for scheme in ["Bearer", "Basic"] {
+        if rest.len() > scheme.len()
+            && rest.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+        {
+            let mut j = i + scheme.len();
+            if bytes.get(j) != Some(&b' ') {
+                continue;
+            }
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            let token_start = j;
+            while j < bytes.len() && !is_value_delim(bytes[j]) {
+                j += 1;
+            }
+            let token = &text[token_start..j];
+            if token.len() >= 4 && (token.len() >= 8 || token.bytes().any(|b| b.is_ascii_digit())) {
+                return Some((j, format!("{} [REDACTED]", &text[i..i + scheme.len()])));
+            }
+        }
+    }
+    None
+}
+
+/// Parses `key: value`, `key=value`, `"key": "value"` when the key names a secret.
+/// Returns the next byte to scan and the redacted replacement text.
+fn sensitive_assignment(text: &str, start: usize) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    let quote = match bytes.get(start) {
+        Some(b'"') => Some(b'"'),
+        Some(b'\'') => Some(b'\''),
+        _ => None,
+    };
+    let key_start = start + usize::from(quote.is_some());
+    let mut pos = key_start;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'-' | b'_'))
+    {
+        pos += 1;
+    }
+    if pos == key_start || pos - key_start > 32 {
+        return None;
+    }
+    let key = &text[key_start..pos];
+    if let Some(q) = quote {
+        if bytes.get(pos) != Some(&q) {
+            return None;
+        }
+        pos += 1;
+    }
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if !matches!(bytes.get(pos), Some(b':' | b'=')) {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let normalized: String = key
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !is_sensitive_key(&normalized) {
+        return None;
+    }
+    let prefix = &text[start..pos];
+    let scheme_key = matches!(normalized.as_str(), "authorization" | "auth" | "bearer");
+
+    match bytes.get(pos).copied() {
+        None => None,
+        Some(b'"') | Some(b'\'') => {
+            let q = bytes[pos];
+            let inner_start = pos + 1;
+            let mut j = inner_start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == q {
+                    break;
+                }
+                if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                    return None;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() || j == inner_start {
+                return None;
+            }
+            let inner = text[inner_start..j].trim();
+            if inner.is_empty() || inner.eq_ignore_ascii_case("null") {
+                return None;
+            }
+            Some((
+                j + 1,
+                format!("{prefix}{}[REDACTED]{}", q as char, q as char),
+            ))
+        }
+        Some(_) => {
+            if scheme_key {
+                let rest = &text[pos..];
+                for scheme in ["Bearer", "Basic", "Token"] {
+                    if rest.len() > scheme.len()
+                        && rest.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+                        && matches!(rest.as_bytes().get(scheme.len()), Some(b' ' | b'\t'))
+                    {
+                        let mut j = pos + scheme.len();
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        let token_start = j;
+                        while j < bytes.len() && !is_value_delim(bytes[j]) {
+                            j += 1;
+                        }
+                        if j > token_start {
+                            return Some((j, format!("{prefix}{scheme} [REDACTED]")));
+                        }
+                    }
+                }
+            }
+            let mut j = pos;
+            while j < bytes.len() && !is_value_delim(bytes[j]) {
+                j += 1;
+            }
+            if j == pos {
+                return None;
+            }
+            let value = &text[pos..j];
+            if value.eq_ignore_ascii_case("null")
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("false")
+            {
+                return None;
+            }
+            Some((j, format!("{prefix}[REDACTED]")))
+        }
+    }
+}
+
+/// Redacts API keys, bearer tokens, URL credentials and sensitive key/value pairs
+/// before writing diagnostics or logs. Whitespace outside secrets is preserved.
+pub fn redact_sensitive_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_boundary(bytes, i) {
+            if let Some((next, replacement)) = standalone_scheme(text, i) {
+                out.push_str(&replacement);
+                i = next;
+                continue;
+            }
+            if let Some(len) = secret_token_len(text, i) {
+                out.push_str("[REDACTED]");
+                i += len;
+                continue;
+            }
+            if let Some((next, replacement)) = sensitive_assignment(text, i) {
+                out.push_str(&replacement);
+                i = next;
+                continue;
+            }
+        }
+        if text[i..].starts_with("://") {
+            let authority_start = i + 3;
+            let mut end = authority_start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b'/' | b'?'
+                        | b'#'
+                        | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'"'
+                        | b'\''
+                        | b')'
+                        | b']'
+                        | b'}'
+                )
+            {
+                end += 1;
+            }
+            if let Some(at) = text[authority_start..end].rfind('@') {
+                out.push_str("://[REDACTED]@");
+                i = authority_start + at + 1;
+                continue;
+            }
+            out.push_str("://");
+            i += 3;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("boundary at char start");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -177,5 +473,55 @@ mod tests {
         assert!(!sanitized.contains("AIzaSyTest123456"));
         assert!(!sanitized.contains("sk-proj-abc123"));
         assert!(sanitized.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_masks_json_headers_urls_and_prefixed_keys() {
+        let json = r#"{"error":"bad key","api_key":"plain-secret-value","model":"gemini"}"#;
+        let sanitized = redact_sensitive_tokens(json);
+        assert!(!sanitized.contains("plain-secret-value"));
+        assert!(sanitized.contains(r#""api_key":"[REDACTED]""#));
+        assert!(sanitized.contains(r#""model":"gemini""#));
+
+        let headers = "x-api-key: abc123secret\nAuthorization: Bearer tok_987654321";
+        let sanitized = redact_sensitive_tokens(headers);
+        assert!(!sanitized.contains("abc123secret"));
+        assert!(!sanitized.contains("tok_987654321"));
+        assert!(sanitized.contains("Authorization: Bearer [REDACTED]"));
+
+        let url = "https://alice:hunter2@example.com/v1?key=AIzaSyQuerySecret123&model=x&access_token=tok123456";
+        let sanitized = redact_sensitive_tokens(url);
+        assert!(!sanitized.contains("alice"));
+        assert!(!sanitized.contains("hunter2"));
+        assert_eq!(
+            sanitized,
+            "https://[REDACTED]@example.com/v1?key=[REDACTED]&model=x&access_token=[REDACTED]"
+        );
+
+        let keys =
+            "used gsk_live_abcdef123456, xai-testkey987654, hf_abcdefghij and AKIAIOSFODNN7EXAMPLE";
+        let sanitized = redact_sensitive_tokens(keys);
+        for key in [
+            "gsk_live_abcdef123456",
+            "xai-testkey987654",
+            "hf_abcdefghij",
+            "AKIAIOSFODNN7EXAMPLE",
+        ] {
+            assert!(!sanitized.contains(key), "leaked {key}");
+        }
+        assert!(sanitized.contains("and [REDACTED]"));
+
+        assert_eq!(
+            redact_sensitive_tokens("plain message with  two spaces"),
+            "plain message with  two spaces"
+        );
+        assert_eq!(
+            redact_sensitive_tokens("Authorization failed using Bearer abcdef123456"),
+            "Authorization failed using Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_tokens("Basic example stays readable"),
+            "Basic example stays readable"
+        );
     }
 }

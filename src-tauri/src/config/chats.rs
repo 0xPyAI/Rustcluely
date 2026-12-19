@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager};
 
-const MAX_HISTORY_MESSAGES: usize = 30;
+pub const MAX_HISTORY_MESSAGES: usize = 30;
+/// Replay history stays inside this character budget, so small local models do not
+/// reject requests that carry fifteen long turns.
+pub const MAX_HISTORY_CHARS: usize = 24_000;
 const MAX_TITLE_CHARS: usize = 42;
 /// Longest user text kept for history replay. A screen OCR or a problem statement fits; a big
 /// dropped file keeps only its start, so follow-up requests stay small.
@@ -196,6 +199,25 @@ impl ChatStore {
         }
     }
 
+    /// Stores partial streamed text, so a crash or a later failure keeps what already arrived.
+    /// Returns true when the stored text changed.
+    pub fn checkpoint_entry(&mut self, session_id: &str, request_id: &str, content: &str) -> bool {
+        let mut changed = false;
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+            && let Some(entry) = session.entries.iter_mut().find(|e| e.id == request_id)
+            && entry.content != content
+        {
+            entry.content = content.to_string();
+            entry.streaming = true;
+            session.updated_at = now_ms();
+            changed = true;
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
     pub fn history_messages_for(&self, session_id: &str) -> Vec<ChatMessage> {
         let Some(session) = self.sessions.iter().find(|s| s.id == session_id) else {
             return Vec::new();
@@ -222,10 +244,7 @@ impl ChatStore {
                 text: entry.content.clone(),
             });
         }
-        if msgs.len() > MAX_HISTORY_MESSAGES {
-            let excess = msgs.len() - MAX_HISTORY_MESSAGES;
-            msgs.drain(..excess);
-        }
+        trim_history(&mut msgs);
         msgs
     }
 
@@ -253,6 +272,28 @@ impl ChatStore {
             .max()
             .unwrap_or(0);
         max_num.max(self.sessions.len()) + 1
+    }
+}
+
+/// Drops the oldest complete turns until the replay history fits the message and
+/// character budgets. The newest turn always stays, and a request never starts with
+/// an assistant message.
+pub fn trim_history(messages: &mut Vec<ChatMessage>) {
+    let chars = |text: &str| text.chars().count();
+    while messages.len() > MAX_HISTORY_MESSAGES {
+        messages.remove(0);
+    }
+    let mut total: usize = messages.iter().map(|m| chars(&m.text)).sum();
+    while total > MAX_HISTORY_CHARS && messages.len() > 2 {
+        let first = messages.remove(0);
+        total = total.saturating_sub(chars(&first.text));
+        if messages.len() > 2 && messages[0].role != "user" {
+            let second = messages.remove(0);
+            total = total.saturating_sub(chars(&second.text));
+        }
+    }
+    while messages.first().is_some_and(|m| m.role != "user") {
+        messages.remove(0);
     }
 }
 
@@ -386,7 +427,7 @@ fn discard(path: &Path) -> std::io::Result<()> {
 
 // Serialized by AppState.chats. Same-directory replacement keeps a complete version
 // visible if writing, flushing or renaming the new version fails.
-pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     replace_with(path, |file| file.write_all(bytes))
 }
@@ -713,5 +754,73 @@ mod tests {
         assert!(!store.upsert_entry_init(&id, answered("late", "private", "", "a")));
         store.finalize_entry(&id, "late", None, None, None, Some("late".into()), None);
         assert!(store.sessions[0].entries.is_empty());
+    }
+
+    #[test]
+    fn history_budget_keeps_newest_complete_turns_within_limit() {
+        let mut store = ChatStore::default();
+        let id = store.active_session_id.clone();
+        let long_answer = "a".repeat(3_000);
+        for idx in 0..12 {
+            let prompt = format!("question {idx} {}", "q".repeat(2_000));
+            store.upsert_entry_init(
+                &id,
+                answered(&format!("r{idx}"), &prompt, &prompt, &long_answer),
+            );
+            store.finalize_entry(&id, &format!("r{idx}"), None, None, None, None, None);
+        }
+        let history = store.active_history_messages();
+        let total: usize = history.iter().map(|m| m.text.chars().count()).sum();
+        assert!(total <= MAX_HISTORY_CHARS, "history kept {total} chars");
+        assert!(history.len() <= MAX_HISTORY_MESSAGES);
+        assert_eq!(history[0].role, "user");
+        assert!(history[history.len() - 2].text.contains("question 11"));
+        assert!(!history.iter().any(|m| m.text.contains("question 0")));
+    }
+
+    #[test]
+    fn trim_history_keeps_the_newest_oversized_turn_and_starts_with_user() {
+        let mut messages = vec![
+            ChatMessage {
+                role: "assistant".into(),
+                text: "orphan".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                text: "q".repeat(MAX_HISTORY_CHARS + 10),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                text: "a".repeat(MAX_HISTORY_CHARS + 10),
+            },
+        ];
+        trim_history(&mut messages);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+    }
+
+    #[test]
+    fn checkpoint_keeps_partial_text_across_an_interrupted_save() {
+        let mut store = ChatStore::default();
+        let id = store.active_session_id.clone();
+        store.upsert_entry_init(&id, answered("r", "question", "question", ""));
+        assert!(store.checkpoint_entry(&id, "r", "partial answer"));
+        assert!(!store.checkpoint_entry(&id, "r", "partial answer"));
+        let entry = &store.sessions[0].entries[0];
+        assert_eq!(entry.content, "partial answer");
+        assert!(entry.streaming);
+
+        let raw = serde_json::to_vec(&store).unwrap();
+        let mut restored: ChatStore = serde_json::from_slice(&raw).unwrap();
+        for session in &mut restored.sessions {
+            for entry in &mut session.entries {
+                if entry.streaming {
+                    entry.streaming = false;
+                    entry.error = Some("Interrupted before completion".into());
+                }
+            }
+        }
+        assert_eq!(restored.sessions[0].entries[0].content, "partial answer");
     }
 }

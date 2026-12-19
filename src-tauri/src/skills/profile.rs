@@ -1,3 +1,4 @@
+use crate::config::chats::replace_file;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -81,7 +82,7 @@ pub fn load_profile(app: &AppHandle) -> CandidateProfile {
 pub fn save_profile(app: &AppHandle, profile: &CandidateProfile) -> Result<(), String> {
     let path = profile_path(app)?;
     let raw = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    fs::write(path, raw).map_err(|e| format!("failed saving profile: {e}"))
+    replace_file(&path, raw.as_bytes()).map_err(|e| format!("failed saving profile: {e}"))
 }
 
 #[cfg(test)]

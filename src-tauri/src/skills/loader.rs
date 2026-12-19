@@ -1,3 +1,4 @@
+use crate::config::chats::replace_file;
 use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
@@ -110,7 +111,8 @@ pub fn save_custom_skill(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
     let path = dir.join(format!("{safe_id}.md"));
-    fs::write(&path, markdown).map_err(|e| format!("failed writing custom skill: {e}"))?;
+    replace_file(&path, markdown.as_bytes())
+        .map_err(|e| format!("failed writing custom skill: {e}"))?;
     Ok(path)
 }
 
