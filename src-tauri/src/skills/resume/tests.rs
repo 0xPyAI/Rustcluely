@@ -39,7 +39,7 @@ fn pdf_reads_text_and_rejects_pages_with_only_graphics() {
         b"BT /F1 12 Tf 20 750 Td (Systems Engineer) Tj ET",
     ]);
     assert_eq!(
-        extract("pdf", text).unwrap(),
+        extract_base64("pdf", &STANDARD.encode(text)).unwrap(),
         "Sample Candidate\n\nSystems Engineer"
     );
     assert_eq!(extract("pdf", pdf(&[b"0 0 100 100 re f"])), Err(NO_TEXT));
@@ -76,7 +76,10 @@ fn docx_reads_unicode_text_and_paragraphs_without_xml_markup() {
         )
         .unwrap();
     let data = archive.finish().unwrap().into_inner();
-    assert_eq!(extract("docx", data).unwrap(), "Résumé\nRust & Go");
+    assert_eq!(
+        extract_base64("docx", &STANDARD.encode(data)).unwrap(),
+        "Résumé\nRust & Go"
+    );
 }
 
 #[test]
@@ -95,7 +98,7 @@ fn doc_reads_legacy_word_text() {
         .write_all(&document)
         .unwrap();
     assert_eq!(
-        extract("doc", file.into_inner().into_inner()).unwrap(),
+        extract_base64("doc", &STANDARD.encode(file.into_inner().into_inner())).unwrap(),
         "Sample Candidate\nSystems Engineer"
     );
 }
@@ -109,6 +112,25 @@ fn text_import_preserves_newlines_and_markdown() {
             "Résumé\n- Rust\n- Go"
         );
     }
+}
+
+#[test]
+fn json_transport_preserves_text_and_rejects_malformed_or_oversized_messages() {
+    let text = "Résumé – 工程師";
+    assert_eq!(
+        extract_base64("txt", &STANDARD.encode(text)),
+        Ok(text.into())
+    );
+    assert!(extract_base64("pdf", "incomplete!").is_err());
+    assert!(extract_base64("docx", "").is_err());
+    assert_eq!(
+        extract_base64("pdf", &"A".repeat(MAX_ENCODED_BYTES + 1)),
+        Err(TOO_LARGE)
+    );
+    // An extra byte may fit in the same encoded length by using less padding.
+    let encoded = STANDARD.encode(vec![b'x'; MAX_BYTES + 1]);
+    assert_eq!(encoded.len(), MAX_ENCODED_BYTES);
+    assert_eq!(extract_base64("pdf", &encoded), Err(TOO_LARGE));
 }
 
 #[test]

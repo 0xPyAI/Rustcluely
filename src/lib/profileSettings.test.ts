@@ -144,12 +144,14 @@ describe('Resume file import', () => {
     expect(ui.resume()).toBeNull();
 
     invoke.mockResolvedValueOnce('Sample Candidate\nSystems Engineer');
-    const file = new File(['synthetic PDF'], 'sample.PDF');
+    const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00, 0x80, 0xff]);
+    const file = new File([bytes], 'sample.PDF', { type: 'application/pdf' });
     drop(file);
     await vi.waitFor(() => expect(ui.resume().value).toBe('Sample Candidate\nSystems Engineer'));
-    expect(invoke).toHaveBeenCalledWith('import_resume', await file.arrayBuffer(), {
-      headers: { 'x-resume-format': 'pdf' },
-    });
+    // The Windows postMessage fallback serializes the request through JSON.
+    const [command, payload] = JSON.parse(JSON.stringify(invoke.mock.calls[0]));
+    expect(command).toBe('import_resume');
+    expect(payload).toEqual({ format: 'pdf', content: btoa(String.fromCharCode(...bytes)) });
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(ui.target.textContent).toContain('sample.PDF');
     expect(ui.onSaveProfile).not.toHaveBeenCalled();
@@ -180,11 +182,23 @@ describe('Resume file import', () => {
     invoke.mockResolvedValueOnce('Extracted text');
     picker.dispatchEvent(new Event('change', { bubbles: true }));
     await vi.waitFor(() => expect(ui.resume().value).toBe('Extracted text'));
-    expect(invoke).toHaveBeenCalledWith('import_resume', await file.arrayBuffer(), {
-      headers: { 'x-resume-format': format },
-    });
+    expect(invoke).toHaveBeenCalledWith('import_resume', { format, content: btoa('test') });
     ui.click('Undo import');
     expect(ui.resume().value).toBe('Uncommitted highlights');
+    expect(ui.onSaveProfile).not.toHaveBeenCalled();
+  });
+
+  it('keeps the draft if Windows cannot read the dropped file', async () => {
+    const ui = mountSkillsProfileTab(initial);
+    const reader = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(function (this: FileReader) {
+      this.dispatchEvent(new ProgressEvent('error'));
+    });
+    onTestFinished(() => { reader.mockRestore(); });
+    drop(new File(['test'], 'resume.docx'));
+    await vi.waitFor(() => expect(ui.target.textContent).toContain('Save a local copy'));
+    expect(ui.resume().value).toBe(initial.resumeSummary);
+    expect(ui.resume().disabled).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
     expect(ui.onSaveProfile).not.toHaveBeenCalled();
   });
 

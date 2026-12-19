@@ -1,9 +1,12 @@
 //! Local, text-only import for the editable candidate profile.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use pdf_extract::{Document, PlainTextOutput, output_doc_page};
 use std::io::Write;
 use undoc::{doc::DocParser, docx::DocxParser};
 
-pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ENCODED_BYTES: usize = MAX_BYTES.div_ceil(3) * 4;
+const TOO_LARGE: &str = "Choose a resume file up to 10 MB.";
 const MAX_CHARS: usize = 50_000;
 const MAX_PAGES: usize = 50;
 const BAD_PDF: &str = "Could not read this PDF. Try an unlocked PDF or paste the text.";
@@ -51,9 +54,20 @@ fn pdf_text(data: &[u8]) -> Result<String, &'static str> {
     Ok(text)
 }
 
-pub fn extract(format: &str, data: Vec<u8>) -> Result<String, &'static str> {
+pub fn extract_base64(format: &str, content: &str) -> Result<String, &'static str> {
+    // Check before allocating, then enforce the exact byte limit after decoding padding.
+    if content.len() > MAX_ENCODED_BYTES {
+        return Err(TOO_LARGE);
+    }
+    let data = STANDARD
+        .decode(content)
+        .map_err(|_| "Could not read the complete resume. Choose the file again.")?;
+    extract(format, data)
+}
+
+fn extract(format: &str, data: Vec<u8>) -> Result<String, &'static str> {
     if data.len() > MAX_BYTES {
-        return Err("Choose a resume file up to 10 MB.");
+        return Err(TOO_LARGE);
     }
     if data.is_empty() {
         return Err("This file is empty. Choose a different resume.");

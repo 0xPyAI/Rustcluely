@@ -137,31 +137,17 @@ pub async fn list_provider_models(
     .await
 }
 
-/// Accept only bytes the user picked or dropped, never a path supplied by the webview.
+/// Import only the supplied document contents, never a filesystem path.
 #[tauri::command]
 pub async fn import_resume(
     window: WebviewWindow,
-    request: tauri::ipc::Request<'_>,
+    format: String,
+    content: String,
 ) -> Result<String, &'static str> {
-    use skills::resume;
-
     if window.label() != "settings" {
         return Err("Open Skills & Profile to import a resume.");
     }
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Choose a resume file to import.");
-    };
-    if bytes.len() > resume::MAX_BYTES {
-        return Err("Choose a resume file up to 10 MB.");
-    }
-    let format = request
-        .headers()
-        .get("x-resume-format")
-        .and_then(|value| value.to_str().ok())
-        .ok_or("Missing resume format.")?
-        .to_owned();
-    let bytes = bytes.clone();
-    tokio::task::spawn_blocking(move || resume::extract(&format, bytes))
+    tokio::task::spawn_blocking(move || skills::resume::extract_base64(&format, &content))
         .await
         .map_err(|_| "Could not read this file. Try another copy or paste the text.")?
 }
