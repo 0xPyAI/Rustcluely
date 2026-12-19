@@ -101,9 +101,31 @@ fn per_window_stealth_config(label: &str, config: &StealthConfig) -> StealthConf
 #[derive(Default)]
 pub struct WindowCoordinator {
     state: Mutex<CoordinatorState>,
+    stealth_status: Mutex<Option<StealthStatus>>,
 }
 
 impl WindowCoordinator {
+    fn remember_stealth_status(&self, status: &StealthStatus) {
+        if let Ok(mut guard) = self.stealth_status.lock() {
+            *guard = Some(status.clone());
+        }
+    }
+
+    /// Returns the last OS-verified stealth status. Before the first apply,
+    /// falls back to the configured capability details.
+    pub fn current_stealth_status(&self, config: &StealthConfig) -> StealthStatus {
+        if let Ok(guard) = self.stealth_status.lock()
+            && let Some(status) = guard.as_ref()
+        {
+            return status.clone();
+        }
+        let mut status = platform::current_stealth_status();
+        status.non_activating = config.non_activating;
+        status.capture_excluded = config.exclude_from_capture;
+        status.layered_stripped = config.opaque_mode || !config.click_through;
+        status
+    }
+
     pub fn snapshot(&self) -> HudVisibilitySnapshot {
         self.state.lock().map_or_else(
             |_| HudVisibilitySnapshot {
@@ -180,7 +202,9 @@ impl WindowCoordinator {
             show_focused_window(&onboarding, &settings.stealth)?;
         }
 
-        Ok(pill_status.unwrap_or_else(platform::current_stealth_status))
+        let latest = pill_status.unwrap_or_else(platform::current_stealth_status);
+        self.remember_stealth_status(&latest);
+        Ok(latest)
     }
 
     /// Re-asserts startup onboarding/pill surfaces once the OS event loop and WebViews have booted.
@@ -215,6 +239,7 @@ impl WindowCoordinator {
             }
         }
         let latest = pill_status.unwrap_or_else(platform::current_stealth_status);
+        self.remember_stealth_status(&latest);
         let _ = app.emit("hud:stealth-changed", &latest);
         Ok(latest)
     }
@@ -904,5 +929,21 @@ mod tests {
 
         next.click_through = true;
         assert!(stealth_hw_changed(&StealthConfig::default(), &next));
+    }
+
+    #[test]
+    fn coordinator_remembers_verified_stealth_status() {
+        let coordinator = WindowCoordinator::default();
+        let status = StealthStatus {
+            capture_excluded: false,
+            non_activating: true,
+            layered_stripped: true,
+            summary: "compatibility test".to_string(),
+        };
+        coordinator.remember_stealth_status(&status);
+        assert_eq!(
+            coordinator.current_stealth_status(&StealthConfig::default()),
+            status
+        );
     }
 }

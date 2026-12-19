@@ -31,6 +31,12 @@ These are the defaults. Open **Preferences → Stealth & Keys → Global Shortcu
 
 **Pause all** stops listening, Auto-Watch, typing, pending image reviews, answers, retries and downloads. It leaves your saved chats in place. Select **Resume** to allow new actions. Start listening or Auto-Watch again when ready. Use **Stop** on an answer to cancel only that request. Deleting a chat cancels its pending work, including file preparation.
 
+## Screen capture protection
+
+Windows hides Rustcluely overlay windows from supported screen captures through display affinity. Rustcluely verifies the result, falls back to the monitor-only capture mode on older drivers, and rechecks the filter every second and after display, desktop or driver changes. Overlay windows stay out of the taskbar, Alt+Tab and Peek previews, and the toolbar does not take keyboard focus.
+
+The filter is on by default. Change it in **Preferences → Stealth & Keys**. Some capture tools, remote desktop sessions and virtual machines can still show or detect the overlay. Preview the result before sharing sensitive content.
+
 ## Offline captions
 
 Nemotron uses a CPU-based INT8 model that processes new audio in 560 ms chunks. The chunk length is part of the model configuration. How soon you see text also depends on speech detection, caption timing and CPU load. Whisper transcribes the growing sentence again at each caption update. Turning off live captions lets Whisper transcribe just once per sentence.

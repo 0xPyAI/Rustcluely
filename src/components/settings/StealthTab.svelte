@@ -42,7 +42,7 @@
               </div>
               {#if openInfoKey === 'hideShare'}
                 <p class="text-[10px] text-emerald-200/90 bg-emerald-500/10 rounded-lg px-2.5 py-1.5">
-                  Some capture tools can still show the overlay. Check a preview before sharing sensitive content.
+                  Windows hides Rustcluely from supported captures, Alt+Tab and Peek previews. Rustcluely verifies the filter and rechecks it after display, sleep and driver changes. Some capture tools can still show the overlay. Check a preview before sharing sensitive content.
                 </p>
               {/if}
             </div>

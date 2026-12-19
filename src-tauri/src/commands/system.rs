@@ -185,11 +185,7 @@ pub fn update_settings(
             .coordinator
             .apply_stealth_to_all(&app, &next.stealth)?
     } else {
-        let mut status = platform::current_stealth_status();
-        status.non_activating = next.stealth.non_activating;
-        status.capture_excluded = next.stealth.exclude_from_capture;
-        status.layered_stripped = !next.stealth.click_through;
-        status
+        state.coordinator.current_stealth_status(&next.stealth)
     };
     let _ = app.emit("hud:settings-updated", &next);
     Ok(stealth)

@@ -1,41 +1,202 @@
 use crate::platform::traits::{StealthConfig, StealthOverlay, StealthStatus};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use tauri::WebviewWindow;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
-    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, SM_SWAPBUTTON, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+    IsWindow, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, SM_SWAPBUTTON, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
+    WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const SUBCLASS_ID: usize = 0x0C10_E11A;
 const DRAG_POLL_INTERVAL_MS: u64 = 12;
 const MAX_DRAG_TICKS: u32 = 5_000;
+const AFFINITY_REASSERT_INTERVAL_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AffinityMode {
+    Off,
+    Exclude,
+    Monitor,
+}
+
+impl AffinityMode {
+    fn from_raw(value: u32) -> Self {
+        match value {
+            value if value == WDA_EXCLUDEFROMCAPTURE.0 => Self::Exclude,
+            value if value == WDA_MONITOR.0 => Self::Monitor,
+            _ => Self::Off,
+        }
+    }
+
+    fn is_protected(self) -> bool {
+        matches!(self, Self::Exclude | Self::Monitor)
+    }
+
+    fn api_value(self) -> WINDOW_DISPLAY_AFFINITY {
+        match self {
+            Self::Off => WDA_NONE,
+            Self::Exclude => WDA_EXCLUDEFROMCAPTURE,
+            Self::Monitor => WDA_MONITOR,
+        }
+    }
+}
+
+fn capture_affinity_plan(protect: bool) -> &'static [AffinityMode] {
+    if protect {
+        &[AffinityMode::Exclude, AffinityMode::Monitor]
+    } else {
+        &[AffinityMode::Off]
+    }
+}
 
 static NON_ACTIVATING_LOCK: AtomicBool = AtomicBool::new(true);
 static CURSOR_LOCK: AtomicBool = AtomicBool::new(true);
 static FOCUS_UNLOCKED: AtomicBool = AtomicBool::new(false);
-/// True while at least one overlay must stay out of captures. Drives the
-/// re-assert path after DWM restarts, display changes and driver resets.
-static AFFINITY_LOCK: AtomicBool = AtomicBool::new(false);
+static AFFINITY_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+/// Desired capture protection per top-level HWND. False is kept as an explicit
+/// target so turning the filter off also cancels any pending re-assertion.
+static AFFINITY_TARGETS: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
 
 fn subclass_registry() -> &'static Mutex<HashSet<usize>> {
     SUBCLASSED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn affinity_targets() -> &'static Mutex<HashMap<usize, bool>> {
+    AFFINITY_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn current_display_affinity(hwnd: HWND) -> AffinityMode {
+    let mut raw = WDA_NONE.0;
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut raw) }.is_ok() {
+        AffinityMode::from_raw(raw)
+    } else {
+        AffinityMode::Off
+    }
+}
+
+/// Applies and verifies capture protection. Older drivers fall back to the
+/// monitor-only affinity mode, which still hides the overlay from captures.
+fn ensure_hwnd_affinity(hwnd: HWND, protect: bool) -> AffinityMode {
+    let current = current_display_affinity(hwnd);
+    if !protect {
+        if current != AffinityMode::Off {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            }
+        }
+        return current_display_affinity(hwnd);
+    }
+    if current.is_protected() {
+        return current;
+    }
+    for mode in capture_affinity_plan(true) {
+        if unsafe { SetWindowDisplayAffinity(hwnd, mode.api_value()) }.is_err() {
+            continue;
+        }
+        let actual = current_display_affinity(hwnd);
+        if actual.is_protected() {
+            return actual;
+        }
+    }
+    current_display_affinity(hwnd)
+}
+
+fn register_affinity_target(hwnd: HWND, protect: bool) {
+    if let Ok(mut targets) = affinity_targets().lock() {
+        targets.insert(hwnd.0 as usize, protect);
+    }
+    ensure_affinity_watchdog();
+}
+
+fn eject_affinity_target(hwnd: HWND) {
+    if let Ok(mut targets) = affinity_targets().lock() {
+        targets.remove(&(hwnd.0 as usize));
+    }
+}
+
+fn reassert_affinity_for(hwnd: HWND) -> Option<AffinityMode> {
+    let protect = affinity_targets()
+        .lock()
+        .ok()
+        .and_then(|targets| targets.get(&(hwnd.0 as usize)).copied())?;
+    Some(ensure_hwnd_affinity(hwnd, protect))
+}
+
+fn reassert_all_window_affinities() {
+    let targets: Vec<(usize, bool)> = match affinity_targets().lock() {
+        Ok(targets) => targets
+            .iter()
+            .map(|(&raw, &protect)| (raw, protect))
+            .collect(),
+        Err(_) => return,
+    };
+    let mut stale = Vec::new();
+    for (raw, protect) in targets {
+        let hwnd = HWND(raw as *mut c_void);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            stale.push(raw);
+            continue;
+        }
+        let _ = ensure_hwnd_affinity(hwnd, protect);
+    }
+    if !stale.is_empty()
+        && let Ok(mut targets) = affinity_targets().lock()
+    {
+        for raw in stale {
+            targets.remove(&raw);
+        }
+    }
+}
+
+fn ensure_affinity_watchdog() {
+    if AFFINITY_WATCHDOG_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("rustcluely-stealth".to_string())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(AFFINITY_REASSERT_INTERVAL_MS));
+                reassert_all_window_affinities();
+            }
+        });
+    if spawned.is_err() {
+        AFFINITY_WATCHDOG_STARTED.store(false, Ordering::Release);
+    }
+}
+
+fn hide_from_peek_and_thumbnails(hwnd: HWND) {
+    let enabled: u32 = 1;
+    let ptr = (&enabled as *const u32).cast::<c_void>();
+    let size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_DISALLOW_PEEK, ptr, size);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, ptr, size);
+    }
 }
 
 pub fn set_runtime_focus_unlock(unlocked: bool) {
@@ -292,16 +453,13 @@ unsafe extern "system" fn overlay_subclass_proc(
                 }
             }
         }
-        WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            // A DWM restart, a monitor change or a driver reset can drop display
-            // affinity while the overlay stays visible. Re-apply it immediately.
-            if AFFINITY_LOCK.load(Ordering::Acquire) {
-                unsafe {
-                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                }
-            }
+        WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_SHOWWINDOW => {
+            // A DWM restart, monitor change, driver reset or external show can
+            // drop display affinity while the overlay stays visible.
+            let _ = reassert_affinity_for(hwnd);
         }
         WM_NCDESTROY => {
+            eject_affinity_target(hwnd);
             if let Ok(mut set) = subclass_registry().lock() {
                 set.remove(&(hwnd.0 as usize));
             }
@@ -339,6 +497,9 @@ fn ensure_subclass_installed(hwnd: HWND) {
 pub fn show_window_no_activate(window: &WebviewWindow, topmost: bool) -> Result<(), String> {
     run_on_owning_thread(window, move |win| {
         let hwnd = to_win32_hwnd(win)?;
+        ensure_subclass_installed(hwnd);
+        let _ = reassert_affinity_for(hwnd);
+        hide_from_peek_and_thumbnails(hwnd);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let z_insert = if topmost { Some(HWND_TOPMOST) } else { None };
@@ -373,14 +534,12 @@ pub fn show_window_focused_synced(
     run_on_owning_thread(window, move |win| {
         let _ = win.set_focusable(true);
         let hwnd = to_win32_hwnd(win)?;
+        ensure_subclass_installed(hwnd);
+        // Apply display affinity, peek exclusion and style bits *before* showing so no initial frame leaks.
+        let _ = ensure_hwnd_affinity(hwnd, cfg.exclude_from_capture);
+        register_affinity_target(hwnd, cfg.exclude_from_capture);
+        hide_from_peek_and_thumbnails(hwnd);
         unsafe {
-            // Apply display affinity & clear WS_EX_NOACTIVATE *before* showing so no initial frame leaks.
-            let affinity = if cfg.exclude_from_capture {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            };
-            let _ = SetWindowDisplayAffinity(hwnd, affinity);
             let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let mut local_cfg = cfg.clone();
             local_cfg.click_through = false;
@@ -453,6 +612,7 @@ pub fn set_window_rect_no_activate(
 ) -> Result<(), String> {
     run_on_owning_thread(window, move |win| {
         let hwnd = to_win32_hwnd(win)?;
+        let _ = reassert_affinity_for(hwnd);
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -486,15 +646,10 @@ impl WindowsStealth {
 
             NON_ACTIVATING_LOCK.store(cfg.non_activating, Ordering::Release);
             CURSOR_LOCK.store(cfg.lock_cursor, Ordering::Release);
-            AFFINITY_LOCK.store(cfg.exclude_from_capture, Ordering::Release);
             ensure_subclass_installed(hwnd);
-
-            let affinity = if cfg.exclude_from_capture {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            };
-            let affinity_ok = unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() };
+            register_affinity_target(hwnd, cfg.exclude_from_capture);
+            let affinity_mode = ensure_hwnd_affinity(hwnd, cfg.exclude_from_capture);
+            hide_from_peek_and_thumbnails(hwnd);
 
             let current_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
             let next_ex = compute_ex_style_bits(current_ex, &cfg, allow_focus);
@@ -516,11 +671,18 @@ impl WindowsStealth {
                 }
             }
 
-            let summary = if affinity_ok && cfg.exclude_from_capture {
-                if cfg.opaque_mode {
-                    "Hidden from screen share · Solid view".to_string()
+            let capture_excluded = cfg.exclude_from_capture && affinity_mode.is_protected();
+            let compatibility = affinity_mode == AffinityMode::Monitor;
+            let summary = if capture_excluded {
+                let mode = if compatibility {
+                    "compatibility mode"
                 } else {
-                    "Hidden from screen share · Glass view".to_string()
+                    "capture filter"
+                };
+                if cfg.opaque_mode {
+                    format!("Hidden from screen share ({mode}) · Solid view")
+                } else {
+                    format!("Hidden from screen share ({mode}) · Glass view")
                 }
             } else if !cfg.exclude_from_capture {
                 "Visible in screen share (hiding disabled)".to_string()
@@ -529,7 +691,7 @@ impl WindowsStealth {
             };
 
             Ok(StealthStatus {
-                capture_excluded: affinity_ok && cfg.exclude_from_capture,
+                capture_excluded,
                 non_activating: cfg.non_activating && !allow_focus,
                 layered_stripped: !cfg.click_through,
                 summary,
@@ -604,5 +766,34 @@ mod tests {
     fn primary_mouse_vkey_respects_swap_setting() {
         assert_eq!(primary_mouse_vkey(false), VK_LBUTTON.0 as i32);
         assert_eq!(primary_mouse_vkey(true), VK_RBUTTON.0 as i32);
+    }
+
+    #[test]
+    fn capture_protection_prefers_exclude_then_monitor_and_clears_when_disabled() {
+        assert_eq!(
+            capture_affinity_plan(true),
+            &[AffinityMode::Exclude, AffinityMode::Monitor][..]
+        );
+        assert_eq!(capture_affinity_plan(false), &[AffinityMode::Off][..]);
+        assert_eq!(
+            AffinityMode::Exclude.api_value().0,
+            WDA_EXCLUDEFROMCAPTURE.0
+        );
+        assert_eq!(AffinityMode::Monitor.api_value().0, WDA_MONITOR.0);
+        assert_eq!(AffinityMode::Off.api_value().0, WDA_NONE.0);
+    }
+
+    #[test]
+    fn affinity_modes_parse_known_values_and_treat_other_values_as_off() {
+        assert_eq!(
+            AffinityMode::from_raw(WDA_EXCLUDEFROMCAPTURE.0),
+            AffinityMode::Exclude
+        );
+        assert_eq!(AffinityMode::from_raw(WDA_MONITOR.0), AffinityMode::Monitor);
+        assert_eq!(AffinityMode::from_raw(WDA_NONE.0), AffinityMode::Off);
+        assert_eq!(AffinityMode::from_raw(99), AffinityMode::Off);
+        assert!(AffinityMode::Exclude.is_protected());
+        assert!(AffinityMode::Monitor.is_protected());
+        assert!(!AffinityMode::Off.is_protected());
     }
 }

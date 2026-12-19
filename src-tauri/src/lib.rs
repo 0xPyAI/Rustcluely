@@ -195,10 +195,7 @@ fn key_presence_map() -> HashMap<String, bool> {
 
 fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    let mut stealth = platform::current_stealth_status();
-    stealth.non_activating = settings.stealth.non_activating;
-    stealth.capture_excluded = settings.stealth.exclude_from_capture;
-    stealth.layered_stripped = settings.stealth.opaque_mode || !settings.stealth.click_through;
+    let stealth = state.coordinator.current_stealth_status(&settings.stealth);
     let (chats, active_chat_id, chat_revision) = state
         .chats
         .lock()
