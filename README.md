@@ -59,7 +59,10 @@ Appending bytes also makes an optional Authenticode signature invalid on the sha
 
 Run the release check after a build. It launches the app, verifies the shadow copy metadata, product-string scan and built frontend bundle, window classes, WebView2 arguments, an empty `PrintWindow` capture of the visible overlay, UI Automation names and controls, neutral launcher metadata and DLLs, second launch, neutral paths, log text, Credential Manager names and CaptureGuard score, then exits through the file hook and confirms that the host stops and removes the active run folder. It also starts the neutral launcher copy, confirms a shadow host starts, and confirms the run folder is removed on exit.
 
+Run the release check with the verification hook feature. The shipped package is built without that feature and has no file-triggered exit path.
+
 ```powershell
+node scripts/desktop.mjs build --features stealth-test-hook
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1
 ```
 

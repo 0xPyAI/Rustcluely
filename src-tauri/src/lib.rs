@@ -187,10 +187,7 @@ fn key_presence_map() -> HashMap<String, bool> {
         "azure_speech",
         "azure_region",
     ] {
-        map.insert(
-            provider.to_string(),
-            secrets::load_api_key(provider).is_some(),
-        );
+        map.insert(provider.to_string(), secrets::has_api_key(provider));
     }
     map
 }
@@ -479,7 +476,9 @@ pub fn run() {
             });
             // Verification hook: when HOST_EXIT_WHEN_FILE names a path, exit
             // through the normal event loop once that file exists. This lets
-            // scripts test graceful exit without opening a debug port.
+            // scripts test graceful exit without opening a debug port. Built
+            // only with the stealth-test-hook feature, never in release packages.
+            #[cfg(feature = "stealth-test-hook")]
             if let Ok(trigger_path) = std::env::var("HOST_EXIT_WHEN_FILE") {
                 let exit_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

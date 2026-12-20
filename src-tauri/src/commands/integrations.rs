@@ -8,13 +8,18 @@ pub async fn test_ai_route(
     route: config::settings::ProviderRoute,
     api_key: Option<String>,
 ) -> Result<ai::route_test::RouteTestReport, String> {
-    let key = api_key
+    let mut key = api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| secrets::load_api_key(ai::router::provider_name(route.provider)));
     let (job, client) = state.provider_client(route.provider, route.base_url.as_deref())?;
-    job.run(ai::route_test::test_route(client, &route, key.as_deref()))
-        .await
+    let result = job
+        .run(ai::route_test::test_route(client, &route, key.as_deref()))
+        .await;
+    if let Some(value) = key.as_mut() {
+        secrets::zeroize_string(value);
+    }
+    result
 }
 
 #[tauri::command]
@@ -34,21 +39,24 @@ pub async fn verify_provider_key(
         LlmProviderId::Ollama => "ollama",
         LlmProviderId::Custom => "custom",
     };
-    let effective_key = api_key
+    let mut effective_key = api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| secrets::load_api_key(provider_str))
         .unwrap_or_default();
 
     let (job, client) = state.provider_client(provider, base_url.as_deref())?;
-    job.run(verify_provider_api_key(
-        client,
-        provider,
-        base_url.as_deref(),
-        &effective_key,
-        &advanced.unwrap_or_default(),
-    ))
-    .await
+    let result = job
+        .run(verify_provider_api_key(
+            client,
+            provider,
+            base_url.as_deref(),
+            &effective_key,
+            &advanced.unwrap_or_default(),
+        ))
+        .await;
+    secrets::zeroize_string(&mut effective_key);
+    result
 }
 
 #[tauri::command]
@@ -122,19 +130,24 @@ pub async fn list_provider_models(
     base_url: Option<String>,
     advanced: Option<config::settings::CustomAdvanced>,
 ) -> Result<Vec<String>, String> {
-    let key = api_key
+    let mut key = api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| secrets::load_api_key(ai::router::provider_name(provider)));
     let (job, client) = state.provider_client(provider, base_url.as_deref())?;
-    job.run(ai::model_list::list_provider_models(
-        client,
-        provider,
-        base_url.as_deref(),
-        key.as_deref(),
-        &advanced.unwrap_or_default(),
-    ))
-    .await
+    let result = job
+        .run(ai::model_list::list_provider_models(
+            client,
+            provider,
+            base_url.as_deref(),
+            key.as_deref(),
+            &advanced.unwrap_or_default(),
+        ))
+        .await;
+    if let Some(value) = key.as_mut() {
+        secrets::zeroize_string(value);
+    }
+    result
 }
 
 /// Import only the supplied document contents, never a filesystem path.

@@ -91,7 +91,7 @@ async fn dispatch_answer_prompt(
 ) -> Result<(), String> {
     let mut settings = state.effective()?;
     settings.routes = ai::router::select_candidate_routes_with(&settings.routes, |p| {
-        secrets::load_api_key(ai::router::provider_name(p)).is_some()
+        secrets::has_api_key(ai::router::provider_name(p))
     });
     let (history_for_session, fields) = {
         let mut chats = state.chats.lock().map_err(|_| "Chat unavailable.")?;

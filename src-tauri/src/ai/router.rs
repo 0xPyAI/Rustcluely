@@ -1,6 +1,6 @@
 use crate::ai::providers::{InferenceRequest, custom_base_url, stream_provider_response};
 use crate::ai::sanitizer::StreamSanitizer;
-use crate::config::secrets::{load_api_key, redact_sensitive_tokens};
+use crate::config::secrets::{has_api_key, load_api_key, redact_sensitive_tokens};
 use crate::config::settings::{LlmProviderId, ProviderRoute};
 use serde::Serialize;
 use std::time::Instant;
@@ -104,7 +104,7 @@ pub fn local_endpoint(provider: LlmProviderId, base_url: Option<&str>) -> bool {
 /// Review uses the same filtered candidates as failover, without exposing URL
 /// credentials, query strings or any provider secrets.
 pub fn destinations(routes: &[ProviderRoute]) -> Vec<String> {
-    select_candidate_routes_with(routes, |p| load_api_key(provider_name(p)).is_some())
+    select_candidate_routes_with(routes, |p| has_api_key(provider_name(p)))
         .into_iter()
         .map(|route| {
             let url = crate::ai::providers::endpoint_for_provider(
@@ -161,7 +161,7 @@ where
 
 /// Readiness uses the same enabled routes as request dispatch.
 pub fn ai_routes_readiness_error(routes: &[ProviderRoute]) -> Option<String> {
-    ai_routes_readiness_error_with(routes, |p| load_api_key(provider_name(p)).is_some())
+    ai_routes_readiness_error_with(routes, |p| has_api_key(provider_name(p)))
 }
 
 /// Runs streaming inference across enabled routes in priority order with pre-token failover.
@@ -176,8 +176,7 @@ pub async fn run_with_failover<F>(
 where
     F: FnMut(StreamDelta),
 {
-    let candidates =
-        select_candidate_routes_with(routes, |p| load_api_key(provider_name(p)).is_some());
+    let candidates = select_candidate_routes_with(routes, |p| has_api_key(provider_name(p)));
     if candidates.is_empty() {
         return Err("No AI providers configured".to_string());
     }
@@ -187,7 +186,7 @@ where
     for route in candidates {
         job.check()?;
         let p_name = provider_name(route.provider);
-        let key = if route.provider == LlmProviderId::Ollama {
+        let mut key = if route.provider == LlmProviderId::Ollama {
             None
         } else {
             load_api_key(p_name)
@@ -244,6 +243,9 @@ where
             },
         )
         .await;
+        if let Some(value) = key.as_mut() {
+            crate::config::secrets::zeroize_string(value);
+        }
 
         match result {
             Ok(()) => {

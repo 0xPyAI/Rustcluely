@@ -25,7 +25,7 @@ jobs:
         run: |
           npm run check
           npm test
-      - name: Build release executable
-        run: node scripts/desktop.mjs build
+      - name: Build verification executable
+        run: node scripts/desktop.mjs build --features stealth-test-hook
       - name: Verify stealth behavior
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1

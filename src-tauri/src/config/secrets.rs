@@ -65,6 +65,28 @@ fn zeroize_bytes(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Overwrites a String's bytes with volatile zeros and clears it.
+pub fn zeroize_string(value: &mut String) {
+    // SAFETY: every byte is overwritten with NUL, which keeps the buffer valid
+    // UTF-8 while the borrow is active, then the string is cleared.
+    unsafe {
+        for byte in value.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    value.clear();
+}
+
+/// Returns whether a provider key is stored without leaving a long-lived copy.
+pub fn has_api_key(provider: &str) -> bool {
+    let mut key = load_api_key(provider);
+    let present = key.is_some();
+    if let Some(value) = key.as_mut() {
+        zeroize_string(value);
+    }
+    present
+}
+
 /// Persists a provider API key inside Windows Credential Manager (`CRED_TYPE_GENERIC`).
 pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
     let trimmed = secret.trim();
@@ -524,6 +546,9 @@ mod tests {
         zeroize_bytes(&mut buffer);
         assert!(buffer.iter().all(|byte| *byte == 0));
         assert_eq!(buffer.len(), 16);
+        let mut text = "sk-secret".to_string();
+        zeroize_string(&mut text);
+        assert!(text.is_empty());
     }
 
     #[test]
@@ -547,7 +572,7 @@ mod tests {
         );
         assert!(load_api_key(&name).is_none());
         store_api_key(&name, "local-test-sentinel").unwrap();
-        let present = load_api_key(&name).is_some();
+        let present = has_api_key(&name);
         delete_api_key(&name).unwrap();
         delete_api_key(&name).unwrap();
         assert!(present);

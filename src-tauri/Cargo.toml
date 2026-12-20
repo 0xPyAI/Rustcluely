@@ -20,6 +20,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 gpu-cuda = ["whisper-rs/cuda"]
 gpu-vulkan = ["whisper-rs/vulkan"]
+# Verification-only file trigger that exits through the normal event loop.
+# Release packages are built without this feature.
+stealth-test-hook = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

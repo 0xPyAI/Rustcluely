@@ -280,20 +280,17 @@ impl PipelineRuntime {
                     self.nemotron.check_ready(&settings.whisper_language)?;
                 }
             }
-            SttEngineMode::GroqWhisper if secrets::load_api_key("groq").is_none() => {
+            SttEngineMode::GroqWhisper if !secrets::has_api_key("groq") => {
                 return Err("Groq Whisper needs a Groq API key in Settings -> AI Models (or switch to Offline Voice).".to_string());
             }
-            SttEngineMode::Deepgram if secrets::load_api_key("deepgram").is_none() => {
+            SttEngineMode::Deepgram if !secrets::has_api_key("deepgram") => {
                 return Err(
                     "Deepgram STT needs a Deepgram key in Settings -> Audio & Whisper.".to_string(),
                 );
             }
             SttEngineMode::AzureRest
-                if secrets::load_api_key("azure_speech").is_none()
-                    || secrets::load_api_key("azure_region")
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(str::is_empty) =>
+                if !secrets::has_api_key("azure_speech")
+                    || !secrets::has_api_key("azure_region") =>
             {
                 return Err(
                     "Azure Speech STT needs both an Azure Speech key and region in Settings -> Audio & Whisper."
@@ -865,9 +862,9 @@ async fn transcribe_turn(
                 .map_err(|e| format!("whisper task join error: {e}"))?
         }
         SttEngineMode::GroqWhisper => {
-            let key = secrets::load_api_key("groq")
+            let mut key = secrets::load_api_key("groq")
                 .ok_or_else(|| "Missing Groq API key in Credential Manager".to_string())?;
-            cloud_stt::transcribe_cloud(
+            let result = cloud_stt::transcribe_cloud(
                 http,
                 SttEngineMode::GroqWhisper,
                 &key,
@@ -875,12 +872,14 @@ async fn transcribe_turn(
                 &settings.whisper_language,
                 &samples,
             )
-            .await
+            .await;
+            secrets::zeroize_string(&mut key);
+            result
         }
         SttEngineMode::Deepgram => {
-            let key = secrets::load_api_key("deepgram")
+            let mut key = secrets::load_api_key("deepgram")
                 .ok_or_else(|| "Missing Deepgram API key in Credential Manager".to_string())?;
-            cloud_stt::transcribe_cloud(
+            let result = cloud_stt::transcribe_cloud(
                 http,
                 SttEngineMode::Deepgram,
                 &key,
@@ -888,13 +887,15 @@ async fn transcribe_turn(
                 &settings.whisper_language,
                 &samples,
             )
-            .await
+            .await;
+            secrets::zeroize_string(&mut key);
+            result
         }
         SttEngineMode::AzureRest => {
-            let key = secrets::load_api_key("azure_speech")
+            let mut key = secrets::load_api_key("azure_speech")
                 .ok_or_else(|| "Missing Azure Speech key in Credential Manager".to_string())?;
-            let region = secrets::load_api_key("azure_region");
-            cloud_stt::transcribe_cloud(
+            let mut region = secrets::load_api_key("azure_region");
+            let result = cloud_stt::transcribe_cloud(
                 http,
                 SttEngineMode::AzureRest,
                 &key,
@@ -902,7 +903,12 @@ async fn transcribe_turn(
                 &settings.whisper_language,
                 &samples,
             )
-            .await
+            .await;
+            secrets::zeroize_string(&mut key);
+            if let Some(value) = region.as_mut() {
+                secrets::zeroize_string(value);
+            }
+            result
         }
         SttEngineMode::GeminiLive => Err(
             "Gemini Live streams audio in its own worker and does not transcribe single turns"
