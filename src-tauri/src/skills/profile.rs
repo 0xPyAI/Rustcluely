@@ -69,16 +69,18 @@ pub fn load_profile(app: &AppHandle) -> CandidateProfile {
     let Ok(path) = profile_path(app) else {
         return CandidateProfile::default();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(stored) = fs::read(path) else {
         return CandidateProfile::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let plain = crate::config::at_rest::decode_record(&stored);
+    serde_json::from_slice(&plain).unwrap_or_default()
 }
 
 pub fn save_profile(app: &AppHandle, profile: &CandidateProfile) -> Result<(), String> {
     let path = profile_path(app)?;
-    let raw = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    replace_file(&path, raw.as_bytes()).map_err(|e| format!("failed saving profile: {e}"))
+    let raw = serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())?;
+    let sealed = crate::config::at_rest::seal(&raw)?;
+    replace_file(&path, &sealed).map_err(|e| format!("failed saving profile: {e}"))
 }
 
 #[cfg(test)]

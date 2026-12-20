@@ -65,7 +65,7 @@ function Get-HostProcesses {
 function Get-RunFolders {
     if (-not (Test-Path -LiteralPath $localRoot)) { return @() }
     @(Get-ChildItem -LiteralPath $localRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^run-[0-9a-f]{8}$' })
+        Where-Object { $_.Name -match '^[0-9a-f]{8}-[0-9a-f]{8}$' })
 }
 
 if (@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'rustcluely' }).Count -gt 0 -or
@@ -230,8 +230,10 @@ $hostPath = [string]$hostProc.Path
 $hostDir = Split-Path -Parent $hostPath
 $runFolderName = Split-Path -Leaf $hostDir
 $expectedDir = [regex]::Escape($localRoot)
-Check ($runFolderName -match '^run-[0-9a-f]{8}$') "per-launch run folder is randomized ($runFolderName)"
-Check ($hostPath -match "^$expectedDir\\run-[0-9a-f]{8}\\(HostRuntime|NativeHost|WindowHost|SessionHost)-[0-9a-f]{8}\.exe$") "shadow copy is inside the neutral run folder ($hostPath)"
+Check ($runFolderName -match '^[0-9a-f]{8}-[0-9a-f]{8}$') "per-launch run folder is randomized ($runFolderName)"
+Check ($runFolderName -notmatch '^run-') 'run folder name has no legacy run- prefix'
+Check ($hostPath -match "^$expectedDir\\[0-9a-f]{8}-[0-9a-f]{8}\\(HostRuntime|NativeHost|WindowHost|SessionHost)-[0-9a-f]{8}\.exe$") "shadow copy is inside the neutral run folder ($hostPath)"
+Check (-not (Test-Path -LiteralPath (Join-Path $localRoot 'wv'))) 'legacy persistent WebView2 profile folder is absent'
 
 $windows = @([StealthProbe]::Windows([uint32]$hostProc.Id))
 $hostWindows = @($windows | Where-Object { $_.Class -eq 'HostWindow' })
@@ -245,7 +247,8 @@ Check (@($windows | Where-Object { $_.Class -eq 'Tao Thread Event Target' }).Cou
 Check (@($windows | Where-Object { $_.Class -eq 'EventTargetWindow' -and $_.Visible }).Count -eq 1) 'renamed event-target window exists and is visible'
 $webviewChildren = @($visibleHost | ForEach-Object { $_.Children } | Where-Object { $_ -eq 'HostWebView' })
 Check ($webviewChildren.Count -ge 1) 'WebView2 host child uses HostWebView class'
-Check (@($windows | Where-Object { $_.Class -match 'global_hotkey_app' -and $_.Visible }).Count -eq 0) 'global hotkey helper window is hidden'
+Check (@($windows | Where-Object { $_.Class -eq 'ShortcutHost' -and $_.Visible }).Count -eq 0) 'neutral hotkey helper window is hidden'
+Check (@($windows | Where-Object { $_.Class -eq 'global_hotkey_app' }).Count -eq 0) 'default global_hotkey_app class is not present'
 Check (@($windows | Where-Object { $_.Title -match 'io\.github\.0xpyai|rustcluely' -or $_.Class -match 'io\.github\.0xpyai|rustcluely' }).Count -eq 0) 'window titles and classes contain no product identifier'
 
 $version = (Get-Item -LiteralPath $hostPath).VersionInfo
@@ -264,6 +267,19 @@ $shadowLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($shadowBytes
 $asciiBrand = [regex]::Matches($shadowLatin, '(?i)rustcluely|0xpyai').Count
 $utf16Brand = [regex]::Matches($shadowLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
 Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "shadow binary has no ASCII or UTF-16 product string ($asciiBrand ASCII, $utf16Brand UTF-16)"
+$sourceBytes = [System.IO.File]::ReadAllBytes($ExePath)
+$sourcePe = [BitConverter]::ToInt32($sourceBytes, 0x3c)
+$shadowPe = [BitConverter]::ToInt32($shadowBytes, 0x3c)
+$sourceStamp = [BitConverter]::ToUInt32($sourceBytes, $sourcePe + 8)
+$shadowStamp = [BitConverter]::ToUInt32($shadowBytes, $shadowPe + 8)
+Check ($sourceStamp -ne $shadowStamp -and $shadowStamp -ne 0) "shadow PE timestamp is randomized (source $sourceStamp, shadow $shadowStamp)"
+$userName = [string]$env:USERNAME
+if ($userName.Length -ge 3 -and $userName -ne 'builder') {
+    $userAscii = $shadowLatin.IndexOf($userName, [System.StringComparison]::Ordinal)
+    $userUtf16Latin = [System.Text.Encoding]::GetEncoding(28591).GetString([System.Text.Encoding]::Unicode.GetBytes($userName))
+    $userUtf16 = $shadowLatin.IndexOf($userUtf16Latin, [System.StringComparison]::Ordinal)
+    Check ($userAscii -lt 0 -and $userUtf16 -lt 0) 'shadow binary has no build username in ASCII or UTF-16'
+}
 
 $distDir = Join-Path $repoRoot 'dist'
 $distBrand = 0
@@ -297,11 +313,11 @@ Check ($commandLine.Length -gt 0) 'WebView2 browser process command line is read
 Check ($commandLine -match ('--webview-exe-name=' + [regex]::Escape($hostProc.Name))) '--webview-exe-name matches the shadow copy'
 $exeVersionMatch = [regex]::Match($commandLine, '--webview-exe-version=([^\s]+)')
 Check ($exeVersionMatch.Success -and $exeVersionMatch.Groups[1].Value -ne $productVersion -and $exeVersionMatch.Groups[1].Value.Length -eq $productVersion.Length) "--webview-exe-version is randomized ($($exeVersionMatch.Groups[1].Value))"
-$expectedProfile = Join-Path $localRoot 'wv\EBWebView'
-Check ($commandLine -match ('--user-data-dir="' + [regex]::Escape($expectedProfile) + '"')) '--user-data-dir uses the neutral WebView2 profile folder'
+$expectedProfile = Join-Path $hostDir 'wv\EBWebView'
+Check ($commandLine -match ('--user-data-dir="' + [regex]::Escape($expectedProfile) + '"')) '--user-data-dir is inside the active run folder'
 Check ($commandLine -match '--disable-renderer-accessibility') '--disable-renderer-accessibility is present'
 Check ($commandLine -notmatch $productPattern) 'WebView2 command line contains no product name'
-Check (Test-Path -LiteralPath (Join-Path $localRoot 'wv\EBWebView')) 'neutral WebView2 profile exists'
+Check (Test-Path -LiteralPath $expectedProfile) 'ephemeral WebView2 profile exists in the run folder'
 
 $uiaNames = @()
 $uiaContent = @()
@@ -432,7 +448,7 @@ Write-Host 'Stopping the test instance'
 Get-HostProcesses | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 1200
 $runDir = $hostDir
-if ($runDir -and (Test-Path -LiteralPath $runDir) -and (Split-Path -Leaf $runDir) -match '^run-[0-9a-f]{8}$') {
+if ($runDir -and (Test-Path -LiteralPath $runDir) -and (Split-Path -Leaf $runDir) -match '^[0-9a-f]{8}-[0-9a-f]{8}$') {
     Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "Runtime data kept at $localRoot (settings at $roamingRoot)"

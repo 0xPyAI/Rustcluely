@@ -359,6 +359,7 @@ fn show_existing_instance(app: &AppHandle) {
 }
 
 pub fn run() {
+    platform::windows::evasion::suppress_error_ui();
     if platform::windows::evasion::handle_launcher_cli() {
         return;
     }

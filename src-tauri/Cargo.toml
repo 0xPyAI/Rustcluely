@@ -68,6 +68,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Threading",
+  "Win32_System_Diagnostics_Debug",
   "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Globalization",
@@ -86,6 +87,7 @@ windows = { version = "0.62", features = [
 tao = { path = "vendor/tao" }
 wry = { path = "vendor/wry" }
 tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }
+global-hotkey = { path = "vendor/global-hotkey" }
 
 # Smaller release executable: cross-crate inlining (thin LTO), one codegen unit, and no
 # symbol table in the file. Debug and test builds do not change.

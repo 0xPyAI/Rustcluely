@@ -14,6 +14,7 @@
     "windows": [
       {
         "label": "pill",
+        "incognito": true,
         "title": "Rustcluely",
         "url": "index.html",
         "width": 560,
@@ -29,6 +30,7 @@
       },
       {
         "label": "answer",
+        "incognito": true,
         "title": "Rustcluely · Answers",
         "url": "index.html#answer",
         "width": 760,
@@ -46,6 +48,7 @@
       },
       {
         "label": "snipper",
+        "incognito": true,
         "title": "Rustcluely · Capture",
         "url": "index.html#snipper",
         "width": 800,
@@ -61,6 +64,7 @@
       },
       {
         "label": "settings",
+        "incognito": true,
         "title": "Rustcluely · Preferences",
         "url": "index.html#settings",
         "dragDropEnabled": false,
@@ -78,6 +82,7 @@
       },
       {
         "label": "onboarding",
+        "incognito": true,
         "title": "Rustcluely · Setup",
         "url": "index.html#onboarding",
         "width": 620,

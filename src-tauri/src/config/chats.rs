@@ -372,7 +372,8 @@ pub fn load_chats(app: &AppHandle) -> (ChatStore, Option<String>) {
 }
 
 fn decode(raw: &[u8]) -> Result<ChatStore, serde_json::Error> {
-    let mut store: ChatStore = serde_json::from_slice(raw)?;
+    let plain = crate::config::at_rest::decode_record(raw);
+    let mut store: ChatStore = serde_json::from_slice(&plain)?;
     for session in &mut store.sessions {
         for entry in &mut session.entries {
             // An interrupted turn cannot resume after restart.
@@ -450,6 +451,7 @@ fn replace_with(
 
 fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(store)?;
+    let sealed = crate::config::at_rest::seal(&bytes).map_err(std::io::Error::other)?;
     let backup = path.with_added_extension("bak");
     let damaged = path.with_added_extension("damaged");
     if purge {
@@ -464,13 +466,13 @@ fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
             Ok(raw) => replace_file(&damaged, &raw)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !backup.try_exists()? {
-                    replace_file(&backup, &bytes)?;
+                    replace_file(&backup, &sealed)?;
                 }
             }
             Err(e) => return Err(e),
         }
     }
-    replace_file(path, &bytes)
+    replace_file(path, &sealed)
 }
 
 pub fn save_chats(app: &AppHandle, store: &ChatStore, purge: bool) -> Result<(), String> {

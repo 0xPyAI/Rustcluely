@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use windows::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -31,9 +34,10 @@ use windows::core::{BOOL, PCWSTR};
 const APP_IDENTIFIER: &str = "io.github.0xpyai.rustcluely";
 /// Window class names registered by the patched tao, wry and tauri-runtime-wry crates.
 const TAURI_WINDOW_CLASS: &str = "HostWindow";
-const HELPER_WINDOW_CLASSES: [&str; 1] = ["global_hotkey_app"];
+const HELPER_WINDOW_CLASSES: [&str; 1] = ["ShortcutHost"];
 const EVENT_LOOP_TARGET_CLASS: &str = "EventTargetWindow";
-const SHADOW_RUN_DIR_PREFIX: &str = "run-";
+const LEGACY_RUN_DIR_PREFIX: &str = "run-";
+const SHADOW_RUN_TAG_LEN: usize = 8;
 const SHADOW_PROFILE_DIR: &str = "wv";
 const SHADOW_LOCK_FILE: &str = "launch.lock";
 const LAUNCHER_DIR_NAME: &str = "HostLauncher";
@@ -114,6 +118,14 @@ fn same_path_case_insensitive(first: &Path, second: &Path) -> bool {
     normalize(first) == normalize(second)
 }
 
+/// Suppresses Windows critical-error and GP-fault dialogs for this process.
+pub fn suppress_error_ui() {
+    // SAFETY: no pointers or state; sets process error mode flags.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    }
+}
+
 /// Builds a brand-scrubbed copy with neutral metadata and the package version
 /// kept for shadow-copy randomization. Used by the launcher creator and by the
 /// `--make-launcher` packaging command.
@@ -133,8 +145,11 @@ fn write_scrubbed_launcher_copy(source_exe: &Path, target: &Path) -> Result<(), 
     let staged = (|| -> Result<(), String> {
         let mut bytes = fs::read(&temporary).map_err(|e| format!("cannot read launcher: {e}"))?;
         let scrubbed = scrub_pe_identity(&mut bytes);
+        let timestamped = randomize_pe_timestamp(&mut bytes);
+        let username = std::env::var("USERNAME").unwrap_or_default();
+        let path_cleaned = scrub_pe_username(&mut bytes, &username);
         let checksummed = write_pe_checksum(&mut bytes);
-        if scrubbed || checksummed {
+        if scrubbed || timestamped || path_cleaned || checksummed {
             fs::write(&temporary, &bytes).map_err(|e| format!("cannot write launcher: {e}"))?;
         }
         if target.exists() {
@@ -253,22 +268,31 @@ fn ensure_neutral_launcher(source_exe: &Path) {
     }
 }
 
-fn is_safe_run_dir_name(name: &str) -> bool {
-    let Some(tag) = name.strip_prefix(SHADOW_RUN_DIR_PREFIX) else {
-        return false;
-    };
-    tag.len() == 8
+fn is_safe_hex_tag(tag: &str) -> bool {
+    tag.len() == SHADOW_RUN_TAG_LEN
         && tag
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn run_dir_name(tag: &str) -> String {
-    format!("{SHADOW_RUN_DIR_PREFIX}{tag}")
+fn is_safe_run_dir_name(name: &str) -> bool {
+    let Some((first, second)) = name.split_once('-') else {
+        return false;
+    };
+    is_safe_hex_tag(first) && is_safe_hex_tag(second)
 }
 
-/// Removes earlier run folders and legacy root files, keeping the active run
-/// folder, the WebView2 profile, models and logs.
+fn is_legacy_run_dir_name(name: &str) -> bool {
+    name.strip_prefix(LEGACY_RUN_DIR_PREFIX)
+        .is_some_and(is_safe_hex_tag)
+}
+
+fn new_run_dir_name() -> String {
+    format!("{}-{}", random_tag(), random_tag())
+}
+
+/// Removes earlier run folders, the old persistent WebView2 profile and legacy
+/// root files, keeping only the active run folder, models and logs.
 fn cleanup_stale_run_dirs(root: &Path, keep_run_dir: Option<&str>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -279,7 +303,10 @@ fn cleanup_stale_run_dirs(root: &Path, keep_run_dir: Option<&str>) {
         };
         let path = entry.path();
         if path.is_dir() {
-            if is_safe_run_dir_name(&name) && Some(name.as_str()) != keep_run_dir {
+            let stale_run = (is_safe_run_dir_name(&name) || is_legacy_run_dir_name(&name))
+                && Some(name.as_str()) != keep_run_dir;
+            let legacy_profile = name == SHADOW_PROFILE_DIR;
+            if stale_run || legacy_profile {
                 let _ = fs::remove_dir_all(&path);
             }
             continue;
@@ -479,6 +506,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 struct PeLayout {
+    timestamp_offset: usize,
     checksum_offset: usize,
     section_table: usize,
     section_count: usize,
@@ -512,7 +540,12 @@ fn parse_pe_layout(bytes: &[u8]) -> Option<PeLayout> {
     if table_end > bytes.len() {
         return None;
     }
+    let timestamp_offset = pe_offset.checked_add(8)?;
+    if timestamp_offset.checked_add(4)? > bytes.len() {
+        return None;
+    }
     Some(PeLayout {
+        timestamp_offset,
         checksum_offset,
         section_table,
         section_count,
@@ -728,6 +761,68 @@ fn write_pe_checksum(bytes: &mut [u8]) -> bool {
     true
 }
 
+/// Replaces the COFF build timestamp with fresh random bytes and returns true
+/// when the value changed.
+fn randomize_pe_timestamp(bytes: &mut [u8]) -> bool {
+    let Some(layout) = parse_pe_layout(bytes) else {
+        return false;
+    };
+    let offset = layout.timestamp_offset;
+    let previous = read_u32_le(bytes, offset).unwrap_or(0);
+    let mut stamp = [0u8; 4];
+    for _ in 0..4 {
+        fill_random(&mut stamp);
+        if u32::from_le_bytes(stamp) != previous {
+            bytes[offset..offset + 4].copy_from_slice(&stamp);
+            return true;
+        }
+    }
+    let next = previous.wrapping_add(1);
+    bytes[offset..offset + 4].copy_from_slice(&next.to_le_bytes());
+    true
+}
+
+/// Replaces a build-machine user name in the scrubbed string sections with a
+/// same-length neutral word so embedded source paths do not leak it.
+fn scrub_pe_username(bytes: &mut [u8], username: &str) -> bool {
+    let username = username.trim();
+    if username.len() < 3
+        || username.len() > 64
+        || !username.is_ascii()
+        || username.eq_ignore_ascii_case("builder")
+    {
+        return false;
+    }
+    let Some(layout) = parse_pe_layout(bytes) else {
+        return false;
+    };
+    let ranges = brand_section_ranges(bytes, &layout);
+    let replacement: Vec<u8> = b"builder"
+        .iter()
+        .copied()
+        .cycle()
+        .take(username.len())
+        .collect();
+    let mut utf16_user = Vec::with_capacity(username.len() * 2);
+    let mut utf16_replacement = Vec::with_capacity(username.len() * 2);
+    for (source, target) in username.bytes().zip(replacement.iter().copied()) {
+        utf16_user.push(u16::from(source));
+        utf16_replacement.push(u16::from(target));
+    }
+    let utf16_user: Vec<u8> = utf16_user.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let utf16_replacement: Vec<u8> = utf16_replacement
+        .iter()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let mut changed = false;
+    for (start, end) in ranges {
+        let section = &mut bytes[start..end];
+        changed |= replace_all_same_len(section, username.as_bytes(), &replacement);
+        changed |= replace_all_same_len(section, &utf16_user, &utf16_replacement);
+    }
+    changed
+}
+
 fn sanitize_shadow_copy(path: &Path) -> Result<(), String> {
     let mut bytes =
         fs::read(path).map_err(|e| format!("cannot read shadow copy {}: {e}", path.display()))?;
@@ -735,8 +830,11 @@ fn sanitize_shadow_copy(path: &Path) -> Result<(), String> {
     let replacement_version = random_version_like(original_version);
     let scrubbed = scrub_pe_identity(&mut bytes);
     let versioned = scrub_pe_version(&mut bytes, original_version, &replacement_version);
+    let timestamped = randomize_pe_timestamp(&mut bytes);
+    let username = std::env::var("USERNAME").unwrap_or_default();
+    let path_cleaned = scrub_pe_username(&mut bytes, &username);
     let checksummed = write_pe_checksum(&mut bytes);
-    if scrubbed || versioned || checksummed {
+    if scrubbed || versioned || timestamped || path_cleaned || checksummed {
         fs::write(path, &bytes)
             .map_err(|e| format!("cannot finalize shadow copy {}: {e}", path.display()))?;
     }
@@ -818,7 +916,20 @@ fn acquire_shadow_lock(shadow_dir: &Path) -> Option<ShadowLock> {
     }
 }
 
+/// WebView2 profile directory. A running shadow copy keeps its profile inside
+/// its own run folder so it is removed with the folder on quit. Launcher-side
+/// fallback uses the old root location until the shadow copy replaces it.
 fn webview_profile_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+        && parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_safe_run_dir_name)
+        && path_is_within_dir(&exe, &shadow_base_dir())
+    {
+        return parent.join(SHADOW_PROFILE_DIR);
+    }
     shadow_base_dir().join(SHADOW_PROFILE_DIR)
 }
 
@@ -915,7 +1026,7 @@ pub fn launch_handoff() -> Option<crate::platform::windows::single_instance::Ins
         fs::create_dir_all(&root).ok()?;
         let _lock = acquire_shadow_lock(&root)?;
         let (run_name, run_dir) = (0..8).find_map(|_| {
-            let name = run_dir_name(&random_tag());
+            let name = new_run_dir_name();
             let dir = root.join(&name);
             (!dir.exists()).then_some((name, dir))
         })?;
@@ -927,7 +1038,10 @@ pub fn launch_handoff() -> Option<crate::platform::windows::single_instance::Ins
         Command::new(&shadow_exe)
             .args(std::env::args_os().skip(1))
             .env(HOST_HANDOFF_ENV, std::process::id().to_string())
-            .env(WEBVIEW2_USER_DATA_FOLDER_ENV, webview_profile_dir())
+            .env(
+                WEBVIEW2_USER_DATA_FOLDER_ENV,
+                run_dir.join(SHADOW_PROFILE_DIR),
+            )
             .env(WEBVIEW2_ADDITIONAL_ARGS_ENV, browser_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -945,7 +1059,7 @@ pub fn launch_handoff() -> Option<crate::platform::windows::single_instance::Ins
 
 /// Best-effort removal of the active per-launch run folder after this process
 /// exits. A hidden, detached `cmd.exe` waits two seconds, deletes the folder
-/// and retries once. Only folders named `run-<8 hex>` directly under the
+/// and retries once. Only folders named `<8 hex>-<8 hex>` directly under the
 /// neutral local data folder are touched. A forced process kill can still
 /// leave the folder for the next launch to remove.
 static CLEANUP_SCHEDULED: AtomicBool = AtomicBool::new(false);
@@ -1244,12 +1358,16 @@ mod tests {
             assert!(is_safe_shadow_name(&shadow_exe_name(stem, "a1b2c3d4")));
             assert!(!stem.to_ascii_lowercase().contains("cluely"));
         }
-        assert!(is_safe_run_dir_name("run-a1b2c3d4"));
-        assert!(!is_safe_run_dir_name("run-A1B2C3D4"));
+        assert!(is_safe_run_dir_name("a1b2c3d4-e5f60718"));
+        assert!(is_safe_run_dir_name(&new_run_dir_name()));
+        assert!(!is_safe_run_dir_name("run-a1b2c3d4"));
+        assert!(!is_safe_run_dir_name("a1b2c3d4-E5f60718"));
+        assert!(!is_safe_run_dir_name("a1b2c3d4-e5f6071"));
         assert!(!is_safe_run_dir_name("wv"));
         assert!(!is_safe_run_dir_name("models"));
-        assert!(!is_safe_run_dir_name("run-../../x"));
-        assert_eq!(run_dir_name("a1b2c3d4"), "run-a1b2c3d4");
+        assert!(!is_safe_run_dir_name("a1b2c3d4-../../x"));
+        assert!(is_legacy_run_dir_name("run-a1b2c3d4"));
+        assert!(!is_legacy_run_dir_name("run-A1B2C3D4"));
         assert!(!is_safe_shadow_name("HostRuntime-A1B2C3D4.exe"));
         assert!(!is_safe_shadow_name("HostRuntime-../../x.exe"));
         assert!(!is_safe_shadow_name("HostRuntime-a1b2c3d4.tmp"));
@@ -1385,7 +1503,34 @@ mod tests {
         pe[0x47c..0x480].copy_from_slice(&0u32.to_le_bytes());
         pe[0x480..0x484].copy_from_slice(&0x0001_0003u32.to_le_bytes());
         pe[0x484..0x488].copy_from_slice(&0u32.to_le_bytes());
+        pe[0x3c0..0x3cb].copy_from_slice(b"aswathvanan");
+        write_utf16(&mut pe, 0x3d0, "aswathvanan");
         pe
+    }
+
+    #[test]
+    fn pe_timestamp_and_build_username_scrub_are_neutralized() {
+        let mut pe = synthetic_pe();
+        let original = read_u32_le(&pe, 0x48).unwrap();
+        assert!(randomize_pe_timestamp(&mut pe));
+        let first = read_u32_le(&pe, 0x48).unwrap();
+        assert_ne!(first, original);
+        assert!(randomize_pe_timestamp(&mut pe));
+        assert_ne!(read_u32_le(&pe, 0x48).unwrap(), first);
+        assert!(scrub_pe_username(&mut pe, "aswathvanan"));
+        assert!(!pe[0x300..0x500].windows(11).any(|w| w == b"aswathvanan"));
+        let name: Vec<u8> = "aswathvanan"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert!(
+            !pe[0x300..0x500]
+                .windows(name.len())
+                .any(|w| w == name.as_slice())
+        );
+        assert!(!scrub_pe_username(&mut pe, "aswathvanan"));
+        assert!(!scrub_pe_username(&mut pe, ""));
+        assert!(!scrub_pe_username(&mut pe, "ab"));
     }
 
     #[test]
@@ -1605,7 +1750,8 @@ mod tests {
     fn stale_run_folders_and_legacy_root_files_are_removed_but_data_folders_stay() {
         let root = test_directory("run-cleanup");
         for dir in [
-            "run-a1b2c3d4",
+            "a1b2c3d4-e5f60718",
+            "11112222-33334444",
             "run-deadbeef",
             "wv",
             "models",
@@ -1615,6 +1761,7 @@ mod tests {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("run-deadbeef").join("x.exe"), b"old").unwrap();
+        fs::write(root.join("11112222-33334444").join("x.exe"), b"old").unwrap();
         fs::write(root.join("wv").join("keep.bin"), b"profile").unwrap();
         fs::write(root.join("models").join("keep.bin"), b"models").unwrap();
         fs::write(root.join("HostRuntime-00112233.exe"), b"legacy").unwrap();
@@ -1622,16 +1769,20 @@ mod tests {
         fs::write(root.join(".HostRuntime-00112233.exe.tmp"), b"tmp").unwrap();
         fs::write(root.join("launch.lock"), b"pid").unwrap();
 
-        cleanup_stale_run_dirs(&root, Some("run-a1b2c3d4"));
+        cleanup_stale_run_dirs(&root, Some("a1b2c3d4-e5f60718"));
         assert!(
-            root.join("run-a1b2c3d4").is_dir(),
+            root.join("a1b2c3d4-e5f60718").is_dir(),
             "active run folder stays"
         );
+        assert!(!root.join("11112222-33334444").exists());
         assert!(
             !root.join("run-deadbeef").exists(),
-            "earlier run folder is removed"
+            "legacy run folder is removed"
         );
-        assert!(root.join("wv").join("keep.bin").is_file());
+        assert!(
+            !root.join("wv").exists(),
+            "old persistent profile is removed"
+        );
         assert!(root.join("models").join("keep.bin").is_file());
         assert!(root.join("logs").is_dir());
         assert!(root.join("other").is_dir());
@@ -1644,8 +1795,10 @@ mod tests {
     #[test]
     fn relocation_accepts_shadow_copies_inside_a_run_subfolder() {
         let root = test_directory("relocate-run");
-        fs::create_dir_all(root.join("run-a1b2c3d4")).unwrap();
-        let shadow = root.join("run-a1b2c3d4").join("HostRuntime-a1b2c3d4.exe");
+        fs::create_dir_all(root.join("a1b2c3d4-e5f60718")).unwrap();
+        let shadow = root
+            .join("a1b2c3d4-e5f60718")
+            .join("HostRuntime-a1b2c3d4.exe");
         fs::write(&shadow, b"shadow").unwrap();
         assert!(path_is_within_dir(&shadow, &root));
         assert!(!should_relocate(&shadow, &root, true));
