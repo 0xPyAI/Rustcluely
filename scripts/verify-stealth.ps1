@@ -80,15 +80,21 @@ if (Test-Path -LiteralPath $settingsFile) {
 $logFile = Join-Path $localRoot 'logs\host.log'
 $logSizeBefore = if (Test-Path -LiteralPath $logFile) { (Get-Item -LiteralPath $logFile).Length } else { 0 }
 
-Add-Type -TypeDefinition @'
+Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 
 public static class StealthProbe
 {
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -107,6 +113,32 @@ public static class StealthProbe
         public bool Visible;
         public int ExStyle;
         public List<string> Children = new List<string>();
+    }
+
+    public static bool CaptureIsEmpty(long handle)
+    {
+        IntPtr hWnd = new IntPtr(handle);
+        RECT rect;
+        if (!GetWindowRect(hWnd, out rect)) return false;
+        int width = Math.Max(1, rect.Right - rect.Left);
+        int height = Math.Max(1, rect.Bottom - rect.Top);
+        using (Bitmap bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+        using (Graphics graphics = Graphics.FromImage(bitmap))
+        {
+            IntPtr hdc = graphics.GetHdc();
+            bool ok = PrintWindow(hWnd, hdc, 0);
+            graphics.ReleaseHdc(hdc);
+            if (!ok) return false;
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    Color pixel = bitmap.GetPixel(x, y);
+                    if (pixel.A != 0 || pixel.R != 0 || pixel.G != 0 || pixel.B != 0) return false;
+                }
+            }
+            return true;
+        }
     }
 
     static string ClassOf(IntPtr hWnd)
@@ -202,6 +234,7 @@ $visibleHost = @($hostWindows | Where-Object { $_.Visible })
 Check ($visibleHost.Count -ge 1) 'HostWindow top-level windows exist'
 Check (@($visibleHost | Where-Object { $_.Title -match $productPattern }).Count -eq 0) 'visible HostWindow titles contain no product name'
 Check (@($visibleHost | Where-Object { $_.Affinity -eq 17 }).Count -eq $visibleHost.Count) 'visible HostWindow windows use WDA_EXCLUDEFROMCAPTURE (17)'
+Check ([StealthProbe]::CaptureIsEmpty([long]$visibleHost[0].Handle)) 'PrintWindow capture of the visible overlay is empty'
 Check (@($windows | Where-Object { $_.Class -eq 'Tauri Window' }).Count -eq 0) 'default Tauri Window class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'Tao Thread Event Target' }).Count -eq 0) 'default Tao event-target class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'EventTargetWindow' -and $_.Visible }).Count -eq 1) 'renamed event-target window exists and is visible'
