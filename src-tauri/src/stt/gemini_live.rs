@@ -89,6 +89,12 @@ impl GeminiLiveConfig {
     }
 }
 
+impl Drop for GeminiLiveConfig {
+    fn drop(&mut self) {
+        crate::config::secrets::zeroize_string(&mut self.api_key);
+    }
+}
+
 /// Output of a Gemini Live stream.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LiveEvent {
@@ -1187,10 +1193,8 @@ mod tests {
             MockStep::WaitForClose,
         ])
         .await;
-        let config = GeminiLiveConfig {
-            live_captions,
-            ..test_config(endpoint)
-        };
+        let mut config = test_config(endpoint);
+        config.live_captions = live_captions;
         let events = collect_events(config, |tx| {
             tokio::spawn(async move {
                 for _ in 0..3 {

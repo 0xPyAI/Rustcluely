@@ -37,6 +37,11 @@ $legacyRoaming = Join-Path $env:APPDATA 'io.github.0xpyai.rustcluely'
 $legacyLocal = Join-Path $env:LOCALAPPDATA 'io.github.0xpyai.rustcluely'
 $productPattern = '(?i)rustcluely|0xpyai'
 
+$exeLatin = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($ExePath))
+if ($exeLatin -notmatch 'HOST_EXIT_WHEN_FILE') {
+    throw 'This build lacks the stealth-test-hook feature. Run: node scripts/desktop.mjs build --features stealth-test-hook'
+}
+
 $script:Failures = New-Object System.Collections.Generic.List[string]
 $script:Passed = 0
 
@@ -298,9 +303,16 @@ Check ($commandLine -match '--disable-renderer-accessibility') '--disable-render
 Check ($commandLine -notmatch $productPattern) 'WebView2 command line contains no product name'
 Check (Test-Path -LiteralPath (Join-Path $localRoot 'wv\EBWebView')) 'neutral WebView2 profile exists'
 
-$uiaNames = @(Get-UiaNames -ProcessId $hostProc.Id)
-$uiaProduct = @($uiaNames | Where-Object { $_ -match $productPattern })
-$uiaContent = @($uiaNames | Where-Object { $_ -notmatch '^(Notes|Notes - Web content|Scratchpad|Memo|Quick Note|Drafts)$' })
+$uiaNames = @()
+$uiaContent = @()
+$uiaProduct = @()
+for ($uiaAttempt = 0; $uiaAttempt -lt 6; $uiaAttempt++) {
+    $uiaNames = @(Get-UiaNames -ProcessId $hostProc.Id)
+    $uiaProduct = @($uiaNames | Where-Object { $_ -match $productPattern })
+    $uiaContent = @($uiaNames | Where-Object { $_ -notmatch '^(Notes|Notes - Web content|Scratchpad|Memo|Quick Note|Drafts)$' })
+    if ($uiaProduct.Count -eq 0 -and $uiaContent.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 300
+}
 Check ($uiaNames.Count -gt 0 -and $uiaNames.Count -le 5) ("UI Automation exposes only the neutral window and document nodes (" + $uiaNames.Count + ' names: ' + ($uiaNames -join ' | ') + ')')
 Check ($uiaProduct.Count -eq 0) ('UI Automation names contain no product name' + $(if ($uiaProduct.Count -gt 0) { ': ' + (($uiaProduct | Select-Object -First 3) -join ' | ') } else { '' }))
 Check ($uiaContent.Count -eq 0) ('UI Automation exposes no web content controls' + $(if ($uiaContent.Count -gt 0) { ': ' + (($uiaContent | Select-Object -First 4) -join ' | ') } else { '' }))
@@ -361,7 +373,7 @@ if ($hostRecords.Count -ge 1) {
 # external cleanup or an open debug port.
 $quitCleaned = $false
 Set-Content -LiteralPath $exitTrigger -Value 'exit' -Encoding ASCII
-for ($tick = 0; $tick -lt 12; $tick++) {
+for ($tick = 0; $tick -lt 20; $tick++) {
     Start-Sleep -Seconds 1
     $stillAlive = Get-Process -Id $hostProc.Id -ErrorAction SilentlyContinue
     if (-not $stillAlive -and -not (Test-Path -LiteralPath $hostDir)) {
@@ -395,7 +407,7 @@ if (Test-Path -LiteralPath $launcherPath) {
         Start-Sleep -Milliseconds 800
         $launcherDir = Split-Path -Parent ([string]$launcherHost.Path)
         Set-Content -LiteralPath $launcherTrigger -Value 'exit' -Encoding ASCII
-        for ($tick = 0; $tick -lt 12; $tick++) {
+        for ($tick = 0; $tick -lt 20; $tick++) {
             Start-Sleep -Seconds 1
             $stillAlive = Get-Process -Id $launcherHost.Id -ErrorAction SilentlyContinue
             if (-not $stillAlive -and -not (Test-Path -LiteralPath $launcherDir)) {

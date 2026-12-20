@@ -55,5 +55,8 @@ describe('productMask', () => {
     await Promise.resolve();
     expect(button.getAttribute('title')).toBe('Open Assistant on GitHub');
     expect(button.textContent).toBe('Assistant');
+    expect(button.getAttribute('aria-hidden')).toBe('true');
+    setProductMask(false);
+    expect(button.hasAttribute('aria-hidden')).toBe(false);
   });
 });

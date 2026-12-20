@@ -82,19 +82,24 @@ export function restoreProductAttributes(root: ParentNode): void {
   }
 }
 
+function hideRoot(element: Element): void {
+  if (hiddenRoots.some((entry) => entry.element === element)) return;
+  hiddenRoots.push({ element, previous: element.getAttribute('aria-hidden') });
+  element.setAttribute('aria-hidden', 'true');
+}
+
 function setAriaHidden(enabled: boolean): void {
   if (enabled) {
     if (hiddenRoots.length > 0) return;
     // Chromium keeps the accessibility tree when aria-hidden is only on html
-    // or body; the application mount node must carry it too.
+    // or body; the application mount node and every direct body child must
+    // carry it too, including portals appended beside #app.
     for (const element of [
       document.documentElement,
       document.body,
-      document.getElementById('app'),
+      ...Array.from(document.body?.children ?? []),
     ]) {
-      if (!element) continue;
-      hiddenRoots.push({ element, previous: element.getAttribute('aria-hidden') });
-      element.setAttribute('aria-hidden', 'true');
+      if (element) hideRoot(element);
     }
     return;
   }
@@ -118,7 +123,12 @@ export function setProductMask(enabled: boolean): void {
           } else if (mutation.type === 'characterData' && mutation.target instanceof Text) {
             maskTextNode(mutation.target);
           } else if (mutation.type === 'childList') {
-            for (const node of mutation.addedNodes) maskNode(node);
+            for (const node of mutation.addedNodes) {
+              if (node instanceof Element) {
+                if (node.parentElement === document.body) hideRoot(node);
+                maskNode(node);
+              }
+            }
           }
         }
       });

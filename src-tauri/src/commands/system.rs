@@ -216,12 +216,15 @@ fn restart_listener_with(app: &AppHandle, state: &AppState, next: &AppSettings) 
 pub fn set_provider_api_key(
     app: AppHandle,
     provider: String,
-    api_key: String,
+    mut api_key: String,
 ) -> Result<HashMap<String, bool>, String> {
     if api_key.trim().is_empty() || !key_presence_map().contains_key(&provider) {
+        secrets::zeroize_string(&mut api_key);
         return Err("Enter a key for a known provider. Use Remove saved key to delete one.".into());
     }
-    secrets::store_api_key(&provider, &api_key)?;
+    let stored = secrets::store_api_key(&provider, &api_key);
+    secrets::zeroize_string(&mut api_key);
+    stored?;
     let status = key_presence_map();
     let _ = app.emit("hud:keys-updated", &status);
     Ok(status)
