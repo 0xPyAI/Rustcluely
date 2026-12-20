@@ -144,7 +144,7 @@ npm run desktop:build
 npm run desktop:package
 ```
 
-The last command places the installer, portable ZIP and `SHA256SUMS.txt` in `release-artifacts`. Run `release-artifacts\portable\rustcluely.exe` to try the app without installing it. Local builds have no update feed. See `CONTRIBUTING.md` for release and Authenticode signing, and `SECURITY.md` for private reporting.
+The last command places the installer, portable ZIP and `SHA256SUMS.txt` in `release-artifacts`. The installer runs `--make-launcher` and writes `HostLauncher.exe` beside the app, and the portable ZIP includes `HostLauncher.exe`. Run `release-artifacts\portable\HostLauncher.exe` to try the app without installing it. Local builds have no update feed. See `CONTRIBUTING.md` for release and Authenticode signing, and `SECURITY.md` for private reporting.
 
 ### Check offline recognition and model repair
 
