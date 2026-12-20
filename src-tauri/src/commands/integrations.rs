@@ -1,5 +1,18 @@
 use crate::*;
 
+/// Uses a typed key when present, otherwise the stored key. The original typed
+/// buffer is cleared before return so only the working copy remains.
+fn supplied_or_stored_key(api_key: Option<String>, provider: &str) -> Option<String> {
+    let mut supplied = api_key.unwrap_or_default();
+    let trimmed = supplied.trim().to_string();
+    secrets::zeroize_string(&mut supplied);
+    if trimmed.is_empty() {
+        secrets::load_api_key(provider)
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Sends one short prompt through a route (Settings -> AI Models -> Test). A key typed in the
 /// field is used before it is saved; otherwise the stored key.
 #[tauri::command]
@@ -8,11 +21,8 @@ pub async fn test_ai_route(
     route: config::settings::ProviderRoute,
     api_key: Option<String>,
 ) -> Result<ai::route_test::RouteTestReport, String> {
-    let mut key = api_key
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| secrets::load_api_key(ai::router::provider_name(route.provider)));
     let (job, client) = state.provider_client(route.provider, route.base_url.as_deref())?;
+    let mut key = supplied_or_stored_key(api_key, ai::router::provider_name(route.provider));
     let result = job
         .run(ai::route_test::test_route(client, &route, key.as_deref()))
         .await;
@@ -39,12 +49,7 @@ pub async fn verify_provider_key(
         LlmProviderId::Ollama => "ollama",
         LlmProviderId::Custom => "custom",
     };
-    let mut effective_key = api_key
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| secrets::load_api_key(provider_str))
-        .unwrap_or_default();
-
+    let mut effective_key = supplied_or_stored_key(api_key, provider_str).unwrap_or_default();
     let (job, client) = state.provider_client(provider, base_url.as_deref())?;
     let result = job
         .run(verify_provider_api_key(
@@ -130,11 +135,8 @@ pub async fn list_provider_models(
     base_url: Option<String>,
     advanced: Option<config::settings::CustomAdvanced>,
 ) -> Result<Vec<String>, String> {
-    let mut key = api_key
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| secrets::load_api_key(ai::router::provider_name(provider)));
     let (job, client) = state.provider_client(provider, base_url.as_deref())?;
+    let mut key = supplied_or_stored_key(api_key, ai::router::provider_name(provider));
     let result = job
         .run(ai::model_list::list_provider_models(
             client,

@@ -55,7 +55,7 @@ fn legacy_target_name(provider: &str) -> String {
 
 /// Overwrites secret bytes with volatile writes so the compiler cannot remove
 /// the clearing when the buffer is dropped.
-fn zeroize_bytes(bytes: &mut [u8]) {
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: `byte` is a valid, aligned, exclusive reference for the loop body.
         unsafe {
@@ -75,6 +75,27 @@ pub fn zeroize_string(value: &mut String) {
         }
     }
     value.clear();
+}
+
+/// Builds a header value marked sensitive for a raw provider key.
+pub fn sensitive_header_value(secret: &str) -> Option<reqwest::header::HeaderValue> {
+    let mut value = reqwest::header::HeaderValue::from_str(secret).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
+/// Builds a `Bearer <secret>` header value marked sensitive. The temporary
+/// concatenation is zeroized before returning; the header copy belongs to the
+/// HTTP client and stays sensitive-flagged.
+pub fn bearer_header_value(secret: &str) -> Option<reqwest::header::HeaderValue> {
+    let mut buffer = Vec::with_capacity(7 + secret.len());
+    buffer.extend_from_slice(b"Bearer ");
+    buffer.extend_from_slice(secret.as_bytes());
+    let header = reqwest::header::HeaderValue::from_bytes(&buffer).ok();
+    zeroize_bytes(&mut buffer);
+    let mut header = header?;
+    header.set_sensitive(true);
+    Some(header)
 }
 
 /// Returns whether a provider key is stored without leaving a long-lived copy.
@@ -549,6 +570,18 @@ mod tests {
         let mut text = "sk-secret".to_string();
         zeroize_string(&mut text);
         assert!(text.is_empty());
+    }
+
+    #[test]
+    fn sensitive_header_values_are_flagged_and_reject_line_breaks() {
+        let bearer = bearer_header_value("key-123").unwrap();
+        assert_eq!(bearer, "Bearer key-123");
+        assert!(bearer.is_sensitive());
+        let raw = sensitive_header_value("key-123").unwrap();
+        assert_eq!(raw, "key-123");
+        assert!(raw.is_sensitive());
+        assert!(bearer_header_value("key\r\nbad").is_none());
+        assert!(sensitive_header_value("key\r\nbad").is_none());
     }
 
     #[test]

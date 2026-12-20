@@ -54,3 +54,36 @@ jobs:
       - name: Test
         working-directory: src-tauri
         run: cargo test --locked
+
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - name: Install user-space libclang & Ninja
+        shell: pwsh
+        run: |
+          python -m pip install libclang==18.1.1 ninja
+          $llvm = python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))"
+          echo "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          shared-key: rustcluely-windows-x64
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build installer and portable package
+        run: |
+          npm run desktop:build
+          npm run desktop:package
+      - name: Verify package artifacts
+        shell: pwsh
+        run: .\scripts\verify-package.ps1

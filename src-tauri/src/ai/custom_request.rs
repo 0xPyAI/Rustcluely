@@ -251,12 +251,18 @@ impl CheckedAdvanced {
         }
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             match &self.key_header {
-                KeyHeader::Bearer => builder = builder.bearer_auth(key),
+                KeyHeader::Bearer => {
+                    let value =
+                        crate::config::secrets::bearer_header_value(key).ok_or_else(|| {
+                            advanced_error("the API key has a character that a header cannot have.")
+                        })?;
+                    builder = builder.header(AUTHORIZATION, value);
+                }
                 KeyHeader::Named(name) => {
-                    let mut value = HeaderValue::from_str(key).map_err(|_| {
-                        advanced_error("the API key has a character that a header cannot have.")
-                    })?;
-                    value.set_sensitive(true);
+                    let value =
+                        crate::config::secrets::sensitive_header_value(key).ok_or_else(|| {
+                            advanced_error("the API key has a character that a header cannot have.")
+                        })?;
                     builder = builder.header(name.clone(), value);
                 }
                 KeyHeader::NoKey => {}
@@ -281,6 +287,39 @@ impl CheckedAdvanced {
     /// the key check use it as the time for the whole request.
     pub fn timeout(&self) -> Option<Duration> {
         self.timeout
+    }
+}
+
+fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(text) => crate::config::secrets::zeroize_string(text),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (mut key, mut item) in entries {
+                crate::config::secrets::zeroize_string(&mut key);
+                zeroize_json_value(&mut item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Clears the cloned extra-body fields when the checked request options are
+/// dropped. Header values are owned by the HTTP client types and cannot be
+/// cleared through their safe API; they stay flagged sensitive.
+impl Drop for CheckedAdvanced {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take() {
+            for (mut key, mut value) in body {
+                crate::config::secrets::zeroize_string(&mut key);
+                zeroize_json_value(&mut value);
+            }
+        }
     }
 }
 
@@ -435,6 +474,36 @@ mod tests {
                 .values()
                 .all(|v| v.to_str().is_ok_and(|v| !v.contains("key-123")))
         );
+    }
+
+    #[test]
+    fn invalid_key_characters_return_an_error_instead_of_panicking() {
+        let client = reqwest::Client::new();
+        let bearer = check(&CustomAdvanced::default()).unwrap().apply_headers(
+            client.get("https://llm.internal/v1/models"),
+            Some("bad\r\nkey"),
+        );
+        assert!(bearer.unwrap_err().contains("header"));
+        let named = CustomAdvanced {
+            key_header: CustomKeyHeader::Header,
+            key_header_name: "X-Key".to_string(),
+            ..Default::default()
+        };
+        let named = check(&named).unwrap().apply_headers(
+            client.get("https://llm.internal/v1/models"),
+            Some("bad\r\nkey"),
+        );
+        assert!(named.unwrap_err().contains("header"));
+    }
+
+    #[test]
+    fn zeroize_json_value_clears_nested_strings() {
+        let mut value = serde_json::json!(["secret-item", { "token": "secret-token" }, 7]);
+        zeroize_json_value(&mut value);
+        assert!(!value.to_string().contains("secret"));
+        assert_eq!(value[0], "");
+        assert_eq!(value[1], serde_json::json!({}));
+        assert_eq!(value[2], 7);
     }
 
     #[test]

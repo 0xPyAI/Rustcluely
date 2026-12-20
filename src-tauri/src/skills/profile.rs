@@ -78,8 +78,15 @@ pub fn load_profile(app: &AppHandle) -> CandidateProfile {
 
 pub fn save_profile(app: &AppHandle, profile: &CandidateProfile) -> Result<(), String> {
     let path = profile_path(app)?;
-    let raw = serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())?;
-    let sealed = crate::config::at_rest::seal(&raw)?;
+    let mut raw = serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())?;
+    let sealed = match crate::config::at_rest::seal(&raw) {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            crate::config::secrets::zeroize_bytes(&mut raw);
+            return Err(error);
+        }
+    };
+    crate::config::secrets::zeroize_bytes(&mut raw);
     replace_file(&path, &sealed).map_err(|e| format!("failed saving profile: {e}"))
 }
 

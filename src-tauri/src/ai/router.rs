@@ -214,7 +214,12 @@ where
             latency_ms: None,
         });
 
-        job.check()?;
+        if let Err(err) = job.check() {
+            if let Some(value) = key.as_mut() {
+                crate::config::secrets::zeroize_string(value);
+            }
+            return Err(err);
+        }
         let result = stream_provider_response(
             client,
             route.provider,

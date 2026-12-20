@@ -25,7 +25,7 @@ npm run desktop:check
 
 `desktop:check` runs rustfmt, Clippy with warnings treated as errors, and the Rust tests with the locked dependencies. Run `npm run desktop:dev` to try native windows, hotkeys and file drops. The Vite preview can show the interface without Windows integration.
 
-The `CI` workflow runs `npm audit --audit-level=high`, the frontend check, tests and build, and the Rust formatting, Clippy and test checks. The `CodeQL & Dependency Security` workflow runs CodeQL, `cargo audit`, `cargo deny check` with `deny.toml` and pull request dependency review. `deny.toml` denies yanked crates, wildcard dependencies and unknown registries or Git sources, and it lists the allowed licenses. Keep all third-party workflow actions pinned to a commit SHA.
+The `CI` workflow runs `npm audit --audit-level=high`, the frontend check, tests and build, the Rust formatting, Clippy and test checks, and a package job that builds the installer and portable ZIP and runs `scripts\verify-package.ps1`. The manual `Stealth Evasion Check` workflow runs on `windows-latest`, builds with `--features stealth-test-hook`, runs `scripts\verify-stealth.ps1`, and uploads `stealth-verify.txt`. The `CodeQL & Dependency Security` workflow runs CodeQL, `cargo audit`, `cargo deny check` with `deny.toml` and pull request dependency review. `deny.toml` denies yanked crates, wildcard dependencies and unknown registries or Git sources, and it lists the allowed licenses. Keep all third-party workflow actions pinned to a commit SHA.
 
 For changes to the speech runtime, run `npm run fetch:sherpa-onnx`. The optional Nemotron integration test uses the directory in `NEMOTRON_MODEL_DIR`, including the model's sample WAV. Run `npm run desktop:check -- real_model_gives_the_same_text -- --ignored` to select that test. The separate Gemini Live integration test sends audio to Google and requires explicit test credentials and a suitable sample. Routine checks use simulated responses.
 
@@ -34,12 +34,12 @@ Check changed windows at their sizes in `src-tauri/tauri.conf.json`. Use fiction
 ## Prepare a Windows release
 
 1. Set the same version in the npm and Cargo manifests and lockfiles and in `src-tauri/tauri.conf.json`. The frontend suite checks for drift.
-2. Run `npm run desktop:build` and `npm run desktop:package`. Test the installer and portable archive on Windows. Keep build output and signing files out of Git.
+2. Run `npm run desktop:build` and `npm run desktop:package`, then `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-package.ps1`. Test the installer and portable archive on Windows. Keep build output and signing files out of Git.
 3. In a published repository, the release workflow validates a tag of the form `v<version>`. A manual run defaults to a dry run. A tag push publishes to the repository that runs the workflow. The workflow repeats the audit and test checks, and it attests build provenance for the installer and portable ZIP on tag releases. Verify a download with `gh attestation verify <file> --repo <owner/repo>`.
 
 ### Optional Authenticode signing
 
-`npm run desktop:package` signs `rustcluely.exe` before it builds the portable ZIP, and it signs the NSIS installer. It then checks both signatures with `Get-AuthenticodeSignature`. Signing is optional. Without a certificate, the command still produces unsigned files.
+`npm run desktop:build` runs the `beforeBundleCommand` hook `scripts\prepare-bundle.ps1`. That script generates `HostLauncher.exe` from the scrubbed executable and, when signing variables are set, signs `HostLauncher.exe` with description `UtilityApp` and signs `rustcluely.exe` before NSIS bundles them. `npm run desktop:package` checks or signs `rustcluely.exe`, requires the prebuilt `HostLauncher.exe` to have a valid signature when signing is configured, signs the NSIS installer, builds the portable ZIP, and writes `SHA256SUMS.txt`. `scripts\windows-signing.ps1` holds the shared `signtool.exe` logic and verifies each signature with `Get-AuthenticodeSignature`. Set the signing variables for both `desktop:build` and `desktop:package`; without a certificate, both commands still produce unsigned files. The per-launch shadow copy still loses Authenticode because Rustcluely appends bytes and scrubs metadata; the source executable, neutral launcher and installer carry the signature.
 
 | Value | Use |
 | --- | --- |
@@ -49,7 +49,7 @@ Check changed windows at their sizes in `src-tauri/tauri.conf.json`. Use fiction
 | `RUSTCLUELY_SIGN_THUMBPRINT` | SHA-1 thumbprint of a certificate in the Windows certificate store |
 | `RUSTCLUELY_TIMESTAMP_URL` | Optional timestamp server; the default is `http://timestamp.digicert.com` |
 
-Signing needs `signtool.exe` from the Windows SDK. The script removes a temporary PFX file when it finishes. Authenticode signing is separate from the updater signature below.
+Signing needs `signtool.exe` from the Windows SDK. The helper removes a temporary PFX file when each script finishes. `scripts\verify-package.ps1` requires valid signatures when signing variables are present. Authenticode signing is separate from the updater signature below.
 
 ### Optional signed updates
 

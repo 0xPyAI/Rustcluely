@@ -8,8 +8,8 @@ permissions:
 
 jobs:
   verify:
-    runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 45
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -19,6 +19,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - name: Install user-space libclang & Ninja
+        shell: pwsh
+        run: |
+          python -m pip install libclang==18.1.1 ninja
+          $llvm = python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))"
+          echo "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          shared-key: rustcluely-windows-x64
       - name: Install frontend dependencies
         run: npm ci
       - name: Frontend checks
@@ -28,4 +42,15 @@ jobs:
       - name: Build verification executable
         run: node scripts/desktop.mjs build --features stealth-test-hook
       - name: Verify stealth behavior
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1 2>&1 | Tee-Object -FilePath stealth-verify.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload stealth check log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stealth-verification
+          path: stealth-verify.txt
+          if-no-files-found: warn
+          retention-days: 30

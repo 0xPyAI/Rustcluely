@@ -4,6 +4,7 @@
 ; target folder. The path is read here, when the installer script includes this file: inside a
 ; macro, ${__FILEDIR__} is the folder of the script that inserts the macro.
 !define RUSTCLUELY_SHERPA_DIR "${__FILEDIR__}\..\sherpa-onnx"
+!define RUSTCLUELY_LAUNCHER_FILE "${__FILEDIR__}\..\target\release\HostLauncher.exe"
 !if ! /FileExists "${RUSTCLUELY_SHERPA_DIR}\sherpa-onnx-c-api.dll"
   !error "sherpa-onnx-c-api.dll is missing in ${RUSTCLUELY_SHERPA_DIR}. Run: npm run fetch:sherpa-onnx"
 !endif
@@ -12,6 +13,9 @@
 !endif
 !if ! /FileExists "${RUSTCLUELY_SHERPA_DIR}\onnxruntime-ThirdPartyNotices.txt"
   !error "The license texts are missing in ${RUSTCLUELY_SHERPA_DIR}. Run: npm run fetch:sherpa-onnx"
+!endif
+!if ! /FileExists "${RUSTCLUELY_LAUNCHER_FILE}"
+  !error "HostLauncher.exe is missing in ${RUSTCLUELY_LAUNCHER_FILE}. Run: npm run desktop:build"
 !endif
 
 !macro NSIS_HOOK_PREFINISHPAGE
@@ -51,9 +55,11 @@
   IntOp $3 $3 + $2
   IntFmt $3 "0x%08X" $3
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "$3"
-  ; Create a neutral launcher beside the installed app and retarget any
-  ; shortcut that points at the branded executable.
-  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --make-launcher "$INSTDIR\HostLauncher.exe"' $1
+  ; Install the prebuilt scrubbed launcher. The beforeBundleCommand hook creates
+  ; and optionally signs it before NSIS compiles, so the installed copy can have
+  ; a valid Authenticode signature.
+  SetOutPath "$INSTDIR"
+  File /oname=HostLauncher.exe "${RUSTCLUELY_LAUNCHER_FILE}"
   ${If} ${FileExists} "$INSTDIR\HostLauncher.exe"
     !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     Pop $ShortcutTargetMatches

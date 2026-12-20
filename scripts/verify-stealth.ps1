@@ -76,9 +76,30 @@ if (@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName 
 $settingsFile = Join-Path $roamingRoot 'settings.json'
 if (-not (Test-Path -LiteralPath $settingsFile)) { $settingsFile = Join-Path $legacyRoaming 'settings.json' }
 if (Test-Path -LiteralPath $settingsFile) {
-    $rawSettings = Get-Content -Raw -LiteralPath $settingsFile
-    if ($rawSettings -match '"evasionMode"\s*:\s*false') {
-        throw 'Stealth Evasion is off in settings.json. Turn it on before this check.'
+    Add-Type -AssemblyName System.Security
+    $settingsBytes = [System.IO.File]::ReadAllBytes($settingsFile)
+    $settingsPlain = $settingsBytes
+    $sealedPrefix = [byte[]]@(0x44, 0x50, 0x4C, 0x4F, 0x43, 0x31, 0x00)
+    $isSealed = $settingsBytes.Length -ge $sealedPrefix.Length
+    if ($isSealed) {
+        for ($index = 0; $index -lt $sealedPrefix.Length; $index++) {
+            if ($settingsBytes[$index] -ne $sealedPrefix[$index]) { $isSealed = $false; break }
+        }
+    }
+    if ($isSealed) {
+        try {
+            $payload = [byte[]]($settingsBytes[$sealedPrefix.Length..($settingsBytes.Length - 1)])
+            $settingsPlain = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                $payload, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        } catch {
+            $settingsPlain = $null
+        }
+    }
+    if ($null -ne $settingsPlain) {
+        $rawSettings = [System.Text.Encoding]::UTF8.GetString($settingsPlain)
+        if ($rawSettings -match '"evasionMode"\s*:\s*false') {
+            throw 'Stealth Evasion is off in settings.json. Turn it on before this check.'
+        }
     }
 }
 
@@ -108,6 +129,43 @@ public static class StealthProbe
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint affinity);
     [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int index);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WNDCLASSEXW
+    {
+        public uint cbSize;
+        public uint style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+    public delegate IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern ushort RegisterClassExW(ref WNDCLASSEXW wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool UnregisterClassW(string className, IntPtr hInstance);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateWindowExW(int exStyle, string className, string windowName, int style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(uint color);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int width, int height);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr src, int sx, int sy, uint rop);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    static readonly WndProc MarkerWndProc = new WndProc(DefWindowProcW);
 
     public class WindowInfo
     {
@@ -143,6 +201,111 @@ public static class StealthProbe
                 }
             }
             return true;
+        }
+    }
+
+    public static string ScreenCaptureDiagnostic = "";
+    public static bool ScreenCaptureExcludesOverlay(long overlayHandle)
+    {
+        // Use physical pixels on this thread so window rectangles, the marker
+        // window and screen BitBlt coordinates all use the same DPI space.
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            return ScreenCaptureExcludesOverlayInner(overlayHandle);
+        }
+        finally
+        {
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    static bool ScreenCaptureExcludesOverlayInner(long overlayHandle)
+    {
+        ScreenCaptureDiagnostic = "";
+        IntPtr overlay = new IntPtr(overlayHandle);
+        RECT rect;
+        if (!GetWindowRect(overlay, out rect)) { ScreenCaptureDiagnostic = "GetWindowRect failed"; return false; }
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        if (width < 16 || height < 16) { ScreenCaptureDiagnostic = "small rect " + width + "x" + height; return false; }
+        // The overlay must be topmost so the magenta marker window stays behind it.
+        int overlayEx = GetWindowLongW(overlay, -20);
+        if ((overlayEx & 0x8) == 0) { ScreenCaptureDiagnostic = "overlay not topmost ex=" + overlayEx; return false; }
+        string className = "StealthProbeMarker_" + Guid.NewGuid().ToString("N");
+        IntPtr instance = GetModuleHandleW(null);
+        IntPtr brush = CreateSolidBrush(0x00FF00FF);
+        if (brush == IntPtr.Zero) { ScreenCaptureDiagnostic = "CreateSolidBrush failed"; return false; }
+        WNDCLASSEXW wc = new WNDCLASSEXW();
+        wc.cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEXW));
+        wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(MarkerWndProc);
+        wc.hInstance = instance;
+        wc.hbrBackground = brush;
+        wc.lpszClassName = className;
+        if (RegisterClassExW(ref wc) == 0)
+        {
+            ScreenCaptureDiagnostic = "RegisterClassExW failed err=" + Marshal.GetLastWin32Error();
+            DeleteObject(brush);
+            return false;
+        }
+        IntPtr marker = IntPtr.Zero;
+        IntPtr screenDc = IntPtr.Zero;
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr bitmap = IntPtr.Zero;
+        IntPtr old = IntPtr.Zero;
+        try
+        {
+            marker = CreateWindowExW(0, className, "", unchecked((int)0x90000000), rect.Left, rect.Top, width, height, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+            if (marker == IntPtr.Zero) { ScreenCaptureDiagnostic = "CreateWindowExW failed err=" + Marshal.GetLastWin32Error(); return false; }
+            ShowWindow(marker, 4);
+            UpdateWindow(marker);
+            for (int i = 0; i < 10; i++)
+            {
+                DwmFlush();
+                System.Threading.Thread.Sleep(30);
+            }
+            screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) { ScreenCaptureDiagnostic = "GetDC failed"; return false; }
+            memDc = CreateCompatibleDC(screenDc);
+            bitmap = CreateCompatibleBitmap(screenDc, width, height);
+            if (memDc == IntPtr.Zero || bitmap == IntPtr.Zero) { ScreenCaptureDiagnostic = "CreateCompatible failed"; return false; }
+            old = SelectObject(memDc, bitmap);
+            if (!BitBlt(memDc, 0, 0, width, height, screenDc, rect.Left, rect.Top, 0x40CC0020)) { ScreenCaptureDiagnostic = "BitBlt failed err=" + Marshal.GetLastWin32Error(); return false; }
+            using (Bitmap captured = Bitmap.FromHbitmap(bitmap))
+            {
+                int margin = Math.Min(8, Math.Min(width, height) / 4);
+                int startX = margin;
+                int endX = width - margin - 1;
+                int startY = margin;
+                int endY = height - margin - 1;
+                int stepX = Math.Max(1, (endX - startX) / 10);
+                int stepY = Math.Max(1, (endY - startY) / 2);
+                int samples = 0;
+                int matches = 0;
+                string first = "";
+                for (int y = startY; y <= endY; y += stepY)
+                {
+                    for (int x = startX; x <= endX; x += stepX)
+                    {
+                        Color pixel = captured.GetPixel(x, y);
+                        samples++;
+                        if (pixel.R == 255 && pixel.G == 0 && pixel.B == 255) matches++;
+                        else if (first.Length < 500) first += " (" + x + "," + y + ")=" + pixel.R + "," + pixel.G + "," + pixel.B + "," + pixel.A;
+                    }
+                }
+                ScreenCaptureDiagnostic = "samples=" + samples + " matches=" + matches + " rect=" + rect.Left + "," + rect.Top + "," + width + "," + height + " nonmagenta:" + first;
+                return samples >= 12 && matches == samples;
+            }
+        }
+        finally
+        {
+            if (old != IntPtr.Zero && memDc != IntPtr.Zero) SelectObject(memDc, old);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
+            if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
+            if (marker != IntPtr.Zero) DestroyWindow(marker);
+            UnregisterClassW(className, instance);
+            DeleteObject(brush);
         }
     }
 
@@ -242,6 +405,9 @@ Check ($visibleHost.Count -ge 1) 'HostWindow top-level windows exist'
 Check (@($visibleHost | Where-Object { $_.Title -match $productPattern }).Count -eq 0) 'visible HostWindow titles contain no product name'
 Check (@($visibleHost | Where-Object { $_.Affinity -eq 17 }).Count -eq $visibleHost.Count) 'visible HostWindow windows use WDA_EXCLUDEFROMCAPTURE (17)'
 Check ([StealthProbe]::CaptureIsEmpty([long]$visibleHost[0].Handle)) 'PrintWindow capture of the visible overlay is empty'
+$bitBltExcluded = [StealthProbe]::ScreenCaptureExcludesOverlay([long]$visibleHost[0].Handle)
+Check $bitBltExcluded 'BitBlt screen capture shows the marker behind the overlay (overlay pixels excluded)'
+if (-not $bitBltExcluded) { Write-Host "INFO  BitBlt probe: $([StealthProbe]::ScreenCaptureDiagnostic)" }
 Check (@($windows | Where-Object { $_.Class -eq 'Tauri Window' }).Count -eq 0) 'default Tauri Window class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'Tao Thread Event Target' }).Count -eq 0) 'default Tao event-target class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'EventTargetWindow' -and $_.Visible }).Count -eq 1) 'renamed event-target window exists and is visible'

@@ -70,6 +70,10 @@ jobs:
           TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RUSTCLUELY_SIGN_PFX_BASE64: ${{ secrets.RUSTCLUELY_SIGN_PFX_BASE64 }}
+          RUSTCLUELY_SIGN_PFX_PASSWORD: ${{ secrets.RUSTCLUELY_SIGN_PFX_PASSWORD }}
+          RUSTCLUELY_SIGN_THUMBPRINT: ${{ vars.RUSTCLUELY_SIGN_THUMBPRINT }}
+          RUSTCLUELY_TIMESTAMP_URL: ${{ vars.RUSTCLUELY_TIMESTAMP_URL }}
         run: npm run desktop:build
       - name: Collect installer, portable ZIP and SHA-256 checksums
         env:
@@ -78,6 +82,13 @@ jobs:
           RUSTCLUELY_SIGN_THUMBPRINT: ${{ vars.RUSTCLUELY_SIGN_THUMBPRINT }}
           RUSTCLUELY_TIMESTAMP_URL: ${{ vars.RUSTCLUELY_TIMESTAMP_URL }}
         run: npm run desktop:package
+      - name: Verify package artifacts
+        shell: pwsh
+        env:
+          RUSTCLUELY_SIGN_PFX_BASE64: ${{ secrets.RUSTCLUELY_SIGN_PFX_BASE64 }}
+          RUSTCLUELY_SIGN_PFX_PASSWORD: ${{ secrets.RUSTCLUELY_SIGN_PFX_PASSWORD }}
+          RUSTCLUELY_SIGN_THUMBPRINT: ${{ vars.RUSTCLUELY_SIGN_THUMBPRINT }}
+        run: .\scripts\verify-package.ps1
 
       - name: Prepare signed update manifest
         if: github.ref_type == 'tag' && vars.TAURI_SIGNING_PUBLIC_KEY != ''
@@ -126,7 +137,7 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
-            Run the setup executable or extract the portable ZIP and launch `rustcluely.exe`.
+            Run the setup executable or extract the portable ZIP and launch `HostLauncher.exe` (or `rustcluely.exe`).
             Check the downloaded file with `Get-FileHash -Algorithm SHA256` and compare the result with `SHA256SUMS.txt`.
             When build provenance is available, verify a download with `gh attestation verify <file> --repo ${{ github.repository }}`.
           files: release-artifacts/*.*

@@ -450,8 +450,15 @@ fn replace_with(
 }
 
 fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(store)?;
-    let sealed = crate::config::at_rest::seal(&bytes).map_err(std::io::Error::other)?;
+    let mut bytes = serde_json::to_vec_pretty(store)?;
+    let sealed = match crate::config::at_rest::seal(&bytes) {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            crate::config::secrets::zeroize_bytes(&mut bytes);
+            return Err(std::io::Error::other(error));
+        }
+    };
+    crate::config::secrets::zeroize_bytes(&mut bytes);
     let backup = path.with_added_extension("bak");
     let damaged = path.with_added_extension("damaged");
     if purge {

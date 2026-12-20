@@ -96,7 +96,7 @@ pub struct CustomHeader {
 }
 
 /// Advanced request options of the Custom route. They change only the requests to the Custom
-/// Base URL. They are plain text in settings.json; the API key stays in the credential store.
+/// Base URL. They are stored in sealed settings.json; the API key stays in the credential store.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CustomAdvanced {
@@ -376,12 +376,39 @@ fn recovery_settings() -> AppSettings {
     settings
 }
 
+/// Decodes a saved settings file. Plain legacy files are read as UTF-8; sealed
+/// files are opened for the current Windows user first. Damaged content gives
+/// recovery defaults with every provider route disabled.
+fn decode_saved_settings(raw: &[u8]) -> AppSettings {
+    let plain = crate::config::at_rest::decode_record(raw);
+    match String::from_utf8(plain) {
+        Ok(text) => normalize_loaded_settings(parse_saved_settings(&text)),
+        Err(_) => recovery_settings(),
+    }
+}
+
+/// Serializes and seals settings for the current Windows user. The plaintext
+/// JSON buffer is cleared before returning.
+fn encode_saved_settings(settings: &AppSettings) -> Result<Vec<u8>, String> {
+    let mut serialized = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("failed serializing settings: {e}"))?;
+    let sealed = match crate::config::at_rest::seal(serialized.as_bytes()) {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            crate::config::secrets::zeroize_string(&mut serialized);
+            return Err(error);
+        }
+    };
+    crate::config::secrets::zeroize_string(&mut serialized);
+    Ok(sealed)
+}
+
 pub fn load_settings(app: &AppHandle) -> AppSettings {
     let Ok(path) = settings_file_path(app) else {
         return recovery_settings();
     };
-    match fs::read_to_string(path) {
-        Ok(raw) => normalize_loaded_settings(parse_saved_settings(&raw)),
+    match fs::read(path) {
+        Ok(raw) => decode_saved_settings(&raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
         Err(_) => recovery_settings(),
     }
@@ -447,13 +474,11 @@ fn keep_readable_value(merged: &mut Map<String, Value>, key: &str, value: Value)
 
 pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
     let path = settings_file_path(app)?;
-    let serialized = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("failed serializing settings: {e}"))?;
+    let sealed = encode_saved_settings(settings)?;
     // Toolbar, shortcut and settings windows can save concurrently.
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITER.lock().map_err(|_| "Settings writer unavailable.")?;
-    super::chats::replace_file(&path, serialized.as_bytes())
-        .map_err(|e| format!("failed saving settings: {e}"))
+    super::chats::replace_file(&path, &sealed).map_err(|e| format!("failed saving settings: {e}"))
 }
 
 #[cfg(test)]
@@ -683,6 +708,57 @@ mod tests {
         assert_eq!(loaded.whisper_model, defaults.whisper_model);
         assert_eq!(loaded.typer_wpm, defaults.typer_wpm);
         assert_saved_values_kept(&loaded);
+    }
+
+    #[test]
+    fn settings_are_sealed_at_rest_and_plain_text_legacy_settings_migrate() {
+        let mut settings = AppSettings {
+            coding_language: "rust".to_string(),
+            ..Default::default()
+        };
+        let custom = settings
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == LlmProviderId::Custom)
+            .unwrap();
+        custom.advanced.extra_headers = vec![CustomHeader {
+            name: "X-Secret".to_string(),
+            value: "token-123".to_string(),
+        }];
+        let legacy = serde_json::to_string_pretty(&settings).unwrap();
+        let from_legacy = decode_saved_settings(legacy.as_bytes());
+        assert_eq!(from_legacy.coding_language, "rust");
+        assert_eq!(
+            from_legacy
+                .routes
+                .iter()
+                .find(|r| r.provider == LlmProviderId::Custom)
+                .unwrap()
+                .advanced
+                .extra_headers[0]
+                .value,
+            "token-123"
+        );
+
+        let sealed = encode_saved_settings(&settings).unwrap();
+        assert!(crate::config::at_rest::is_sealed(&sealed));
+        assert!(!sealed.windows(9).any(|w| w == b"token-123"));
+        let reopened = decode_saved_settings(&sealed);
+        assert_eq!(reopened.coding_language, "rust");
+        assert_eq!(
+            reopened
+                .routes
+                .iter()
+                .find(|r| r.provider == LlmProviderId::Custom)
+                .unwrap()
+                .advanced
+                .extra_headers[0]
+                .value,
+            "token-123"
+        );
+
+        let damaged = decode_saved_settings(b"DPLOC1\0not-a-valid-blob");
+        assert!(damaged.routes.iter().all(|route| !route.enabled));
     }
 
     #[test]

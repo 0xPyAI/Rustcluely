@@ -1,7 +1,7 @@
 # Assemble a Windows x64 release from a completed desktop:build.
-# Optional Authenticode signing: set RUSTCLUELY_SIGN_PFX (path to a PFX file) or
-# RUSTCLUELY_SIGN_PFX_BASE64 (base64-encoded PFX) with RUSTCLUELY_SIGN_PFX_PASSWORD,
-# or set RUSTCLUELY_SIGN_THUMBPRINT to use a certificate from the Windows store.
+# Optional Authenticode signing uses the shared scripts/windows-signing.ps1
+# environment variables. Set them for both desktop:build and desktop:package
+# so the installer embeds a signed HostLauncher.exe.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $package = Get-Content -Raw -LiteralPath "$root\package.json" | ConvertFrom-Json
@@ -13,60 +13,18 @@ $stem = "Rustcluely_${version}_x64"
 $installer = "$stem-setup.exe"
 $portable = "$stem-portable.zip"
 
-function Find-SignTool {
-    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-    if (Test-Path -LiteralPath $kits) {
-        $found = Get-ChildItem -LiteralPath $kits -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-        if ($found) { return $found.FullName }
-    }
-    return $null
-}
-
-$tempPfx = $null
+. (Join-Path $PSScriptRoot 'windows-signing.ps1')
+$signing = $null
 try {
-    $signPfx = $env:RUSTCLUELY_SIGN_PFX
-    if ($env:RUSTCLUELY_SIGN_PFX_BASE64) {
-        $tempPfx = Join-Path ([IO.Path]::GetTempPath()) ("rustcluely-sign-" + [Guid]::NewGuid().ToString('N') + ".pfx")
-        [IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($env:RUSTCLUELY_SIGN_PFX_BASE64))
-        $signPfx = $tempPfx
-    }
-    $signThumbprint = $env:RUSTCLUELY_SIGN_THUMBPRINT
-    $signingRequested = [bool]($signPfx -or $signThumbprint)
-    $signTool = $null
-    $timestampUrl = 'http://timestamp.digicert.com'
-    if ($env:RUSTCLUELY_TIMESTAMP_URL) { $timestampUrl = $env:RUSTCLUELY_TIMESTAMP_URL }
-    if ($signingRequested) {
-        $signTool = Find-SignTool
-        if (-not $signTool) { throw 'Authenticode signing was requested, but signtool.exe was not found.' }
-    }
-
-    function Invoke-AuthenticodeSign([string]$Path) {
-        $signArgs = @('sign', '/fd', 'SHA256', '/tr', $timestampUrl, '/td', 'SHA256', '/d', 'Rustcluely')
-        if ($signPfx) {
-            $signArgs += @('/f', $signPfx)
-            if ($env:RUSTCLUELY_SIGN_PFX_PASSWORD) { $signArgs += @('/p', $env:RUSTCLUELY_SIGN_PFX_PASSWORD) }
-        } else {
-            $signArgs += @('/sha1', $signThumbprint)
-        }
-        $signArgs += $Path
-        & $signTool @signArgs
-        if ($LASTEXITCODE -ne 0) { throw "signtool.exe failed for $Path (exit $LASTEXITCODE)." }
-        $signature = Get-AuthenticodeSignature -LiteralPath $Path
-        if ($signature.Status -ne 'Valid') {
-            throw "Signature check failed for $Path`: $($signature.Status) $($signature.StatusMessage)"
-        }
-    }
+    $signing = New-WindowsSigningContext -Description 'Rustcluely'
 
     $app = Get-Item -LiteralPath "$release\rustcluely.exe"
     if ($app.VersionInfo.ProductVersion -ne $version -or $app.VersionInfo.ProductName -ne 'Rustcluely') {
         throw 'The desktop executable does not match package.json. Run npm run desktop:build first.'
     }
-    if ($signingRequested) { Invoke-AuthenticodeSign $app.FullName }
+    if ($signing.Requested -and -not (Test-WindowsAuthenticodeSignature -Path $app.FullName)) {
+        Invoke-WindowsAuthenticodeSign -Context $signing -Path $app.FullName
+    }
 
     $files = @(
         $app.FullName
@@ -86,16 +44,23 @@ try {
     $unpacked = "$destination\portable"
     New-Item -Path $unpacked -ItemType Directory -Force | Out-Null
     Copy-Item -LiteralPath $files -Destination $unpacked -Force
-    # Build a neutral launcher with scrubbed metadata for later launches.
+
+    # The launcher was generated and optionally signed by the beforeBundleCommand
+    # hook so the installer and portable ZIP contain the same signed binary.
+    $prebuiltLauncher = "$release\HostLauncher.exe"
     $neutralLauncher = "$unpacked\HostLauncher.exe"
-    $maker = Start-Process -FilePath $app.FullName -ArgumentList @('--make-launcher', $neutralLauncher) -Wait -PassThru
-    if ($maker.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $neutralLauncher)) {
-        throw 'Could not create the neutral HostLauncher.exe for the portable package.'
+    if (-not (Test-Path -LiteralPath $prebuiltLauncher)) {
+        throw 'HostLauncher.exe is missing from the release folder. Run npm run desktop:build first.'
     }
+    if ($signing.Requested -and -not (Test-WindowsAuthenticodeSignature -Path $prebuiltLauncher)) {
+        throw 'HostLauncher.exe is not signed. Set the signing variables for npm run desktop:build so the installer embeds a signed launcher.'
+    }
+    Copy-Item -LiteralPath $prebuiltLauncher -Destination $neutralLauncher -Force
     $files += $neutralLauncher
+
     $installerPath = "$destination\$installer"
     Copy-Item -LiteralPath "$release\bundle\nsis\$installer" -Destination $installerPath -Force
-    if ($signingRequested) { Invoke-AuthenticodeSign $installerPath }
+    if ($signing.Requested) { Invoke-WindowsAuthenticodeSign -Context $signing -Path $installerPath }
     # Only include the verified file list in the archive, even if users keep extra files in portable.
     Compress-Archive -LiteralPath $files -DestinationPath "$destination\$portable" -Force
 
@@ -106,7 +71,5 @@ try {
     $checksums | Set-Content -LiteralPath "$destination\SHA256SUMS.txt" -Encoding ASCII
     $checksums
 } finally {
-    if ($tempPfx -and (Test-Path -LiteralPath $tempPfx)) {
-        Remove-Item -LiteralPath $tempPfx -Force
-    }
+    Close-WindowsSigningContext -Context $signing
 }

@@ -300,11 +300,15 @@ impl PipelineRuntime {
             _ => {}
         }
 
-        // Gemini Live streams with the same key as the Gemini AI route.
-        let gemini_live_key = match settings.stt_engine {
-            SttEngineMode::GeminiLive => Some(secrets::load_api_key("gemini").ok_or_else(|| {
-                "Gemini Live needs a Gemini API key in Settings -> AI Models (or switch to Offline Voice).".to_string()
-            })?),
+        // Gemini Live streams with the same key as the Gemini AI route. Move the key into
+        // the config before any later error path, so Drop clears it if capture start fails.
+        let gemini_live_config = match settings.stt_engine {
+            SttEngineMode::GeminiLive => Some(GeminiLiveConfig::from_settings(
+                secrets::load_api_key("gemini").ok_or_else(|| {
+                    "Gemini Live needs a Gemini API key in Settings -> AI Models (or switch to Offline Voice).".to_string()
+                })?,
+                &settings,
+            )),
             _ => None,
         };
 
@@ -333,8 +337,7 @@ impl PipelineRuntime {
             };
             capture.start(mic_on, loopback_on)?;
 
-            if let Some(api_key) = gemini_live_key {
-                let config = GeminiLiveConfig::from_settings(api_key, &settings);
+            if let Some(config) = gemini_live_config {
                 let sources = [
                     (mic_on, AudioSourceKind::Microphone),
                     (loopback_on, AudioSourceKind::Loopback),
