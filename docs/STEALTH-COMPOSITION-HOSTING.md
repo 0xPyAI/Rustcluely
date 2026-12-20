@@ -53,6 +53,32 @@ Windows backend plus regression testing of all five overlay windows.
 3. **Replace the renderer.** A native renderer would remove WebView2 classes but
    is a full rewrite of the Svelte UI layer.
 
+## Spike result (2026-12-20)
+
+`spikes/composition-hosting` is a minimal Win32 WebView2 composition probe. It
+creates a DirectComposition target and visual, then calls
+`ICoreWebView2Environment3::CreateCoreWebView2CompositionController`, and sets
+the composition visual as the root visual target.
+
+Observed on this PC with WebView2 Runtime 159.0.4402.55:
+
+- Composition controller creation succeeded, and the returned object cast to
+  `ICoreWebView2Controller`.
+- The host window's `EnumChildWindows` tree held only one zero-size
+  `Chrome_WidgetWin_0` child owned by the host process.
+- The other classes did **not** disappear. They moved out of the host child
+  tree into a top-level `Chrome_WidgetWin_1` window owned by the
+  `msedgewebview2.exe` browser process at the host rectangle. Its children were
+  visible `Chrome_RenderWidgetHostHWND` and `Intermediate D3D Window` windows.
+- Calling `ShowWindow(browser_hwnd, SW_HIDE)` on the browser-process top-level
+  window made it invisible, but it still exists in the global window list.
+
+Conclusion: composition hosting detaches the classes from the overlay window
+instead of eliminating them. A full wry fork would still leave cross-process
+Chromium window classes detectable, now as top-level browser windows unless
+hidden, and would still need mouse, pointer, cursor, keyboard and focus
+forwarding. It is not a complete fix for this detection route.
+
 ## Items already closed in code
 
 - Frontend bundle and shadow executable contain no product-name literal; the
