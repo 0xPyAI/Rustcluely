@@ -362,6 +362,9 @@ fn show_existing_instance(app: &AppHandle) {
 }
 
 pub fn run() {
+    if platform::windows::evasion::handle_launcher_cli() {
+        return;
+    }
     config::paths::migrate_legacy_install();
     let Some(instance) = platform::windows::evasion::launch_handoff() else {
         std::process::exit(0);

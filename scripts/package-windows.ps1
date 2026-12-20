@@ -86,6 +86,13 @@ try {
     $unpacked = "$destination\portable"
     New-Item -Path $unpacked -ItemType Directory -Force | Out-Null
     Copy-Item -LiteralPath $files -Destination $unpacked -Force
+    # Build a neutral launcher with scrubbed metadata for later launches.
+    $neutralLauncher = "$unpacked\HostLauncher.exe"
+    $maker = Start-Process -FilePath $app.FullName -ArgumentList @('--make-launcher', $neutralLauncher) -Wait -PassThru
+    if ($maker.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $neutralLauncher)) {
+        throw 'Could not create the neutral HostLauncher.exe for the portable package.'
+    }
+    $files += $neutralLauncher
     $installerPath = "$destination\$installer"
     Copy-Item -LiteralPath "$release\bundle\nsis\$installer" -Destination $installerPath -Force
     if ($signingRequested) { Invoke-AuthenticodeSign $installerPath }

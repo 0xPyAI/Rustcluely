@@ -34,10 +34,34 @@
   IntOp $3 $3 + $2
   IntFmt $3 "0x%08X" $3
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "$3"
+  ; Create a neutral launcher beside the installed app and retarget any
+  ; shortcut that points at the branded executable.
+  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --make-launcher "$INSTDIR\HostLauncher.exe"' $1
+  ${If} ${FileExists} "$INSTDIR\HostLauncher.exe"
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro SetShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\HostLauncher.exe"
+    ${EndIf}
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro SetShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\HostLauncher.exe"
+    ${EndIf}
+    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro SetShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\HostLauncher.exe"
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; Remove the Nemotron runtime, then the install folder if it is now empty.
+  ; Remove the Nemotron runtime and neutral launcher, then the install folder if it is now empty.
+  Delete "$INSTDIR\HostLauncher.exe"
+  Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  Delete "$DESKTOP\${PRODUCTNAME}.lnk"
   Delete "$INSTDIR\sherpa-onnx-c-api.dll"
   Delete "$INSTDIR\onnxruntime.dll"
   Delete "$INSTDIR\sherpa-onnx-LICENSE.txt"

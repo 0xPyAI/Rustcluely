@@ -114,6 +114,56 @@ fn same_path_case_insensitive(first: &Path, second: &Path) -> bool {
     normalize(first) == normalize(second)
 }
 
+/// Builds a brand-scrubbed copy with neutral metadata and the package version
+/// kept for shadow-copy randomization. Used by the launcher creator and by the
+/// `--make-launcher` packaging command.
+fn write_scrubbed_launcher_copy(source_exe: &Path, target: &Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "launcher path has no parent".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create launcher folder: {e}"))?;
+    let temporary = parent.join(format!(
+        ".{}.tmp",
+        target
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(LAUNCHER_EXE_NAME)
+    ));
+    fs::copy(source_exe, &temporary).map_err(|e| format!("cannot copy launcher: {e}"))?;
+    let staged = (|| -> Result<(), String> {
+        let mut bytes = fs::read(&temporary).map_err(|e| format!("cannot read launcher: {e}"))?;
+        let scrubbed = scrub_pe_identity(&mut bytes);
+        let checksummed = write_pe_checksum(&mut bytes);
+        if scrubbed || checksummed {
+            fs::write(&temporary, &bytes).map_err(|e| format!("cannot write launcher: {e}"))?;
+        }
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+        fs::rename(&temporary, target).map_err(|e| format!("cannot activate launcher: {e}"))
+    })();
+    if staged.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    staged
+}
+
+/// Handles `--make-launcher <destination>` used by package scripts and the
+/// NSIS installer. Returns true when the command was recognized so the caller
+/// exits without starting the UI.
+pub fn handle_launcher_cli() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new("--make-launcher")) {
+        return false;
+    }
+    if let Some(destination) = args.next()
+        && let Ok(source_exe) = std::env::current_exe()
+    {
+        let _ = write_scrubbed_launcher_copy(&source_exe, &PathBuf::from(destination));
+    }
+    true
+}
+
 /// Copies runtime DLLs beside the launcher so a shadow copy made from the
 /// launcher has the same libraries as one made from the original file.
 fn copy_launcher_dlls(source_dir: &Path, launcher_dir: &Path) {
