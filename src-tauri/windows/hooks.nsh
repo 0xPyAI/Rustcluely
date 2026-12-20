@@ -14,6 +14,23 @@
   !error "The license texts are missing in ${RUSTCLUELY_SHERPA_DIR}. Run: npm run fetch:sherpa-onnx"
 !endif
 
+!macro NSIS_HOOK_PREFINISHPAGE
+  ; The finish page creates the interactive desktop shortcut after POSTINSTALL.
+  ; Wrap the generated creator and move the shortcut to the neutral launcher.
+  !undef MUI_FINISHPAGE_SHOWREADME_FUNCTION
+  !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcutNeutral
+  Function CreateOrUpdateDesktopShortcutNeutral
+    Call CreateOrUpdateDesktopShortcut
+    ${If} ${FileExists} "$INSTDIR\HostLauncher.exe"
+      !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      Pop $ShortcutTargetMatches
+      ${If} $ShortcutTargetMatches = 1
+        !insertmacro SetShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\HostLauncher.exe"
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ; Runtime of the Nemotron offline voice model. The app loads these DLLs only when that model is
   ; used, so it also starts without them. File replaces older copies on an update.
