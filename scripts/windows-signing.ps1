@@ -71,16 +71,25 @@ function Invoke-WindowsAuthenticodeSign {
     $signArgs += $Path
     & $Context.SignTool @signArgs
     if ($LASTEXITCODE -ne 0) { throw "signtool.exe failed for $Path (exit $LASTEXITCODE)." }
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne 'Valid') {
-        throw "Signature check failed for $Path`: $($signature.Status) $($signature.StatusMessage)"
+    if (-not (Test-WindowsAuthenticodeSignature -Path $Path -Context $Context)) {
+        throw "Signature check failed for $Path."
     }
 }
 
 function Test-WindowsAuthenticodeSignature {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        $Context
+    )
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
-    return (Get-AuthenticodeSignature -LiteralPath $Path).Status -eq 'Valid'
+    $signTool = if ($Context -and $Context.SignTool) { $Context.SignTool } else { Find-SignTool }
+    if (-not $signTool) { return $false }
+    # Verify with signtool itself so verification does not depend on PowerShell
+    # security module autoloading when launched from a PowerShell 7 parent.
+    $verifyOutput = & $signTool verify /pa /q $Path 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0) { return $true }
+    Write-Verbose $verifyOutput
+    return $false
 }
 
 function Close-WindowsSigningContext {

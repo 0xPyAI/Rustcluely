@@ -22,6 +22,7 @@ if ((Test-Path -LiteralPath $systemModulePath) -and (($env:PSModulePath -split '
 }
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ArtifactsDir) { $ArtifactsDir = Join-Path $repoRoot 'release-artifacts' }
+. (Join-Path $PSScriptRoot 'windows-signing.ps1')
 if (-not (Test-Path -LiteralPath $ArtifactsDir)) {
     throw "Artifacts folder not found: $ArtifactsDir"
 }
@@ -114,8 +115,7 @@ if (Test-Path -LiteralPath $portablePath) {
                 $utf16Brand = [regex]::Matches($latin, $utf16Pattern).Count
                 Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "portable HostLauncher has no product string ($asciiBrand ASCII, $utf16Brand UTF-16)"
                 if ($signingConfigured) {
-                    $launcherSignature = Get-AuthenticodeSignature -LiteralPath $launcherPath
-                    Check ($launcherSignature.Status -eq 'Valid') "portable HostLauncher signature is valid ($($launcherSignature.Status))"
+                    Check (Test-WindowsAuthenticodeSignature -Path $launcherPath) 'portable HostLauncher signature is valid'
                 }
             }
             $appEntry = $zip.GetEntry('rustcluely.exe')
@@ -123,8 +123,7 @@ if (Test-Path -LiteralPath $portablePath) {
                 $appPath = Join-Path $temp 'rustcluely.exe'
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($appEntry, $appPath, $true)
                 if ($signingConfigured) {
-                    $appSignature = Get-AuthenticodeSignature -LiteralPath $appPath
-                    Check ($appSignature.Status -eq 'Valid') "portable rustcluely.exe signature is valid ($($appSignature.Status))"
+                    Check (Test-WindowsAuthenticodeSignature -Path $appPath) 'portable rustcluely.exe signature is valid'
                 }
             }
         } finally {
@@ -137,8 +136,7 @@ if (Test-Path -LiteralPath $portablePath) {
 
 if (Test-Path -LiteralPath $installerPath) {
     if ($signingConfigured) {
-        $installerSignature = Get-AuthenticodeSignature -LiteralPath $installerPath
-        Check ($installerSignature.Status -eq 'Valid') "installer signature is valid ($($installerSignature.Status))"
+        Check (Test-WindowsAuthenticodeSignature -Path $installerPath) 'installer signature is valid'
     } else {
         Write-Host 'INFO  Authenticode signing is not configured; signatures are not required.'
     }
