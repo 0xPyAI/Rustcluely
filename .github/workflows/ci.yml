@@ -85,7 +85,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-            -Subject 'CN=Rustcluely CI Test Signing' -KeyUsage DigitalSignature `
+            -Subject 'CN=Vendor CI Test Signing' -KeyUsage DigitalSignature `
             -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
             -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(2)
           $plain = [Guid]::NewGuid().ToString('N') + 'Aa1'

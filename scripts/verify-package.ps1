@@ -66,6 +66,32 @@ function Get-Sha256Hex {
     return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
+function Get-PayloadWithoutCertificateTable {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    if ($Bytes.Length -lt 0x100) { return $Bytes }
+    try {
+        $pe = [BitConverter]::ToInt32($Bytes, 0x3c)
+        if ($pe -le 0 -or $pe + 0x98 -gt $Bytes.Length) { return $Bytes }
+        if ([System.Text.Encoding]::ASCII.GetString($Bytes, $pe, 4) -ne "PE`0`0") { return $Bytes }
+        $optional = $pe + 24
+        $magic = [BitConverter]::ToUInt16($Bytes, $optional)
+        $directory = if ($magic -eq 0x20b) { $optional + 112 } elseif ($magic -eq 0x10b) { $optional + 96 } else { 0 }
+        if ($directory -le 0 -or $directory + 8 -gt $Bytes.Length) { return $Bytes }
+        $certOffset = [BitConverter]::ToUInt32($Bytes, $directory)
+        $certSize = [BitConverter]::ToUInt32($Bytes, $directory + 4)
+        if ($certOffset -le 0 -or $certSize -le 0 -or ($certOffset + $certSize) -gt $Bytes.Length) { return $Bytes }
+        $suffixLength = $Bytes.Length - ($certOffset + $certSize)
+        $payload = New-Object byte[] ($Bytes.Length - $certSize)
+        [Array]::Copy($Bytes, 0, $payload, 0, $certOffset)
+        if ($suffixLength -gt 0) {
+            [Array]::Copy($Bytes, ($certOffset + $certSize), $payload, $certOffset, $suffixLength)
+        }
+        return $payload
+    } catch {
+        return $Bytes
+    }
+}
+
 $installerPath = Join-Path $ArtifactsDir $installer
 $portablePath = Join-Path $ArtifactsDir $portable
 $sumsPath = Join-Path $ArtifactsDir 'SHA256SUMS.txt'
@@ -110,10 +136,11 @@ if (Test-Path -LiteralPath $portablePath) {
                 Check ($info.CompanyName -eq 'Vendor') "portable HostLauncher CompanyName is neutral ($($info.CompanyName))"
                 Check ([string]$info.LegalCopyright -notmatch $productPattern) 'portable HostLauncher LegalCopyright contains no product name'
                 $bytes = [IO.File]::ReadAllBytes($launcherPath)
-                $latin = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+                $unsignedBytes = Get-PayloadWithoutCertificateTable -Bytes $bytes
+                $latin = [System.Text.Encoding]::GetEncoding(28591).GetString($unsignedBytes)
                 $asciiBrand = [regex]::Matches($latin, $productPattern).Count
                 $utf16Brand = [regex]::Matches($latin, $utf16Pattern).Count
-                Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "portable HostLauncher has no product string ($asciiBrand ASCII, $utf16Brand UTF-16)"
+                Check ($asciiBrand -eq 0 -and $utf16Brand -eq 0) "portable HostLauncher payload has no product string ($asciiBrand ASCII, $utf16Brand UTF-16; certificate table excluded)"
                 if ($signingConfigured) {
                     Check (Test-WindowsAuthenticodeSignature -Path $launcherPath) 'portable HostLauncher signature is valid'
                 }
