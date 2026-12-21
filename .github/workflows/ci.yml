@@ -92,12 +92,12 @@ jobs:
           $password = ConvertTo-SecureString -String $plain -AsPlainText -Force
           $pfxPath = Join-Path $env:RUNNER_TEMP 'ci-signing.pfx'
           Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $password | Out-Null
-          # Adding to CurrentUser\CA trusts the self-signed code-signing cert
-          # for chain building without the CurrentUser\Root UI prompt.
-          $ca = New-Object System.Security.Cryptography.X509Certificates.X509Store('CA', 'CurrentUser')
-          $ca.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-          $ca.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]$cert)
-          $ca.Close()
+          # GitHub-hosted Windows runners are elevated. Import into the machine
+          # Root store, which trusts the self-signed cert without the CurrentUser
+          # Root confirmation dialog.
+          $cerPath = Join-Path $env:RUNNER_TEMP 'ci-signing.cer'
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
           "RUSTCLUELY_SIGN_PFX_BASE64=$([Convert]::ToBase64String([IO.File]::ReadAllBytes($pfxPath)))" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
           "RUSTCLUELY_SIGN_PFX_PASSWORD=$plain" |

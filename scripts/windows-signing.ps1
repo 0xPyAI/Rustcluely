@@ -55,6 +55,22 @@ function New-WindowsSigningContext {
     }
 }
 
+function Invoke-SignToolCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$Tool,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Tool @Arguments 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    [pscustomobject]@{ ExitCode = $code; Output = $output.Trim() }
+}
+
 function Invoke-WindowsAuthenticodeSign {
     param(
         [Parameter(Mandatory = $true)]$Context,
@@ -69,8 +85,10 @@ function Invoke-WindowsAuthenticodeSign {
         $signArgs += @('/sha1', $Context.Thumbprint)
     }
     $signArgs += $Path
-    & $Context.SignTool @signArgs
-    if ($LASTEXITCODE -ne 0) { throw "signtool.exe failed for $Path (exit $LASTEXITCODE)." }
+    $result = Invoke-SignToolCommand -Tool $Context.SignTool -Arguments $signArgs
+    if ($result.ExitCode -ne 0) {
+        throw "signtool.exe failed for $Path (exit $($result.ExitCode)): $($result.Output)"
+    }
     if (-not (Test-WindowsAuthenticodeSignature -Path $Path -Context $Context)) {
         throw "Signature check failed for $Path."
     }
@@ -86,9 +104,9 @@ function Test-WindowsAuthenticodeSignature {
     if (-not $signTool) { return $false }
     # Verify with signtool itself so verification does not depend on PowerShell
     # security module autoloading when launched from a PowerShell 7 parent.
-    $verifyOutput = & $signTool verify /pa /q $Path 2>&1 | Out-String
-    if ($LASTEXITCODE -eq 0) { return $true }
-    Write-Verbose $verifyOutput
+    $result = Invoke-SignToolCommand -Tool $signTool -Arguments @('verify', '/pa', '/q', $Path)
+    if ($result.ExitCode -eq 0) { return $true }
+    Write-Verbose $result.Output
     return $false
 }
 
