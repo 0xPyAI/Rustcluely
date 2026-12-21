@@ -197,10 +197,11 @@ pub fn save_candidate_profile(
 pub fn save_skill_prompt(
     app: AppHandle,
     skill_id: String,
-    markdown: String,
+    mut markdown: String,
 ) -> Result<String, String> {
-    let path = save_custom_skill(&app, &skill_id, &markdown)?;
-    Ok(path.to_string_lossy().into_owned())
+    let result = save_custom_skill(&app, &skill_id, &markdown);
+    secrets::zeroize_string(&mut markdown);
+    result.map(|path| path.to_string_lossy().into_owned())
 }
 #[cfg(test)]
 mod tests {

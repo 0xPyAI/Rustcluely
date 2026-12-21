@@ -118,6 +118,15 @@ if (Test-Path -LiteralPath $portablePath) {
                     Check ($launcherSignature.Status -eq 'Valid') "portable HostLauncher signature is valid ($($launcherSignature.Status))"
                 }
             }
+            $appEntry = $zip.GetEntry('rustcluely.exe')
+            if ($null -ne $appEntry) {
+                $appPath = Join-Path $temp 'rustcluely.exe'
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($appEntry, $appPath, $true)
+                if ($signingConfigured) {
+                    $appSignature = Get-AuthenticodeSignature -LiteralPath $appPath
+                    Check ($appSignature.Status -eq 'Valid') "portable rustcluely.exe signature is valid ($($appSignature.Status))"
+                }
+            }
         } finally {
             $zip.Dispose()
         }

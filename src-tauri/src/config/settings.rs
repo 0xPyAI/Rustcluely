@@ -3,7 +3,7 @@ use crate::stt::gemini_live::DEFAULT_GEMINI_LIVE_MODEL;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 use tracing::warn;
 
@@ -403,15 +403,21 @@ fn encode_saved_settings(settings: &AppSettings) -> Result<Vec<u8>, String> {
     Ok(sealed)
 }
 
-pub fn load_settings(app: &AppHandle) -> AppSettings {
-    let Ok(path) = settings_file_path(app) else {
-        return recovery_settings();
-    };
+/// Loads settings from `path`. Missing files give defaults; damaged or
+/// unreadable files give recovery defaults with every provider route disabled.
+pub fn load_settings_from_path(path: &Path) -> AppSettings {
     match fs::read(path) {
         Ok(raw) => decode_saved_settings(&raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
         Err(_) => recovery_settings(),
     }
+}
+
+pub fn load_settings(app: &AppHandle) -> AppSettings {
+    let Ok(path) = settings_file_path(app) else {
+        return recovery_settings();
+    };
+    load_settings_from_path(&path)
 }
 
 /// Reads the text of a saved settings file.
@@ -472,13 +478,90 @@ fn keep_readable_value(merged: &mut Map<String, Value>, key: &str, value: Value)
     warn!(setting = %key, "this version cannot read a saved setting; using its default");
 }
 
-pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
-    let path = settings_file_path(app)?;
+/// Saves sealed settings to `path`. Toolbar, shortcut and settings windows can
+/// save concurrently through the shared writer lock.
+pub fn save_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let sealed = encode_saved_settings(settings)?;
     // Toolbar, shortcut and settings windows can save concurrently.
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITER.lock().map_err(|_| "Settings writer unavailable.")?;
-    super::chats::replace_file(&path, &sealed).map_err(|e| format!("failed saving settings: {e}"))
+    super::chats::replace_file(path, &sealed).map_err(|e| format!("failed saving settings: {e}"))
+}
+
+pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    save_settings_to_path(&settings_file_path(app)?, settings)
+}
+
+#[cfg(feature = "stealth-test-hook")]
+fn run_settings_roundtrip_check(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create probe dir: {e}"))?;
+    let path = dir.join("settings.json");
+    let probe = AppSettings {
+        coding_language: "rust".to_string(),
+        typer_delay_secs: 9,
+        typer_wpm: 77,
+        ..Default::default()
+    };
+    let mut legacy =
+        serde_json::to_vec_pretty(&probe).map_err(|e| format!("serialize legacy probe: {e}"))?;
+    fs::write(&path, &legacy).map_err(|e| format!("write legacy probe: {e}"))?;
+    crate::config::secrets::zeroize_bytes(&mut legacy);
+    if crate::config::at_rest::is_sealed(
+        &fs::read(&path).map_err(|e| format!("read legacy probe: {e}"))?,
+    ) {
+        return Err("legacy probe unexpectedly started sealed".to_string());
+    }
+    let loaded = load_settings_from_path(&path);
+    if loaded.coding_language != "rust" || loaded.typer_delay_secs != 9 || loaded.typer_wpm != 77 {
+        return Err("legacy plain-text settings did not load".to_string());
+    }
+    save_settings_to_path(&path, &loaded)?;
+    let stored = fs::read(&path).map_err(|e| format!("read sealed probe: {e}"))?;
+    if !crate::config::at_rest::is_sealed(&stored) {
+        return Err("settings file was not sealed after save".to_string());
+    }
+    if stored
+        .windows(b"codingLanguage".len())
+        .any(|window| window == b"codingLanguage")
+    {
+        return Err("sealed settings file contains plaintext JSON".to_string());
+    }
+    let reloaded = load_settings_from_path(&path);
+    if reloaded.coding_language != "rust"
+        || reloaded.typer_delay_secs != 9
+        || reloaded.typer_wpm != 77
+    {
+        return Err("sealed settings did not reload".to_string());
+    }
+    fs::write(
+        dir.join("report.txt"),
+        format!(
+            "ok=true\nloaded_language={}\nloaded_delay={}\nloaded_wpm={}\nsealed=true\nreloaded=true\n",
+            reloaded.coding_language, reloaded.typer_delay_secs, reloaded.typer_wpm
+        ),
+    )
+    .map_err(|e| format!("write settings probe report: {e}"))?;
+    Ok(())
+}
+
+/// Handles `--settings-roundtrip-check <dir>` in verification builds. It
+/// writes a legacy plain-text settings file, loads it, saves it sealed, and
+/// reloads it through the production path helpers without touching user data.
+#[cfg(feature = "stealth-test-hook")]
+pub fn handle_settings_roundtrip_cli() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--settings-roundtrip-check")) {
+        return false;
+    }
+    let dir = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("rustcluely-settings-roundtrip"));
+    if let Err(error) = run_settings_roundtrip_check(&dir) {
+        let _ = fs::write(dir.join("report.txt"), format!("ok=false\nerror={error}\n"));
+        std::process::exit(1);
+    }
+    true
 }
 
 #[cfg(test)]

@@ -5,4 +5,6 @@ pub mod evasion;
 pub mod ocr;
 pub mod single_instance;
 pub mod stealth;
+#[cfg(feature = "stealth-test-hook")]
+pub mod stealth_probe;
 pub mod typer;

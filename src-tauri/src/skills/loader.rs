@@ -1,7 +1,18 @@
 use crate::config::chats::replace_file;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::AppHandle;
+
+fn read_custom_skill(path: &Path) -> Option<String> {
+    let stored = fs::read(path).ok()?;
+    let plain = crate::config::at_rest::decode_record(&stored);
+    let text = String::from_utf8(plain).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn seal_custom_skill(markdown: &str) -> Result<Vec<u8>, String> {
+    crate::config::at_rest::seal(markdown.as_bytes())
+}
 
 fn is_pseudocode_lang(lang: &str) -> bool {
     matches!(
@@ -77,8 +88,7 @@ pub fn resolve_system_prompt(
         .map(|_| crate::config::paths::config_dir())
         .map(|dir| dir.join("skills").join(format!("{skill_id}.md")))
         .filter(|p| p.is_file())
-        .and_then(|p| fs::read_to_string(p).ok())
-        .filter(|s| !s.trim().is_empty());
+        .and_then(|p| read_custom_skill(&p));
 
     let mut prompt =
         custom_override.unwrap_or_else(|| builtin_skill_prompt(skill_id, coding_language));
@@ -107,8 +117,8 @@ pub fn save_custom_skill(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
     let path = dir.join(format!("{safe_id}.md"));
-    replace_file(&path, markdown.as_bytes())
-        .map_err(|e| format!("failed writing custom skill: {e}"))?;
+    let sealed = seal_custom_skill(markdown)?;
+    replace_file(&path, &sealed).map_err(|e| format!("failed writing custom skill: {e}"))?;
     Ok(path)
 }
 
@@ -145,5 +155,36 @@ mod tests {
         assert!(out.contains("STAR"));
         assert!(out.contains("Built distributed Rust audio engine"));
         assert!(out.contains("NEVER write `#`, `//`"));
+    }
+
+    #[test]
+    fn custom_skill_files_load_legacy_plaintext_and_sealed_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcluely-skill-seal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("legacy.md");
+        fs::write(&legacy, "legacy skill prompt").unwrap();
+        assert_eq!(
+            read_custom_skill(&legacy).as_deref(),
+            Some("legacy skill prompt")
+        );
+
+        let sealed = seal_custom_skill("sealed skill prompt").unwrap();
+        assert!(crate::config::at_rest::is_sealed(&sealed));
+        assert!(!sealed.windows(19).any(|w| w == b"sealed skill prompt"));
+        let sealed_path = dir.join("sealed.md");
+        fs::write(&sealed_path, &sealed).unwrap();
+        assert_eq!(
+            read_custom_skill(&sealed_path).as_deref(),
+            Some("sealed skill prompt")
+        );
+        assert!(read_custom_skill(&dir.join("missing.md")).is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

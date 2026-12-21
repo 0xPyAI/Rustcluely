@@ -120,6 +120,39 @@ if (Test-Path -LiteralPath $settingsFile) {
 $logFile = Join-Path $localRoot 'logs\host.log'
 $logSizeBefore = if (Test-Path -LiteralPath $logFile) { (Get-Item -LiteralPath $logFile).Length } else { 0 }
 
+# Run the verification-only CLI mode in the built executable: write plaintext
+# legacy settings, load them, save sealed settings and reload through the
+# production settings path helpers without touching user settings.
+$settingsProbeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-settings-" + [Guid]::NewGuid().ToString('N'))
+Remove-Item -LiteralPath $settingsProbeDir -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -Path $settingsProbeDir -ItemType Directory -Force | Out-Null
+$settingsProbeExit = -1
+try {
+    $settingsProbeProc = Start-Process -FilePath $ExePath -ArgumentList @('--settings-roundtrip-check', $settingsProbeDir) -Wait -PassThru -WindowStyle Hidden
+    $settingsProbeExit = $settingsProbeProc.ExitCode
+} catch {
+    $settingsProbeExit = -1
+}
+$settingsReportPath = Join-Path $settingsProbeDir 'report.txt'
+$settingsReport = if (Test-Path -LiteralPath $settingsReportPath) { (Get-Content -Raw -LiteralPath $settingsReportPath).Trim() } else { '' }
+$settingsProbeFile = Join-Path $settingsProbeDir 'settings.json'
+$settingsProbeBytes = if (Test-Path -LiteralPath $settingsProbeFile) { [System.IO.File]::ReadAllBytes($settingsProbeFile) } else { @() }
+$settingsSealedNoJson = $false
+if ($settingsProbeBytes.Length -gt 7) {
+    $settingsProbeLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($settingsProbeBytes)
+    $settingsSealedNoJson = $settingsProbeLatin.StartsWith('DPLOC1' + [char]0) -and -not $settingsProbeLatin.Contains('codingLanguage')
+}
+$settingsMigrationOk = $settingsProbeExit -eq 0 -and
+    $settingsReport -match '(?m)^ok=true$' -and
+    $settingsReport -match '(?m)^sealed=true$' -and
+    $settingsReport -match '(?m)^reloaded=true$' -and
+    $settingsSealedNoJson
+Check $settingsMigrationOk 'legacy plain-text settings migrate to a sealed file and reload'
+if (-not $settingsMigrationOk) {
+    Write-Host ("INFO  Settings probe: exit=$settingsProbeExit report=" + ($settingsReport -replace "`r?`n", ' | '))
+}
+Remove-Item -LiteralPath $settingsProbeDir -Recurse -Force -ErrorAction SilentlyContinue
+
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
@@ -461,6 +494,25 @@ if ($visibleHost.Count -ge 1) {
 Check $printWindowEmpty 'PrintWindow capture of the visible overlay is empty'
 Check $bitBltExcluded 'BitBlt screen capture shows the marker behind the overlay (overlay pixels excluded)'
 if (-not $bitBltExcluded -and $visibleHost.Count -ge 1) { Write-Host "INFO  BitBlt probe: $([StealthProbe]::ScreenCaptureDiagnostic)" }
+
+# Windows Graphics Capture probe runs in the verification-only CLI mode of the
+# built executable while the overlay is visible.
+$wgcReportPath = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-wgc-" + [Guid]::NewGuid().ToString('N') + ".txt")
+Remove-Item -LiteralPath $wgcReportPath -Force -ErrorAction SilentlyContinue
+$wgcExit = -1
+if ($visibleHost.Count -ge 1) {
+    try {
+        $wgcProc = Start-Process -FilePath $ExePath -ArgumentList @('--wgc-probe', ([string]$visibleHost[0].Handle), $wgcReportPath) -Wait -PassThru -WindowStyle Hidden
+        $wgcExit = $wgcProc.ExitCode
+    } catch {
+        $wgcExit = -1
+    }
+}
+$wgcDiag = if (Test-Path -LiteralPath $wgcReportPath) { (Get-Content -Raw -LiteralPath $wgcReportPath).Trim() } else { '' }
+$wgcExcluded = $wgcExit -eq 0 -and $wgcDiag -match '(?m)^ok=true$'
+Check $wgcExcluded 'Windows Graphics Capture frame shows the marker behind the overlay (overlay pixels excluded)'
+if (-not $wgcExcluded) { Write-Host ("INFO  WGC probe: exit=$wgcExit report=" + ($wgcDiag -replace "`r?`n", ' | ')) }
+Remove-Item -LiteralPath $wgcReportPath -Force -ErrorAction SilentlyContinue
 Check (@($windows | Where-Object { $_.Class -eq 'Tauri Window' }).Count -eq 0) 'default Tauri Window class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'Tao Thread Event Target' }).Count -eq 0) 'default Tao event-target class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'EventTargetWindow' -and $_.Visible }).Count -eq 1) 'renamed event-target window exists and is visible'

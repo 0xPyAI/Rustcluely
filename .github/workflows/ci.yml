@@ -80,6 +80,25 @@ jobs:
           shared-key: rustcluely-windows-x64
       - name: Install frontend dependencies
         run: npm ci
+      - name: Create CI Authenticode test certificate
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+            -Subject 'CN=Rustcluely CI Test Signing' -KeyUsage DigitalSignature `
+            -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+            -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(2)
+          $plain = [Guid]::NewGuid().ToString('N') + 'Aa1'
+          $password = ConvertTo-SecureString -String $plain -AsPlainText -Force
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'ci-signing.pfx'
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $password | Out-Null
+          $cerPath = Join-Path $env:RUNNER_TEMP 'ci-signing.cer'
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+          "RUSTCLUELY_SIGN_PFX_BASE64=$([Convert]::ToBase64String([IO.File]::ReadAllBytes($pfxPath)))" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          "RUSTCLUELY_SIGN_PFX_PASSWORD=$plain" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
       - name: Build installer and portable package
         run: |
           npm run desktop:build

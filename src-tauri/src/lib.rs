@@ -360,6 +360,14 @@ fn show_existing_instance(app: &AppHandle) {
 
 pub fn run() {
     platform::windows::evasion::suppress_error_ui();
+    #[cfg(feature = "stealth-test-hook")]
+    if config::settings::handle_settings_roundtrip_cli() {
+        return;
+    }
+    #[cfg(feature = "stealth-test-hook")]
+    if platform::windows::stealth_probe::handle_wgc_probe_cli() {
+        return;
+    }
     if platform::windows::evasion::handle_launcher_cli() {
         return;
     }
