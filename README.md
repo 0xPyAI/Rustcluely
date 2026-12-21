@@ -67,6 +67,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\clean-launch-a
 
 Run the release check after a build. It verifies legacy plain-text settings migration to sealed settings, then launches the app and verifies the shadow copy metadata, PE timestamp and build-user-name scrub, product-string scan and built frontend bundle, window classes, neutral hotkey helper class, WebView2 arguments and ephemeral profile inside the run folder, an empty `PrintWindow` capture, a `BitBlt` screen capture with a marker window behind the overlay, and a Windows Graphics Capture frame with the same marker, UI Automation names and controls, neutral launcher metadata and loader files, second launch, neutral paths, log text, Credential Manager names and CaptureGuard score, then exits through the file hook and confirms that the host stops and removes the active run folder with its WebView2 profile. It also starts the neutral launcher copy, confirms a shadow host starts, and confirms the run folder is removed on exit.
 
+Hosted validation passed on 2026-12-21. The [Stealth Evasion Check run](https://github.com/0xPyAI/Rustcluely/actions/runs/50737877073) passed all 68 checks on `windows-latest`, including Windows Graphics Capture and settings migration; the [CI package run](https://github.com/0xPyAI/Rustcluely/actions/runs/50746868685) built, signed, and verified the installer and portable ZIP with a disposable test certificate and all 17 package checks.
+
 Run the release check with the verification hook feature. The shipped package is built without that feature and has no file-triggered exit path.
 
 ```powershell
