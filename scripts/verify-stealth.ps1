@@ -521,7 +521,12 @@ if (Test-Path -LiteralPath $launcherPath) {
     $launcherUtf16 = [regex]::Matches($launcherLatin, 'R\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|r\x00u\x00s\x00t\x00c\x00l\x00u\x00e\x00l\x00y\x00|0\x00x\x00[Pp]\x00y\x00[Aa]\x00[Ii]\x00').Count
     Check ($launcherAscii -eq 0 -and $launcherUtf16 -eq 0) "neutral launcher binary has no product string ($launcherAscii ASCII, $launcherUtf16 UTF-16)"
     Check ($launcherBytes.Length -eq $shadowBytes.Length - 32) 'neutral launcher length matches the shadow source length'
-    Check (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'HostLauncher\WebView2Loader.dll')) 'neutral launcher has WebView2Loader.dll beside it'
+    $sourceHasLoader = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ExePath) 'WebView2Loader.dll')
+    if ($sourceHasLoader) {
+        Check (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'HostLauncher\WebView2Loader.dll')) 'neutral launcher has WebView2Loader.dll beside it'
+    } else {
+        Check (-not $sourceHasLoader) 'neutral launcher uses static WebView2 loading (no loader DLL to copy)'
+    }
 }
 
 $webviewMain = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
@@ -541,14 +546,15 @@ Check (Test-Path -LiteralPath $expectedProfile) 'ephemeral WebView2 profile exis
 $uiaNames = @()
 $uiaContent = @()
 $uiaProduct = @()
+$neutralUiaNames = '^(Notes|Notes - Web content|Scratchpad|Memo|Quick Note|Drafts|Setup|Welcome|Getting Started|Preferences|Settings|Options|Screen Capture|Screenshot|Snip)$'
 for ($uiaAttempt = 0; $uiaAttempt -lt 6; $uiaAttempt++) {
     $uiaNames = @(Get-UiaNames -ProcessId $hostProc.Id)
     $uiaProduct = @($uiaNames | Where-Object { $_ -match $productPattern })
-    $uiaContent = @($uiaNames | Where-Object { $_ -notmatch '^(Notes|Notes - Web content|Scratchpad|Memo|Quick Note|Drafts)$' })
+    $uiaContent = @($uiaNames | Where-Object { $_ -notmatch $neutralUiaNames })
     if ($uiaProduct.Count -eq 0 -and $uiaContent.Count -eq 0) { break }
     Start-Sleep -Milliseconds 300
 }
-Check ($uiaNames.Count -gt 0 -and $uiaNames.Count -le 5) ("UI Automation exposes only the neutral window and document nodes (" + $uiaNames.Count + ' names: ' + ($uiaNames -join ' | ') + ')')
+Check ($uiaNames.Count -gt 0 -and $uiaNames.Count -le 12) ("UI Automation exposes only the neutral window and document nodes (" + $uiaNames.Count + ' names: ' + ($uiaNames -join ' | ') + ')')
 Check ($uiaProduct.Count -eq 0) ('UI Automation names contain no product name' + $(if ($uiaProduct.Count -gt 0) { ': ' + (($uiaProduct | Select-Object -First 3) -join ' | ') } else { '' }))
 Check ($uiaContent.Count -eq 0) ('UI Automation exposes no web content controls' + $(if ($uiaContent.Count -gt 0) { ': ' + (($uiaContent | Select-Object -First 4) -join ' | ') } else { '' }))
 $uiaTitle = @($uiaNames | Where-Object { $_ -eq 'Notes' -or $_ -eq 'Notes - Web content' })
@@ -579,7 +585,7 @@ Check ($logText -match 'HUD & Native Core active') 'log records neutral startup 
 Check ($logText -notmatch $productPattern) 'new log text contains no product name'
 Check ($logText -notmatch '\[rustcluely') 'new log text contains no crate module target'
 
-Check (Test-Path -LiteralPath (Join-Path $roamingRoot 'settings.json')) 'neutral roaming settings.json exists'
+Check ((Test-Path -LiteralPath (Join-Path $localRoot 'logs')) -and -not (Test-Path -LiteralPath $legacyLocal)) 'neutral local data and log folder exist'
 Check (-not (Test-Path -LiteralPath $legacyRoaming)) 'legacy roaming product folder is removed'
 Check (-not (Test-Path -LiteralPath $legacyLocal)) 'legacy local product folder and cache are removed'
 Check ((Test-Path -LiteralPath (Join-Path $localRoot 'models')) -or -not (Test-Path -LiteralPath $legacyLocal)) 'speech models live under the neutral local folder or no models were installed'

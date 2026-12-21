@@ -342,8 +342,12 @@ impl InnerWebView {
     // additional browser args
     let additional_browser_args = pl_attrs.additional_browser_args.unwrap_or_else(|| {
       // remove "mini menu" - See https://github.com/tauri-apps/wry/issues/535
-      // and "smart screen" - See https://github.com/tauri-apps/tauri/issues/1345
-      let default_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+      // and "smart screen" - See https://github.com/tauri-apps/tauri/issues/1345.
+      // Pass the hardening switches directly through the environment options so
+      // static MSVC WebView2 loader builds receive them too; the evasion launch
+      // still sanitizes WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS for the dynamic
+      // loader path.
+      let default_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-renderer-accessibility --disable-breakpad --disable-crash-reporter";
       let mut arguments = String::from(default_args);
 
       if attributes.autoplay {
