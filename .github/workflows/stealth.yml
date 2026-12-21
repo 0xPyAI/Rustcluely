@@ -46,11 +46,19 @@ jobs:
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1 2>&1 | Tee-Object -FilePath stealth-verify.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Collect host log
+        if: always()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'RuntimeHost\logs\host.log'
+          if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination stealth-host.log }
       - name: Upload stealth check log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: stealth-verification
-          path: stealth-verify.txt
+          path: |
+            stealth-verify.txt
+            stealth-host.log
           if-no-files-found: warn
           retention-days: 30

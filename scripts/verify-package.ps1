@@ -16,7 +16,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
+$systemModulePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+if ((Test-Path -LiteralPath $systemModulePath) -and (($env:PSModulePath -split ';') -notcontains $systemModulePath)) {
+    $env:PSModulePath = "$systemModulePath;$env:PSModulePath"
+}
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ArtifactsDir) { $ArtifactsDir = Join-Path $repoRoot 'release-artifacts' }
 if (-not (Test-Path -LiteralPath $ArtifactsDir)) {
@@ -52,6 +55,16 @@ function Get-EntryHash([string]$Name) {
     return ($line.Trim() -split '\s+')[0].ToLowerInvariant()
 }
 
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
 $installerPath = Join-Path $ArtifactsDir $installer
 $portablePath = Join-Path $ArtifactsDir $portable
 $sumsPath = Join-Path $ArtifactsDir 'SHA256SUMS.txt'
@@ -72,7 +85,7 @@ foreach ($name in @($installer, $portable)) {
     $expected = Get-EntryHash $name
     Check ($null -ne $expected) "SHA256SUMS.txt lists $name"
     if ($null -ne $expected) {
-        $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-Sha256Hex -Path $path
         Check ($actual -eq $expected) "SHA256SUMS.txt matches $name ($actual)"
     }
 }

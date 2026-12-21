@@ -1,6 +1,10 @@
 # Tauri beforeBundleCommand hook: generate the scrubbed neutral launcher from
 # the freshly built release executable and sign it before NSIS bundles it.
 $ErrorActionPreference = 'Stop'
+$systemModulePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+if ((Test-Path -LiteralPath $systemModulePath) -and (($env:PSModulePath -split ';') -notcontains $systemModulePath)) {
+    $env:PSModulePath = "$systemModulePath;$env:PSModulePath"
+}
 $root = Split-Path -Parent $PSScriptRoot
 $release = Join-Path $root 'src-tauri\target\release'
 $app = Join-Path $release 'rustcluely.exe'

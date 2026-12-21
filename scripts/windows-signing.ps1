@@ -2,6 +2,11 @@
 # Request signing with RUSTCLUELY_SIGN_PFX (or RUSTCLUELY_SIGN_PFX_BASE64 and
 # RUSTCLUELY_SIGN_PFX_PASSWORD) or RUSTCLUELY_SIGN_THUMBPRINT.
 
+$systemModulePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+if ((Test-Path -LiteralPath $systemModulePath) -and (($env:PSModulePath -split ';') -notcontains $systemModulePath)) {
+    $env:PSModulePath = "$systemModulePath;$env:PSModulePath"
+}
+
 function Find-SignTool {
     $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }

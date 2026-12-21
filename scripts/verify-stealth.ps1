@@ -22,6 +22,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$systemModulePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+if ((Test-Path -LiteralPath $systemModulePath) -and (($env:PSModulePath -split ';') -notcontains $systemModulePath)) {
+    $env:PSModulePath = "$systemModulePath;$env:PSModulePath"
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ExePath) { $ExePath = Join-Path $repoRoot 'src-tauri\target\release\rustcluely.exe' }
@@ -54,6 +58,16 @@ function Check {
         $script:Failures.Add($Message)
         Write-Host "FAIL  $Message"
     }
+}
+
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
 function Get-HostProcesses {
@@ -386,7 +400,15 @@ if ($null -eq $hostProc) {
     Write-Host 'FAIL  no shadow host process; stopping'
     exit 1
 }
-Start-Sleep -Seconds 4
+$windows = @()
+$hostWindows = @()
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    Start-Sleep -Milliseconds 500
+    $windows = @([StealthProbe]::Windows([uint32]$hostProc.Id))
+    $hostWindows = @($windows | Where-Object { $_.Class -eq 'HostWindow' })
+    if ($hostWindows.Count -gt 0) { break }
+}
+if ($hostWindows.Count -gt 0) { Start-Sleep -Seconds 2 }
 $hostProc.Refresh()
 
 $hostPath = [string]$hostProc.Path
@@ -398,16 +420,19 @@ Check ($runFolderName -notmatch '^run-') 'run folder name has no legacy run- pre
 Check ($hostPath -match "^$expectedDir\\[0-9a-f]{8}-[0-9a-f]{8}\\(HostRuntime|NativeHost|WindowHost|SessionHost)-[0-9a-f]{8}\.exe$") "shadow copy is inside the neutral run folder ($hostPath)"
 Check (-not (Test-Path -LiteralPath (Join-Path $localRoot 'wv'))) 'legacy persistent WebView2 profile folder is absent'
 
-$windows = @([StealthProbe]::Windows([uint32]$hostProc.Id))
-$hostWindows = @($windows | Where-Object { $_.Class -eq 'HostWindow' })
 $visibleHost = @($hostWindows | Where-Object { $_.Visible })
 Check ($visibleHost.Count -ge 1) 'HostWindow top-level windows exist'
 Check (@($visibleHost | Where-Object { $_.Title -match $productPattern }).Count -eq 0) 'visible HostWindow titles contain no product name'
 Check (@($visibleHost | Where-Object { $_.Affinity -eq 17 }).Count -eq $visibleHost.Count) 'visible HostWindow windows use WDA_EXCLUDEFROMCAPTURE (17)'
-Check ([StealthProbe]::CaptureIsEmpty([long]$visibleHost[0].Handle)) 'PrintWindow capture of the visible overlay is empty'
-$bitBltExcluded = [StealthProbe]::ScreenCaptureExcludesOverlay([long]$visibleHost[0].Handle)
+$printWindowEmpty = $false
+$bitBltExcluded = $false
+if ($visibleHost.Count -ge 1) {
+    $printWindowEmpty = [StealthProbe]::CaptureIsEmpty([long]$visibleHost[0].Handle)
+    $bitBltExcluded = [StealthProbe]::ScreenCaptureExcludesOverlay([long]$visibleHost[0].Handle)
+}
+Check $printWindowEmpty 'PrintWindow capture of the visible overlay is empty'
 Check $bitBltExcluded 'BitBlt screen capture shows the marker behind the overlay (overlay pixels excluded)'
-if (-not $bitBltExcluded) { Write-Host "INFO  BitBlt probe: $([StealthProbe]::ScreenCaptureDiagnostic)" }
+if (-not $bitBltExcluded -and $visibleHost.Count -ge 1) { Write-Host "INFO  BitBlt probe: $([StealthProbe]::ScreenCaptureDiagnostic)" }
 Check (@($windows | Where-Object { $_.Class -eq 'Tauri Window' }).Count -eq 0) 'default Tauri Window class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'Tao Thread Event Target' }).Count -eq 0) 'default Tao event-target class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'EventTargetWindow' -and $_.Visible }).Count -eq 1) 'renamed event-target window exists and is visible'
@@ -424,8 +449,8 @@ Check ($version.CompanyName -eq 'Vendor') "PE CompanyName is neutral ($($version
 Check ([string]$version.LegalCopyright -notmatch $productPattern) "PE LegalCopyright contains no product name"
 Check ([string]$version.FileVersion -ne $productVersion -and ([string]$version.FileVersion).Length -eq $productVersion.Length) "PE FileVersion is randomized ($($version.FileVersion), product $productVersion)"
 Check ([string]$version.ProductVersion -eq [string]$version.FileVersion) 'PE ProductVersion matches FileVersion'
-$sourceHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
-$shadowHash = (Get-FileHash -LiteralPath $hostPath -Algorithm SHA256).Hash
+$sourceHash = Get-Sha256Hex -Path $ExePath
+$shadowHash = Get-Sha256Hex -Path $hostPath
 Check ($sourceHash -ne $shadowHash) 'shadow copy hash differs from the source executable'
 Check ((Get-Item -LiteralPath $hostPath).Length -eq (Get-Item -LiteralPath $ExePath).Length + 32) 'shadow copy has 32 trailing padding bytes'
 $shadowBytes = [System.IO.File]::ReadAllBytes($hostPath)
