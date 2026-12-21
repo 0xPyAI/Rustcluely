@@ -177,6 +177,20 @@ public static class StealthProbe
     [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr src, int sx, int sy, uint rop);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+    [StructLayout(LayoutKind.Sequential)] public struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public UIntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public int ptX;
+        public int ptY;
+    }
+    [DllImport("user32.dll")] public static extern bool PeekMessageW(out MSG msg, IntPtr hWnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG msg);
+    [DllImport("user32.dll")] public static extern IntPtr DispatchMessageW(ref MSG msg);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("dwmapi.dll")] public static extern int DwmFlush();
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     static readonly WndProc MarkerWndProc = new WndProc(DefWindowProcW);
@@ -272,11 +286,19 @@ public static class StealthProbe
             marker = CreateWindowExW(0, className, "", unchecked((int)0x90000000), rect.Left, rect.Top, width, height, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
             if (marker == IntPtr.Zero) { ScreenCaptureDiagnostic = "CreateWindowExW failed err=" + Marshal.GetLastWin32Error(); return false; }
             ShowWindow(marker, 4);
+            SetWindowPos(marker, IntPtr.Zero, 0, 0, 0, 0, 0x53);
             UpdateWindow(marker);
-            for (int i = 0; i < 10; i++)
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(400);
+            while (DateTime.UtcNow < deadline)
             {
+                MSG msg;
+                while (PeekMessageW(out msg, IntPtr.Zero, 0, 0, 1))
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
                 DwmFlush();
-                System.Threading.Thread.Sleep(30);
+                System.Threading.Thread.Sleep(15);
             }
             screenDc = GetDC(IntPtr.Zero);
             if (screenDc == IntPtr.Zero) { ScreenCaptureDiagnostic = "GetDC failed"; return false; }
@@ -402,13 +424,20 @@ if ($null -eq $hostProc) {
 }
 $windows = @()
 $hostWindows = @()
-for ($attempt = 0; $attempt -lt 60; $attempt++) {
+$visibleHost = @()
+for ($attempt = 0; $attempt -lt 80; $attempt++) {
     Start-Sleep -Milliseconds 500
     $windows = @([StealthProbe]::Windows([uint32]$hostProc.Id))
     $hostWindows = @($windows | Where-Object { $_.Class -eq 'HostWindow' })
-    if ($hostWindows.Count -gt 0) { break }
+    $visibleHost = @($hostWindows | Where-Object { $_.Visible })
+    if ($visibleHost.Count -gt 0) { break }
 }
-if ($hostWindows.Count -gt 0) { Start-Sleep -Seconds 2 }
+if ($visibleHost.Count -gt 0) {
+    Start-Sleep -Seconds 3
+    $windows = @([StealthProbe]::Windows([uint32]$hostProc.Id))
+    $hostWindows = @($windows | Where-Object { $_.Class -eq 'HostWindow' })
+    $visibleHost = @($hostWindows | Where-Object { $_.Visible })
+}
 $hostProc.Refresh()
 
 $hostPath = [string]$hostProc.Path
@@ -420,7 +449,6 @@ Check ($runFolderName -notmatch '^run-') 'run folder name has no legacy run- pre
 Check ($hostPath -match "^$expectedDir\\[0-9a-f]{8}-[0-9a-f]{8}\\(HostRuntime|NativeHost|WindowHost|SessionHost)-[0-9a-f]{8}\.exe$") "shadow copy is inside the neutral run folder ($hostPath)"
 Check (-not (Test-Path -LiteralPath (Join-Path $localRoot 'wv'))) 'legacy persistent WebView2 profile folder is absent'
 
-$visibleHost = @($hostWindows | Where-Object { $_.Visible })
 Check ($visibleHost.Count -ge 1) 'HostWindow top-level windows exist'
 Check (@($visibleHost | Where-Object { $_.Title -match $productPattern }).Count -eq 0) 'visible HostWindow titles contain no product name'
 Check (@($visibleHost | Where-Object { $_.Affinity -eq 17 }).Count -eq $visibleHost.Count) 'visible HostWindow windows use WDA_EXCLUDEFROMCAPTURE (17)'
