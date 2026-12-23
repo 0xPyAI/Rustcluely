@@ -33,6 +33,7 @@ jobs:
         with:
           workspaces: src-tauri
           shared-key: rustcluely-stealth-feature-windows-x64
+          cache-on-failure: true
       - name: Install frontend dependencies
         run: npm ci
       - name: Frontend checks

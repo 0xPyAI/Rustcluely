@@ -473,15 +473,27 @@ fn run_wgc_probe(overlay: HWND, mode: CaptureMode) -> Result<String, String> {
                 ));
             }
 
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(overlay) }
-                .map_err(|e| format!("overlay CreateForWindow failed: {e}"))?;
-            let captured = capture_item_stats(
-                &device,
-                &context,
-                &item,
-                SampleExpectation::BlackOrTransparent,
-                None,
-            )?;
+            let captured = match unsafe { interop.CreateForWindow(overlay) } {
+                Ok(item) => capture_item_stats(
+                    &device,
+                    &context,
+                    &item,
+                    SampleExpectation::BlackOrTransparent,
+                    None,
+                )?,
+                Err(error) => {
+                    let code = error.code().0 as u32;
+                    // WGC rejects capture of a window excluded by display
+                    // affinity with E_INVALIDARG on some builds. The unprotected
+                    // control window above already proved capture works.
+                    if matches!(code, 0x8007_0057 | 0x8007_0490) {
+                        return Ok(format!(
+                            "mode=window outcome=capture-refused-0x{code:08x} control_window_captured=true\n"
+                        ));
+                    }
+                    return Err(format!("overlay CreateForWindow failed: {error}"));
+                }
+            };
             match captured {
                 Some(stats) => {
                     if stats.samples < 12 || stats.matches != stats.samples {

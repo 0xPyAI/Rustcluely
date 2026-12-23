@@ -45,6 +45,7 @@ jobs:
         with:
           workspaces: src-tauri
           shared-key: rustcluely-rust-tests-windows-x64
+          cache-on-failure: true
       - name: Check formatting
         working-directory: src-tauri
         run: cargo fmt --all --check
@@ -78,6 +79,7 @@ jobs:
         with:
           workspaces: src-tauri
           shared-key: rustcluely-release-packages-windows-x64
+          cache-on-failure: true
       - name: Install frontend dependencies
         run: npm ci
       - name: Create CI Authenticode test certificate
