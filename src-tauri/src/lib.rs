@@ -26,7 +26,7 @@ use skills::profile::ProfileSelection;
 use work::{Job, Work};
 
 use ai::providers::verify_provider_api_key;
-use ai::router::{StreamDelta, ai_routes_readiness_error};
+use ai::router::StreamDelta;
 use config::chats::{
     ChatSession, ChatStore, StoredAnswerEntry, load_chats, now_ms, replay_prompt_text, save_chats,
 };
@@ -127,7 +127,11 @@ impl AppState {
             (self.work.begin(id, Some(&target))?, target)
         };
         let settings = self.effective()?;
-        if let Some(err) = ai_routes_readiness_error(&settings.routes) {
+        if let Some(err) =
+            ai::router::ai_routes_readiness_error_with(&settings.routes, |provider| {
+                !settings.local_only && secrets::has_api_key(ai::router::provider_name(provider))
+            })
+        {
             return Err(if settings.local_only {
                 "Local only is on. Enable Ollama or a Custom endpoint on this PC.".to_string()
             } else {
@@ -174,22 +178,32 @@ pub struct AppBootstrapPayload {
     pub chat_revision: u64,
 }
 
-fn key_presence_map() -> HashMap<String, bool> {
-    let mut map = HashMap::new();
-    for provider in [
-        "gemini",
-        "groq",
-        "openrouter",
-        "openai",
-        "anthropic",
-        "custom",
-        "deepgram",
-        "azure_speech",
-        "azure_region",
-    ] {
-        map.insert(provider.to_string(), secrets::has_api_key(provider));
-    }
-    map
+const KEY_PROVIDERS: [&str; 9] = [
+    "gemini",
+    "groq",
+    "openrouter",
+    "openai",
+    "anthropic",
+    "custom",
+    "deepgram",
+    "azure_speech",
+    "azure_region",
+];
+
+fn is_known_key_provider(provider: &str) -> bool {
+    KEY_PROVIDERS.contains(&provider)
+}
+
+/// Returns configured-provider flags. When Local only is on, it does not read
+/// Credential Manager at all and reports all provider keys as absent.
+fn key_presence_map(local_only: bool) -> HashMap<String, bool> {
+    KEY_PROVIDERS
+        .into_iter()
+        .map(|provider| {
+            let present = !local_only && secrets::has_api_key(provider);
+            (provider.to_string(), present)
+        })
+        .collect()
 }
 
 /// Display name and handle passed to the web UI. The frontend bundle contains
@@ -219,6 +233,7 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         .map(|s| s.clone())
         .unwrap_or_default();
     let (brand_name, brand_handle) = brand_identity(settings.stealth.evasion_mode);
+    let keys_configured = key_presence_map(settings.local_only);
     AppBootstrapPayload {
         paused: state.work.paused(),
         storage_warning: state
@@ -237,7 +252,7 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         settings,
         stealth,
         visibility: state.coordinator.snapshot(),
-        api_keys_configured: key_presence_map(),
+        api_keys_configured: keys_configured,
         chats,
         active_chat_id,
         chat_revision,
@@ -594,11 +609,22 @@ pub fn run() {
 
 #[cfg(test)]
 mod brand_tests {
-    use super::brand_identity;
+    use super::{brand_identity, is_known_key_provider, key_presence_map};
 
     #[test]
     fn brand_identity_is_neutral_under_evasion_and_keeps_the_product_name_otherwise() {
         assert_eq!(brand_identity(true), ("Assistant", "Assistant"));
         assert_eq!(brand_identity(false), ("Rustcluely", "0xPyAI"));
+    }
+
+    #[test]
+    fn local_only_key_presence_is_all_false_and_provider_validation_uses_no_store_reads() {
+        let map = key_presence_map(true);
+        assert_eq!(map.len(), 9);
+        assert!(map.values().all(|present| !*present));
+        assert!(is_known_key_provider("gemini"));
+        assert!(is_known_key_provider("azure_region"));
+        assert!(!is_known_key_provider("ollama"));
+        assert!(!is_known_key_provider("unknown"));
     }
 }

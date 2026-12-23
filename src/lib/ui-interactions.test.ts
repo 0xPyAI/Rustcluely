@@ -196,6 +196,68 @@ describe('SettingsDrawer tabs & API key UI', () => {
     unmount(instance);
     target.remove();
   });
+
+  it('clears password draft state when hidden or Local only and blocks entry in Local only', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(SettingsDrawer, {
+      target,
+      props: {
+        settings: structuredClone(defaultSettings),
+        stealth: { captureExcluded: true, nonActivating: true, layeredStripped: true, summary: 'ok' },
+        apiKeysConfigured: {},
+        whisperModels: [],
+        downloadProgress: null,
+        profile: { resumeSummary: '', targetRole: '', jobDescription: '' },
+        onSave: vi.fn(),
+        onSaveKey: vi.fn(),
+        onDownloadWhisper: vi.fn(),
+        onSaveProfile: vi.fn(),
+        onClose: vi.fn(),
+        onQuit: vi.fn(),
+      },
+    });
+    flushSync();
+    const input = target.querySelector('input[type="password"]') as HTMLInputElement;
+    input.value = 'draft-secret-value';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    flushSync();
+    expect(input.value).toBe('');
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
+    unmount(instance);
+    target.remove();
+
+    const localOnlyTarget = document.createElement('div');
+    document.body.appendChild(localOnlyTarget);
+    const localOnlyInstance = mount(SettingsDrawer, {
+      target: localOnlyTarget,
+      props: {
+        settings: { ...structuredClone(defaultSettings), localOnly: true },
+        stealth: { captureExcluded: true, nonActivating: true, layeredStripped: true, summary: 'ok' },
+        apiKeysConfigured: {},
+        whisperModels: [],
+        downloadProgress: null,
+        profile: { resumeSummary: '', targetRole: '', jobDescription: '' },
+        onSave: vi.fn(),
+        onSaveKey: vi.fn(),
+        onDownloadWhisper: vi.fn(),
+        onSaveProfile: vi.fn(),
+        onClose: vi.fn(),
+        onQuit: vi.fn(),
+      },
+    });
+    flushSync();
+    const localOnlyInput = localOnlyTarget.querySelector('input[type="password"]') as HTMLInputElement;
+    expect(localOnlyInput.disabled).toBe(true);
+
+    unmount(localOnlyInstance);
+    localOnlyTarget.remove();
+  });
 });
 
 describe('Onboarding Step 2 API key setup', () => {

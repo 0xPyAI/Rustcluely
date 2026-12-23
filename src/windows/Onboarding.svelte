@@ -82,6 +82,7 @@
   let draftEdited = false;
   let requestedModel = $state<WhisperModelId>();
   let apiKeyDraft = $state('');
+  let apiKeyInput = $state<HTMLInputElement | undefined>();
   let keySavedNotice = $state<string | null>(null);
   let verifyState = $state<{ ok: boolean; msg: string } | null>(null);
   let verifying = $state(false);
@@ -156,6 +157,7 @@
     }
     if (activeProvider !== targetProvider || apiKeyDraft.trim() !== trimmed) return;
     apiKeyDraft = '';
+    if (apiKeyInput) apiKeyInput.value = '';
     verifyState = null;
     keySavedNotice = `Saved ${activeProvider.toUpperCase()} key to Windows Credential Manager`;
     setTimeout(() => {
@@ -166,7 +168,7 @@
   async function testInlineKey() {
     if (!onVerifyKey) return;
     const targetProvider = activeProvider;
-    const typed = apiKeyDraft.trim() || undefined;
+    let typed: string | undefined = apiKeyDraft.trim() || undefined;
     verifying = true;
     verifyState = null;
     try {
@@ -175,6 +177,7 @@
         await onSaveKey(targetProvider, typed);
         if (activeProvider === targetProvider && apiKeyDraft.trim() === typed) {
           apiKeyDraft = '';
+          if (apiKeyInput) apiKeyInput.value = '';
         }
       }
       if (activeProvider === targetProvider) {
@@ -185,9 +188,28 @@
         verifyState = { ok: false, msg: err instanceof Error ? err.message : String(err) };
       }
     } finally {
+      typed = undefined;
       verifying = false;
     }
   }
+
+  onMount(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        apiKeyDraft = '';
+        if (apiKeyInput) apiKeyInput.value = '';
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  });
+
+  $effect(() => {
+    if (settings.localOnly) {
+      if (apiKeyDraft) apiKeyDraft = '';
+      if (apiKeyInput?.value) apiKeyInput.value = '';
+    }
+  });
 
   // A failed or cancelled download must not replace a working speech engine.
   $effect(() => {
@@ -391,7 +413,9 @@
                   <div class="flex items-center gap-1.5">
                     <input
                       type="password"
+                      bind:this={apiKeyInput}
                       bind:value={apiKeyDraft}
+                      disabled={settings.localOnly}
                       onkeydown={(e) => {
                         if (e.key === 'Enter') saveInlineKey();
                       }}
@@ -400,7 +424,7 @@
                     />
                     <button
                       type="button"
-                      disabled={!apiKeyDraft.trim()}
+                      disabled={settings.localOnly || !apiKeyDraft.trim()}
                       onclick={saveInlineKey}
                       class="rounded-lg bg-orange-500/25 hover:bg-orange-500/35 disabled:opacity-40 px-3 py-1.5 text-[11px] font-medium text-orange-100 cursor-pointer"
                     >

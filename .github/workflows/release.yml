@@ -57,7 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          shared-key: rustcluely-windows-x64
+          shared-key: rustcluely-release-packages-windows-x64
 
       - run: npm ci
       - run: npm audit --audit-level=high

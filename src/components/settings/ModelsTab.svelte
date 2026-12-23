@@ -143,7 +143,7 @@
     verifyingProvider = provider;
     keyStatusError = false;
     keyStatus = `Testing ${label}...`;
-    const typed = (keyInputs[provider] ?? '').trim() || undefined;
+    let typed: string | undefined = (keyInputs[provider] ?? '').trim() || undefined;
     let verified = false;
     try {
       const okMsg =
@@ -173,6 +173,7 @@
       keyStatusError = true;
       keyStatus = err instanceof Error ? err.message : String(err);
     } finally {
+      typed = undefined;
       verifyingProvider = null;
     }
   }
@@ -323,6 +324,7 @@
                     <input
                       type="password"
                       value={keyInputs[route.provider] ?? ''}
+                      disabled={draft.localOnly}
                       oninput={(e) => (keyInputs[route.provider] = e.currentTarget.value)}
                       onkeydown={(e) => {
                         if (e.key === 'Enter') saveKeyInput(route.provider, preset?.name ?? route.provider);
@@ -332,6 +334,7 @@
                     />
                     <button
                       type="button"
+                      disabled={draft.localOnly}
                       onclick={() => saveKeyInput(route.provider, preset?.name ?? route.provider)}
                       class="rounded-lg bg-white/10 hover:bg-emerald-500/25 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 cursor-pointer"
                     >
@@ -356,6 +359,7 @@
                   <input
                     type="password"
                     value={keyInputs.custom ?? ''}
+                    disabled={draft.localOnly}
                     oninput={(e) => (keyInputs.custom = e.currentTarget.value)}
                     onkeydown={(e) => {
                       if (e.key === 'Enter') saveKeyInput('custom', 'OpenAI-Compatible');
@@ -365,6 +369,7 @@
                   />
                   <button
                     type="button"
+                    disabled={draft.localOnly}
                     onclick={() => saveKeyInput('custom', 'OpenAI-Compatible')}
                     class="rounded-lg bg-white/10 hover:bg-emerald-500/25 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 cursor-pointer"
                   >

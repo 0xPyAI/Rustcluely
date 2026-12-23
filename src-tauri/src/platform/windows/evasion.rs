@@ -207,6 +207,17 @@ fn copy_launcher_dlls(source_dir: &Path, launcher_dir: &Path) {
     }
 }
 
+/// Scrubs launcher bytes only when product strings are still present. Already
+/// scrubbed prebuilt launchers stay byte-for-byte identical so a valid
+/// Authenticode signature on them is not invalidated by a new checksum.
+fn scrub_launcher_bytes_if_needed(bytes: &mut [u8]) -> bool {
+    if !scrub_pe_identity(bytes) {
+        return false;
+    }
+    let _ = write_pe_checksum(bytes);
+    true
+}
+
 /// Writes a neutral-named, brand-scrubbed copy of the executable under
 /// `%LOCALAPPDATA%\HostLauncher\HostLauncher.exe` and copies runtime DLLs
 /// beside it. Launching that copy for later sessions keeps Windows Prefetch,
@@ -250,9 +261,7 @@ fn ensure_neutral_launcher(source_exe: &Path) {
         .and_then(|_| {
             let mut bytes =
                 fs::read(&temporary).map_err(|e| format!("cannot read launcher: {e}"))?;
-            let scrubbed = scrub_pe_identity(&mut bytes);
-            let checksummed = write_pe_checksum(&mut bytes);
-            if scrubbed || checksummed {
+            if scrub_launcher_bytes_if_needed(&mut bytes) {
                 fs::write(&temporary, &bytes).map_err(|e| format!("cannot write launcher: {e}"))?;
             }
             Ok(())
@@ -1531,6 +1540,15 @@ mod tests {
         assert!(!scrub_pe_username(&mut pe, "aswathvanan"));
         assert!(!scrub_pe_username(&mut pe, ""));
         assert!(!scrub_pe_username(&mut pe, "ab"));
+    }
+
+    #[test]
+    fn launcher_copy_scrubs_once_and_preserves_already_scrubbed_bytes() {
+        let mut bytes = synthetic_pe();
+        assert!(scrub_launcher_bytes_if_needed(&mut bytes));
+        let scrubbed_once = bytes.clone();
+        assert!(!scrub_launcher_bytes_if_needed(&mut bytes));
+        assert_eq!(bytes, scrubbed_once);
     }
 
     #[test]

@@ -1,9 +1,5 @@
 //! Verification-only Windows Graphics Capture probe. It is compiled only with
 //! the `stealth-test-hook` feature and never ships in release packages.
-//!
-//! The probe places a magenta marker window behind the visible overlay window,
-//! captures the monitor through Windows Graphics Capture, and checks that the
-//! overlay pixels are absent from the captured frame.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -103,7 +99,7 @@ fn create_marker(rect: RECT, width: i32, height: i32) -> Result<MarkerWindow, St
     }
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0x0003), // CS_HREDRAW | CS_VREDRAW
+        style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0x0003),
         lpfnWndProc: Some(marker_wnd_proc),
         hInstance: hinstance,
         hbrBackground: brush,
@@ -211,11 +207,186 @@ fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     Err("D3D11CreateDevice failed for hardware and WARP".to_string())
 }
 
-fn pixel_matches_magenta(b: u8, g: u8, r: u8) -> bool {
-    b == 0xFF && g == 0x00 && r == 0xFF
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Monitor,
+    Window,
 }
 
-fn run_wgc_probe(overlay: HWND) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleExpectation {
+    Magenta,
+    BlackOrTransparent,
+}
+
+fn pixel_matches_expected(b: u8, g: u8, r: u8, a: u8, expectation: SampleExpectation) -> bool {
+    match expectation {
+        SampleExpectation::Magenta => b == 0xFF && g == 0x00 && r == 0xFF,
+        SampleExpectation::BlackOrTransparent => a == 0 || (b == 0 && g == 0 && r == 0),
+    }
+}
+
+struct CaptureStats {
+    samples: usize,
+    matches: usize,
+    frame_width: i32,
+    frame_height: i32,
+    first_mismatch: String,
+}
+
+/// Captures one WGC frame of `item` and samples a frame rectangle (`None` means
+/// the whole frame interior). `Ok(None)` means no frame arrived within 5 s.
+fn capture_item_stats(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    item: &GraphicsCaptureItem,
+    expectation: SampleExpectation,
+    sample_rect: Option<(i32, i32, i32, i32)>,
+) -> Result<Option<CaptureStats>, String> {
+    let item_size = item
+        .Size()
+        .map_err(|e| format!("capture item Size failed: {e}"))?;
+    if item_size.Width <= 0 || item_size.Height <= 0 {
+        return Err(format!(
+            "capture item has invalid size {}x{}",
+            item_size.Width, item_size.Height
+        ));
+    }
+    let dxgi_device: IDXGIDevice = device
+        .cast()
+        .map_err(|e| format!("IDXGIDevice cast failed: {e}"))?;
+    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+        .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
+    let direct3d_device: IDirect3DDevice = inspectable
+        .cast()
+        .map_err(|e| format!("IDirect3DDevice cast failed: {e}"))?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &direct3d_device,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        2,
+        SizeInt32 {
+            Width: item_size.Width,
+            Height: item_size.Height,
+        },
+    )
+    .map_err(|e| format!("CreateFreeThreaded frame pool failed: {e}"))?;
+    let session = pool
+        .CreateCaptureSession(item)
+        .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+
+    let (sender, receiver) = mpsc::channel::<Direct3D11CaptureFrame>();
+    let handler = windows::Foundation::TypedEventHandler::<
+        Direct3D11CaptureFramePool,
+        windows::core::IInspectable,
+    >::new(move |pool_ref, _| {
+        if let Some(pool) = pool_ref.as_ref()
+            && let Ok(frame) = pool.TryGetNextFrame()
+        {
+            let _ = sender.send(frame);
+        }
+        Ok(())
+    });
+    let token = pool
+        .FrameArrived(&handler)
+        .map_err(|e| format!("FrameArrived subscription failed: {e}"))?;
+    session
+        .StartCapture()
+        .map_err(|e| format!("StartCapture failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received: Option<Direct3D11CaptureFrame> = None;
+    while Instant::now() < deadline {
+        pump_messages(Duration::from_millis(20));
+        match receiver.try_recv() {
+            Ok(frame) => {
+                received = Some(frame);
+                break;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    let _ = pool.RemoveFrameArrived(token);
+    let Some(frame) = received else {
+        let _ = session.Close();
+        let _ = pool.Close();
+        return Ok(None);
+    };
+
+    let result = (|| -> Result<CaptureStats, String> {
+        let surface: IDirect3DSurface = frame
+            .Surface()
+            .map_err(|e| format!("frame.Surface failed: {e}"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface
+            .cast()
+            .map_err(|e| format!("IDirect3DDxgiInterfaceAccess cast failed: {e}"))?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
+            .map_err(|e| format!("GetInterface(ID3D11Texture2D) failed: {e}"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let frame_width = desc.Width as i32;
+        let frame_height = desc.Height as i32;
+        let mut staging_desc = desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        staging_desc.BindFlags = 0;
+        staging_desc.MiscFlags = 0;
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+        let staging = staging.ok_or_else(|| "staging texture is null".to_string())?;
+        unsafe { context.CopyResource(&staging, &texture) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|e| format!("Map staging texture failed: {e}"))?;
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *const u8;
+        let (region_x, region_y, sample_width, sample_height) =
+            sample_rect.unwrap_or((0, 0, frame_width, frame_height));
+        let margin = SAMPLE_MARGIN.min(sample_width / 4).min(sample_height / 4);
+        let start_x = margin;
+        let end_x = sample_width - margin - 1;
+        let start_y = margin;
+        let end_y = sample_height - margin - 1;
+        let step_x = ((end_x - start_x) / 10).max(1);
+        let step_y = ((end_y - start_y) / 2).max(1);
+        let (mut samples, mut matches) = (0usize, 0usize);
+        let mut first_mismatch = String::new();
+        for y in (start_y..=end_y).step_by(step_y as usize) {
+            for x in (start_x..=end_x).step_by(step_x as usize) {
+                let frame_x = region_x + x;
+                let frame_y = region_y + y;
+                if frame_x < 0 || frame_y < 0 || frame_x >= frame_width || frame_y >= frame_height {
+                    continue;
+                }
+                samples += 1;
+                // SAFETY: mapped staging texture covers frame_width/frame_height rows of pitch bytes.
+                let pixel = unsafe { base.add(frame_y as usize * pitch + frame_x as usize * 4) };
+                let (b, g, r, a) = unsafe { (*pixel, *pixel.add(1), *pixel.add(2), *pixel.add(3)) };
+                if pixel_matches_expected(b, g, r, a, expectation) {
+                    matches += 1;
+                } else if first_mismatch.is_empty() {
+                    first_mismatch = format!("({x},{y})={r},{g},{b},{a}");
+                }
+            }
+        }
+        unsafe { context.Unmap(&staging, 0) };
+        Ok(CaptureStats {
+            samples,
+            matches,
+            frame_width,
+            frame_height,
+            first_mismatch,
+        })
+    })();
+    let _ = frame.Close();
+    let _ = session.Close();
+    let _ = pool.Close();
+    result.map(Some)
+}
+
+fn run_wgc_probe(overlay: HWND, mode: CaptureMode) -> Result<String, String> {
     let _previous_dpi =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let overlay_style = unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) };
@@ -247,169 +418,94 @@ fn run_wgc_probe(overlay: HWND) -> Result<String, String> {
         ));
     }
     let _ro = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    let monitor_left = monitor_info.rcMonitor.left;
-    let monitor_top = monitor_info.rcMonitor.top;
-    let _marker = create_marker(rect, width, height)?;
-
+    let (device, context) = create_d3d_device()?;
     let interop: IGraphicsCaptureItemInterop =
         factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("GraphicsCaptureItem factory failed: {e}"))?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }
-        .map_err(|e| format!("CreateForMonitor failed: {e}"))?;
-    let item_size = item
-        .Size()
-        .map_err(|e| format!("capture item Size failed: {e}"))?;
-    if item_size.Width <= 0 || item_size.Height <= 0 {
-        return Err(format!(
-            "capture item has invalid size {}x{}",
-            item_size.Width, item_size.Height
-        ));
+
+    match mode {
+        CaptureMode::Monitor => {
+            let monitor_left = monitor_info.rcMonitor.left;
+            let monitor_top = monitor_info.rcMonitor.top;
+            let _marker = create_marker(rect, width, height)?;
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }
+                .map_err(|e| format!("CreateForMonitor failed: {e}"))?;
+            let region = Some((
+                rect.left - monitor_left,
+                rect.top - monitor_top,
+                width,
+                height,
+            ));
+            let stats =
+                capture_item_stats(&device, &context, &item, SampleExpectation::Magenta, region)?
+                    .ok_or_else(|| "no monitor WGC frame arrived within 5 s".to_string())?;
+            if stats.samples < 12 || stats.matches != stats.samples {
+                return Err(format!(
+                    "monitor WGC overlay pixels present: {}/{} matched, first mismatch {}",
+                    stats.matches, stats.samples, stats.first_mismatch
+                ));
+            }
+            Ok(format!(
+                "mode=monitor samples={} matches={} frame={}x{}\n",
+                stats.samples, stats.matches, stats.frame_width, stats.frame_height
+            ))
+        }
+        CaptureMode::Window => {
+            // First prove window capture itself works on an unprotected marker window.
+            let control_marker = create_marker(rect, width, height)?;
+            let control_item: GraphicsCaptureItem =
+                unsafe { interop.CreateForWindow(control_marker.hwnd) }
+                    .map_err(|e| format!("control CreateForWindow failed: {e}"))?;
+            let control = capture_item_stats(
+                &device,
+                &context,
+                &control_item,
+                SampleExpectation::Magenta,
+                None,
+            )?
+            .ok_or_else(|| "control WGC window capture produced no frame".to_string())?;
+            drop(control_marker);
+            pump_messages(Duration::from_millis(50));
+            if control.samples < 12 || control.matches != control.samples {
+                return Err(format!(
+                    "control WGC window capture failed to capture magenta marker: {}/{} matched ({})",
+                    control.matches, control.samples, control.first_mismatch
+                ));
+            }
+
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(overlay) }
+                .map_err(|e| format!("overlay CreateForWindow failed: {e}"))?;
+            let captured = capture_item_stats(
+                &device,
+                &context,
+                &item,
+                SampleExpectation::BlackOrTransparent,
+                None,
+            )?;
+            match captured {
+                Some(stats) => {
+                    if stats.samples < 12 || stats.matches != stats.samples {
+                        return Err(format!(
+                            "overlay WGC window frame contains overlay pixels: {}/{} clear ({}) frame={}x{}",
+                            stats.matches,
+                            stats.samples,
+                            stats.first_mismatch,
+                            stats.frame_width,
+                            stats.frame_height
+                        ));
+                    }
+                    Ok(format!(
+                        "mode=window outcome=black-or-transparent-frame samples={} matches={} control_window_captured=true\n",
+                        stats.samples, stats.matches
+                    ))
+                }
+                None => Ok(
+                    "mode=window outcome=capture-suppressed-no-frame control_window_captured=true\n"
+                        .to_string(),
+                ),
+            }
+        }
     }
-
-    let (device, context) = create_d3d_device()?;
-    let dxgi_device: IDXGIDevice = device
-        .cast()
-        .map_err(|e| format!("IDXGIDevice cast failed: {e}"))?;
-    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
-        .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
-    let direct3d_device: IDirect3DDevice = inspectable
-        .cast()
-        .map_err(|e| format!("IDirect3DDevice cast failed: {e}"))?;
-
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &direct3d_device,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        2,
-        SizeInt32 {
-            Width: item_size.Width,
-            Height: item_size.Height,
-        },
-    )
-    .map_err(|e| format!("CreateFreeThreaded frame pool failed: {e}"))?;
-    let session = pool
-        .CreateCaptureSession(&item)
-        .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let _ = session.SetIsBorderRequired(false);
-
-    let (sender, receiver) = mpsc::channel::<Direct3D11CaptureFrame>();
-    let handler = windows::Foundation::TypedEventHandler::<
-        Direct3D11CaptureFramePool,
-        windows::core::IInspectable,
-    >::new(move |pool_ref, _| {
-        if let Some(pool) = pool_ref.as_ref()
-            && let Ok(frame) = pool.TryGetNextFrame()
-        {
-            let _ = sender.send(frame);
-        }
-        Ok(())
-    });
-    let token = pool
-        .FrameArrived(&handler)
-        .map_err(|e| format!("FrameArrived subscription failed: {e}"))?;
-    let frame = {
-        session
-            .StartCapture()
-            .map_err(|e| format!("StartCapture failed: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut received: Option<Direct3D11CaptureFrame> = None;
-        while Instant::now() < deadline {
-            pump_messages(Duration::from_millis(20));
-            match receiver.try_recv() {
-                Ok(frame) => {
-                    received = Some(frame);
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            }
-        }
-        received
-            .ok_or_else(|| "no Windows Graphics Capture frame arrived within 5 s".to_string())?
-    };
-
-    let result = (|| -> Result<(usize, usize, usize), String> {
-        let surface: IDirect3DSurface = frame
-            .Surface()
-            .map_err(|e| format!("frame.Surface failed: {e}"))?;
-        let access: IDirect3DDxgiInterfaceAccess = surface
-            .cast()
-            .map_err(|e| format!("IDirect3DDxgiInterfaceAccess cast failed: {e}"))?;
-        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
-            .map_err(|e| format!("GetInterface(ID3D11Texture2D) failed: {e}"))?;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { texture.GetDesc(&mut desc) };
-        let frame_width = desc.Width as i32;
-        let frame_height = desc.Height as i32;
-        let mut staging_desc = desc;
-        staging_desc.Usage = D3D11_USAGE_STAGING;
-        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        staging_desc.BindFlags = 0;
-        staging_desc.MiscFlags = 0;
-        let mut staging: Option<ID3D11Texture2D> = None;
-        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
-            .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
-        let staging = staging.ok_or_else(|| "staging texture is null".to_string())?;
-        unsafe { context.CopyResource(&staging, &texture) };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-            .map_err(|e| format!("Map staging texture failed: {e}"))?;
-        let pitch = mapped.RowPitch as usize;
-        let base = mapped.pData as *const u8;
-        let local_left = rect.left - monitor_left;
-        let local_top = rect.top - monitor_top;
-        let margin = SAMPLE_MARGIN.min(width / 4).min(height / 4);
-        let start_x = margin;
-        let end_x = width - margin - 1;
-        let start_y = margin;
-        let end_y = height - margin - 1;
-        let step_x = ((end_x - start_x) / 10).max(1);
-        let step_y = ((end_y - start_y) / 2).max(1);
-        let (mut samples, mut matches) = (0usize, 0usize);
-        let mut first_mismatch = String::new();
-        for y in (start_y..=end_y).step_by(step_y as usize) {
-            for x in (start_x..=end_x).step_by(step_x as usize) {
-                let frame_x = local_left + x;
-                let frame_y = local_top + y;
-                if frame_x < 0 || frame_y < 0 || frame_x >= frame_width || frame_y >= frame_height {
-                    continue;
-                }
-                samples += 1;
-                // SAFETY: mapped staging texture covers frame_width/frame_height rows of pitch bytes.
-                let pixel = unsafe { base.add(frame_y as usize * pitch + frame_x as usize * 4) };
-                let (b, g, r) = unsafe { (*pixel, *pixel.add(1), *pixel.add(2)) };
-                if pixel_matches_magenta(b, g, r) {
-                    matches += 1;
-                } else if first_mismatch.is_empty() {
-                    first_mismatch = format!(
-                        "({x},{y})={r},{g},{b} frame={frame_width}x{frame_height} local={local_left},{local_top}"
-                    );
-                }
-            }
-        }
-        unsafe { context.Unmap(&staging, 0) };
-        if samples < 12 {
-            return Err(format!(
-                "only {samples} overlay samples fit in the capture frame ({first_mismatch})"
-            ));
-        }
-        if matches != samples {
-            return Err(format!(
-                "overlay pixels present in WGC frame: {matches}/{samples} magenta, first mismatch {first_mismatch}"
-            ));
-        }
-        Ok((samples, matches, frame_width as usize))
-    })();
-    let _ = frame.Close();
-    let _ = pool.RemoveFrameArrived(token);
-    let _ = session.Close();
-    let _ = pool.Close();
-    result.map(|(samples, matches, frame_width)| {
-        format!(
-            "samples={samples}\nmatches={matches}\nframe_width={frame_width}\nrect={},{},{},{}\nmonitor={},{}\n",
-            rect.left, rect.top, width, height, monitor_left, monitor_top
-        )
-    })
 }
 
 fn write_report(path: Option<&Path>, text: &str) {
@@ -418,12 +514,14 @@ fn write_report(path: Option<&Path>, text: &str) {
     }
 }
 
-/// Handles `--wgc-probe <overlay-hwnd> <report-path>` in verification builds.
+/// Handles `--wgc-probe` (monitor) and `--wgc-window-probe` (window).
 pub fn handle_wgc_probe_cli() -> bool {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new("--wgc-probe")) {
-        return false;
-    }
+    let mode = match args.next().as_deref() {
+        Some(flag) if flag == OsStr::new("--wgc-probe") => CaptureMode::Monitor,
+        Some(flag) if flag == OsStr::new("--wgc-window-probe") => CaptureMode::Window,
+        _ => return false,
+    };
     let hwnd_text = args.next().unwrap_or_default();
     let report_path = args.next().map(PathBuf::from);
     let hwnd_value = hwnd_text
@@ -438,7 +536,7 @@ pub fn handle_wgc_probe_cli() -> bool {
         );
         std::process::exit(1);
     }
-    match run_wgc_probe(HWND(hwnd_value as *mut core::ffi::c_void)) {
+    match run_wgc_probe(HWND(hwnd_value as *mut core::ffi::c_void), mode) {
         Ok(details) => write_report(report_path.as_deref(), &format!("ok=true\n{details}")),
         Err(error) => {
             write_report(

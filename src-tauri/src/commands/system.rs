@@ -215,17 +215,27 @@ fn restart_listener_with(app: &AppHandle, state: &AppState, next: &AppSettings) 
 #[tauri::command(async)]
 pub fn set_provider_api_key(
     app: AppHandle,
+    state: State<AppState>,
     provider: String,
     mut api_key: String,
 ) -> Result<HashMap<String, bool>, String> {
-    if api_key.trim().is_empty() || !key_presence_map().contains_key(&provider) {
+    if api_key.trim().is_empty() || !is_known_key_provider(&provider) {
         secrets::zeroize_string(&mut api_key);
         return Err("Enter a key for a known provider. Use Remove saved key to delete one.".into());
+    }
+    let local_only = state
+        .settings
+        .lock()
+        .map(|settings| settings.local_only)
+        .unwrap_or(true);
+    if local_only {
+        secrets::zeroize_string(&mut api_key);
+        return Err("Local only is on. Turn it off before saving a provider key.".into());
     }
     let stored = secrets::store_api_key(&provider, &api_key);
     secrets::zeroize_string(&mut api_key);
     stored?;
-    let status = key_presence_map();
+    let status = key_presence_map(false);
     let _ = app.emit("hud:keys-updated", &status);
     Ok(status)
 }
@@ -236,7 +246,7 @@ pub fn remove_provider_api_key(
     state: State<AppState>,
     provider: String,
 ) -> Result<HashMap<String, bool>, String> {
-    if !key_presence_map().contains_key(&provider) {
+    if !is_known_key_provider(&provider) {
         return Err("Unknown provider.".into());
     }
     let _guard = state
@@ -262,7 +272,12 @@ pub fn remove_provider_api_key(
         let _ = state.pipeline.abort_listening();
         let _ = app.emit("hud:listening-changed", false);
     }
-    let status = key_presence_map();
+    let local_only = state
+        .settings
+        .lock()
+        .map(|settings| settings.local_only)
+        .unwrap_or(true);
+    let status = key_presence_map(local_only);
     let _ = app.emit("hud:keys-updated", &status);
     Ok(status)
 }
@@ -414,7 +429,9 @@ pub fn open_snipper(app: AppHandle, state: State<AppState>) -> Result<(), String
         .map_err(|_| "Controls unavailable.")?;
     state.work.ready()?;
     let settings = state.effective()?;
-    if let Some(err) = ai_routes_readiness_error(&settings.routes) {
+    if let Some(err) = ai::router::ai_routes_readiness_error_with(&settings.routes, |provider| {
+        !settings.local_only && secrets::has_api_key(ai::router::provider_name(provider))
+    }) {
         return Err(err);
     }
     state.coordinator.open_snipper(&app, &settings.stealth)

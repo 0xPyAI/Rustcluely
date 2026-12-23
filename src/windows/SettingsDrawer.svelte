@@ -11,7 +11,7 @@
   import SkillsTab from '../components/settings/SkillsTab.svelte';
   import StealthTab from '../components/settings/StealthTab.svelte';
   import VoiceTab from '../components/settings/VoiceTab.svelte';
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     BookOpen,
     Cpu,
@@ -196,7 +196,7 @@
   });
 
   async function saveKeyInput(provider: string, label: string) {
-    const raw = (keyInputs[provider] ?? '').trim();
+    let raw = (keyInputs[provider] ?? '').trim();
     if (!raw) {
       keyStatusError = true;
       keyStatus = `Enter a valid ${label} key before clicking Save`;
@@ -209,14 +209,45 @@
       keyStatus = err instanceof Error ? err.message : String(err);
       return;
     }
-    if (keyInputs[provider]?.trim() !== raw) return;
-    keyInputs[provider] = '';
+    if (keyInputs[provider]?.trim() === raw) {
+      keyInputs[provider] = '';
+      clearMatchingPasswordInputs(raw);
+    }
+    raw = '';
     keyStatusError = false;
     keyStatus = `Saved ${label} key in Windows Credential Manager`;
     setTimeout(() => {
       keyStatus = null;
     }, 3200);
   }
+
+  function clearMatchingPasswordInputs(savedValue: string) {
+    if (!settingsBody) return;
+    for (const input of settingsBody.querySelectorAll<HTMLInputElement>('input[type="password"]')) {
+      if (input.value.trim() === savedValue) input.value = '';
+    }
+  }
+
+  function clearKeyInputs() {
+    keyInputs = {};
+  }
+
+  function handleClose() {
+    clearKeyInputs();
+    onClose();
+  }
+
+  onMount(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') clearKeyInputs();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  });
+
+  $effect(() => {
+    if (draft.localOnly && Object.keys(keyInputs).length > 0) clearKeyInputs();
+  });
 
   function commit(next: AppSettings) {
     draft = next;
@@ -229,7 +260,7 @@
     if (e.defaultPrevented) return;
     if (e.key === 'Escape') {
       e.preventDefault();
-      onClose();
+      handleClose();
     }
   }}
 />
@@ -340,7 +371,7 @@
         </button>
         <button
           type="button"
-          onclick={onClose}
+          onclick={handleClose}
           class="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
         >
           <X class="w-4 h-4" />

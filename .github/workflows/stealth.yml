@@ -32,7 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          shared-key: rustcluely-windows-x64
+          shared-key: rustcluely-stealth-feature-windows-x64
       - name: Install frontend dependencies
         run: npm ci
       - name: Frontend checks
@@ -40,17 +40,23 @@ jobs:
           npm run check
           npm test
       - name: Build verification executable
-        run: node scripts/desktop.mjs build --features stealth-test-hook
+        run: node scripts/desktop.mjs build --features stealth-test-hook --no-bundle
       - name: Verify stealth behavior
         shell: pwsh
         run: |
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1 2>&1 | Tee-Object -FilePath stealth-verify.txt
+          $dataRoot = Join-Path $env:RUNNER_TEMP ('stealth-data-' + [Guid]::NewGuid().ToString('N'))
+          $dataRoot | Set-Content -LiteralPath stealth-data-root.txt -Encoding ASCII
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stealth.ps1 -DataRoot $dataRoot 2>&1 | Tee-Object -FilePath stealth-verify.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Collect host log
         if: always()
         shell: pwsh
         run: |
           $log = Join-Path $env:LOCALAPPDATA 'RuntimeHost\logs\host.log'
+          if (Test-Path -LiteralPath stealth-data-root.txt) {
+            $dataRoot = (Get-Content -Raw -LiteralPath stealth-data-root.txt).Trim()
+            if ($dataRoot) { $log = Join-Path $dataRoot 'Local\RuntimeHost\logs\host.log' }
+          }
           if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination stealth-host.log }
       - name: Upload stealth check log
         if: always()

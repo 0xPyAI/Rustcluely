@@ -265,6 +265,9 @@ impl PipelineRuntime {
 
     pub fn start_listening(&self, app: AppHandle, settings: AppSettings) -> Result<(), String> {
         self.abort_listening()?;
+        if settings.local_only && !matches!(settings.stt_engine, SttEngineMode::LocalWhisper) {
+            return Err("Local only is on. Cloud speech engines are disabled.".to_string());
+        }
         let session = VoiceSession::new(&self.voice_generation);
 
         // Pre-flight check voice backend readiness so the user gets immediate actionable feedback instead of silent failure.
@@ -849,6 +852,9 @@ async fn transcribe_turn(
     samples: Vec<f32>,
     part: TurnPart,
 ) -> Result<String, String> {
+    if settings.local_only && !matches!(settings.stt_engine, SttEngineMode::LocalWhisper) {
+        return Err("Local only is on. Cloud speech engines are disabled.".to_string());
+    }
     match settings.stt_engine {
         SttEngineMode::LocalWhisper if settings.whisper_model.is_nemotron() => {
             let engine = Arc::clone(nemotron);

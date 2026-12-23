@@ -14,10 +14,15 @@ Built executable to launch. Defaults to src-tauri\target\release\rustcluely.exe.
 
 The test keeps neutral data, logs, the WebView2 profile and models. The
 per-launch run folder of this test is removed when the host stops.
+
+.PARAMETER DataRoot
+Optional isolated profile root. Sets APPDATA to `<DataRoot>\Roaming` and
+LOCALAPPDATA to `<DataRoot>\Local` for the script and child processes.
 #>
 [CmdletBinding()]
 param(
-    [string]$ExePath
+    [string]$ExePath,
+    [string]$DataRoot
 )
 
 Set-StrictMode -Version Latest
@@ -33,6 +38,13 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
     throw "Build executable not found: $ExePath. Run npm run desktop:build first."
 }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
+if ($DataRoot) {
+    $fullDataRoot = [System.IO.Path]::GetFullPath($DataRoot)
+    $env:APPDATA = Join-Path $fullDataRoot 'Roaming'
+    $env:LOCALAPPDATA = Join-Path $fullDataRoot 'Local'
+    New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+    Write-Host "Using isolated data profile root: $fullDataRoot"
+}
 $package = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'package.json') | ConvertFrom-Json
 $productVersion = [string]$package.version
 $roamingRoot = Join-Path $env:APPDATA 'RuntimeHost'
@@ -485,34 +497,54 @@ Check (-not (Test-Path -LiteralPath (Join-Path $localRoot 'wv'))) 'legacy persis
 Check ($visibleHost.Count -ge 1) 'HostWindow top-level windows exist'
 Check (@($visibleHost | Where-Object { $_.Title -match $productPattern }).Count -eq 0) 'visible HostWindow titles contain no product name'
 Check (@($visibleHost | Where-Object { $_.Affinity -eq 17 }).Count -eq $visibleHost.Count) 'visible HostWindow windows use WDA_EXCLUDEFROMCAPTURE (17)'
-$printWindowEmpty = $false
-$bitBltExcluded = $false
-if ($visibleHost.Count -ge 1) {
-    $printWindowEmpty = [StealthProbe]::CaptureIsEmpty([long]$visibleHost[0].Handle)
-    $bitBltExcluded = [StealthProbe]::ScreenCaptureExcludesOverlay([long]$visibleHost[0].Handle)
-}
-Check $printWindowEmpty 'PrintWindow capture of the visible overlay is empty'
-Check $bitBltExcluded 'BitBlt screen capture shows the marker behind the overlay (overlay pixels excluded)'
-if (-not $bitBltExcluded -and $visibleHost.Count -ge 1) { Write-Host "INFO  BitBlt probe: $([StealthProbe]::ScreenCaptureDiagnostic)" }
-
-# Windows Graphics Capture probe runs in the verification-only CLI mode of the
-# built executable while the overlay is visible.
-$wgcReportPath = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-wgc-" + [Guid]::NewGuid().ToString('N') + ".txt")
-Remove-Item -LiteralPath $wgcReportPath -Force -ErrorAction SilentlyContinue
-$wgcExit = -1
-if ($visibleHost.Count -ge 1) {
-    try {
-        $wgcProc = Start-Process -FilePath $ExePath -ArgumentList @('--wgc-probe', ([string]$visibleHost[0].Handle), $wgcReportPath) -Wait -PassThru -WindowStyle Hidden
-        $wgcExit = $wgcProc.ExitCode
-    } catch {
-        $wgcExit = -1
+$printWindowEmpty = $visibleHost.Count -ge 1
+$bitBltExcluded = $visibleHost.Count -ge 1
+$captureErrors = New-Object System.Collections.Generic.List[string]
+foreach ($window in $visibleHost) {
+    if (-not [StealthProbe]::CaptureIsEmpty([long]$window.Handle)) {
+        $printWindowEmpty = $false
+        $captureErrors.Add("PrintWindow failed on window $($window.Handle)")
+    }
+    if (-not [StealthProbe]::ScreenCaptureExcludesOverlay([long]$window.Handle)) {
+        $bitBltExcluded = $false
+        $captureErrors.Add("BitBlt failed on window $($window.Handle): $([StealthProbe]::ScreenCaptureDiagnostic)")
     }
 }
-$wgcDiag = if (Test-Path -LiteralPath $wgcReportPath) { (Get-Content -Raw -LiteralPath $wgcReportPath).Trim() } else { '' }
-$wgcExcluded = $wgcExit -eq 0 -and $wgcDiag -match '(?m)^ok=true$'
-Check $wgcExcluded 'Windows Graphics Capture frame shows the marker behind the overlay (overlay pixels excluded)'
-if (-not $wgcExcluded) { Write-Host ("INFO  WGC probe: exit=$wgcExit report=" + ($wgcDiag -replace "`r?`n", ' | ')) }
-Remove-Item -LiteralPath $wgcReportPath -Force -ErrorAction SilentlyContinue
+Check $printWindowEmpty 'PrintWindow capture of all visible overlay windows is empty'
+Check $bitBltExcluded 'BitBlt screen capture shows the marker behind all visible overlays'
+if ($captureErrors.Count -gt 0) { Write-Host ('INFO  Capture probe errors: ' + ($captureErrors -join ' ; ')) }
+
+# Windows Graphics Capture monitor and window probes run in the verification-only
+# CLI mode of the built executable against every visible overlay window.
+function Invoke-WgcWindowProbes([string]$Flag) {
+    $allOk = $visibleHost.Count -ge 1
+    $details = New-Object System.Collections.Generic.List[string]
+    foreach ($window in $visibleHost) {
+        $reportPath = Join-Path ([System.IO.Path]::GetTempPath()) ("verify-wgc-" + [Guid]::NewGuid().ToString('N') + '.txt')
+        Remove-Item -LiteralPath $reportPath -Force -ErrorAction SilentlyContinue
+        $exitCode = -1
+        try {
+            $proc = Start-Process -FilePath $ExePath -ArgumentList @($Flag, ([string]$window.Handle), $reportPath) -Wait -PassThru -WindowStyle Hidden
+            $exitCode = $proc.ExitCode
+        } catch {
+            $exitCode = -1
+        }
+        $diag = if (Test-Path -LiteralPath $reportPath) { (Get-Content -Raw -LiteralPath $reportPath).Trim() } else { '' }
+        $oneOk = $exitCode -eq 0 -and $diag -match '(?m)^ok=true$'
+        if (-not $oneOk) {
+            $allOk = $false
+            $details.Add("hwnd=$($window.Handle) exit=$exitCode " + ($diag -replace "`r?`n", ' | '))
+        }
+        Remove-Item -LiteralPath $reportPath -Force -ErrorAction SilentlyContinue
+    }
+    return @{ Ok = $allOk; Details = ($details -join ' ; ') }
+}
+$wgcMonitor = Invoke-WgcWindowProbes '--wgc-probe'
+Check $wgcMonitor.Ok 'Windows Graphics Capture frame shows the marker behind all visible overlays'
+if (-not $wgcMonitor.Ok) { Write-Host "INFO  WGC monitor probe: $($wgcMonitor.Details)" }
+$wgcWindow = Invoke-WgcWindowProbes '--wgc-window-probe'
+Check $wgcWindow.Ok 'Windows Graphics Capture window capture contains no overlay pixels'
+if (-not $wgcWindow.Ok) { Write-Host "INFO  WGC window probe: $($wgcWindow.Details)" }
 Check (@($windows | Where-Object { $_.Class -eq 'Tauri Window' }).Count -eq 0) 'default Tauri Window class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'Tao Thread Event Target' }).Count -eq 0) 'default Tao event-target class is not present'
 Check (@($windows | Where-Object { $_.Class -eq 'EventTargetWindow' -and $_.Visible }).Count -eq 1) 'renamed event-target window exists and is visible'

@@ -2,12 +2,31 @@ use crate::*;
 
 /// Uses a typed key when present, otherwise the stored key. The original typed
 /// buffer is cleared before return so only the working copy remains.
-fn supplied_or_stored_key(api_key: Option<String>, provider: &str) -> Option<String> {
+fn allow_stored_key(state: &AppState) -> bool {
+    state
+        .settings
+        .lock()
+        .map(|settings| !settings.local_only)
+        .unwrap_or(false)
+}
+
+/// Uses a typed key when present, otherwise the stored key (unless `read_stored`
+/// is false, such as Local only mode). The original typed buffer is cleared
+/// before return so only the working copy remains.
+fn supplied_or_stored_key(
+    api_key: Option<String>,
+    provider: &str,
+    read_stored: bool,
+) -> Option<String> {
     let mut supplied = api_key.unwrap_or_default();
     let trimmed = supplied.trim().to_string();
     secrets::zeroize_string(&mut supplied);
     if trimmed.is_empty() {
-        secrets::load_api_key(provider)
+        if read_stored {
+            secrets::load_api_key(provider)
+        } else {
+            None
+        }
     } else {
         Some(trimmed)
     }
@@ -22,7 +41,12 @@ pub async fn test_ai_route(
     api_key: Option<String>,
 ) -> Result<ai::route_test::RouteTestReport, String> {
     let (job, client) = state.provider_client(route.provider, route.base_url.as_deref())?;
-    let mut key = supplied_or_stored_key(api_key, ai::router::provider_name(route.provider));
+    let read_stored = allow_stored_key(&state);
+    let mut key = supplied_or_stored_key(
+        api_key,
+        ai::router::provider_name(route.provider),
+        read_stored,
+    );
     let result = job
         .run(ai::route_test::test_route(client, &route, key.as_deref()))
         .await;
@@ -49,7 +73,8 @@ pub async fn verify_provider_key(
         LlmProviderId::Ollama => "ollama",
         LlmProviderId::Custom => "custom",
     };
-    let mut effective_key = supplied_or_stored_key(api_key, provider_str).unwrap_or_default();
+    let mut effective_key =
+        supplied_or_stored_key(api_key, provider_str, allow_stored_key(&state)).unwrap_or_default();
     let (job, client) = state.provider_client(provider, base_url.as_deref())?;
     let result = job
         .run(verify_provider_api_key(
@@ -136,7 +161,8 @@ pub async fn list_provider_models(
     advanced: Option<config::settings::CustomAdvanced>,
 ) -> Result<Vec<String>, String> {
     let (job, client) = state.provider_client(provider, base_url.as_deref())?;
-    let mut key = supplied_or_stored_key(api_key, ai::router::provider_name(provider));
+    let read_stored = allow_stored_key(&state);
+    let mut key = supplied_or_stored_key(api_key, ai::router::provider_name(provider), read_stored);
     let result = job
         .run(ai::model_list::list_provider_models(
             client,
