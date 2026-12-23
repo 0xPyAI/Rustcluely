@@ -4,7 +4,8 @@
   "description": "Command pill HUD: event bridge and drag fallback",
   "windows": ["pill"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging"
   ]
 }

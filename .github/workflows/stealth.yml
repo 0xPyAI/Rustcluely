@@ -1,6 +1,38 @@
 name: Stealth Evasion Check
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'src-tauri/src/platform/**'
+      - 'src-tauri/src/lib.rs'
+      - 'src-tauri/src/window_coordinator.rs'
+      - 'src-tauri/src/commands/**'
+      - 'src-tauri/src/config/settings.rs'
+      - 'src-tauri/vendor/**'
+      - 'src-tauri/windows/**'
+      - 'src-tauri/tauri.conf.json'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'scripts/verify-stealth.ps1'
+      - 'defense/**'
+      - '.github/workflows/stealth.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src-tauri/src/platform/**'
+      - 'src-tauri/src/lib.rs'
+      - 'src-tauri/src/window_coordinator.rs'
+      - 'src-tauri/src/commands/**'
+      - 'src-tauri/src/config/settings.rs'
+      - 'src-tauri/vendor/**'
+      - 'src-tauri/windows/**'
+      - 'src-tauri/tauri.conf.json'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'scripts/verify-stealth.ps1'
+      - 'defense/**'
+      - '.github/workflows/stealth.yml'
   workflow_dispatch:
 
 permissions:

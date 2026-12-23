@@ -20,10 +20,13 @@
   let models = $state<string[] | null>(null);
   let loadError = $state<string | null>(null);
   let query = $state('');
+  let activeIndex = $state(-1);
   let root = $state<HTMLDivElement | null>(null);
   let inputEl = $state<HTMLInputElement | null>(null);
   let lastSource = untrack(() => listSource);
   let loadSeq = 0;
+  let closedByOutside = false;
+  const listboxId = $props.id();
 
   $effect(() => {
     if (listSource !== lastSource) {
@@ -33,6 +36,10 @@
       loading = false;
       models = null;
       loadError = null;
+      query = '';
+      activeIndex = -1;
+      closedByOutside = false;
+      if (inputEl) inputEl.value = value;
     }
   });
 
@@ -61,37 +68,116 @@
     }
   }
 
+  function restoreInput() {
+    query = '';
+    activeIndex = -1;
+    if (inputEl) inputEl.value = value;
+  }
+
   function toggle() {
+    closedByOutside = false;
+    activeIndex = -1;
     open = !open;
     if (open) {
       query = '';
       if (models === null) void load();
-    } else if (inputEl) {
-      query = '';
-      inputEl.value = value;
+    } else {
+      restoreInput();
     }
   }
 
   function pick(id: string) {
+    closedByOutside = false;
     open = false;
     query = '';
+    activeIndex = -1;
     if (inputEl) inputEl.value = id;
     if (id !== value) onChange(id);
+  }
+
+  function commitTypedModel(raw: string) {
+    closedByOutside = false;
+    const trimmed = raw.trim();
+    query = '';
+    activeIndex = -1;
+    if (!trimmed) {
+      if (inputEl) inputEl.value = value;
+      return;
+    }
+    if (inputEl) inputEl.value = trimmed;
+    if (trimmed !== value) onChange(trimmed);
   }
 
   function handleDocumentPointerDown(e: PointerEvent) {
     if (open && root && e.target instanceof Node && !root.contains(e.target)) {
       open = false;
+      activeIndex = -1;
+      closedByOutside = true;
+      restoreInput();
     }
   }
 
   function handleDocumentKeyDown(e: KeyboardEvent) {
-    if (open && e.key === 'Escape') {
+    if (open && e.key === 'Escape' && !e.isComposing) {
       e.stopPropagation();
       e.preventDefault();
       open = false;
+      closedByOutside = false;
+      restoreInput();
+    }
+  }
+
+  function handleFocusOut(e: FocusEvent & { currentTarget: HTMLDivElement }) {
+    const next = e.relatedTarget as Node | null;
+    if (next && e.currentTarget.contains(next)) return;
+    activeIndex = -1;
+    if (open) {
+      open = false;
+      if (query !== '' && inputEl) inputEl.value = value;
       query = '';
-      if (inputEl) inputEl.value = value;
+    }
+  }
+
+  function handleInputKeyDown(e: KeyboardEvent & { currentTarget: HTMLInputElement }) {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!loadModels && models === null) return;
+      e.preventDefault();
+      closedByOutside = false;
+      if (!open) {
+        open = true;
+        query = '';
+        activeIndex = -1;
+        if (models === null) void load();
+      }
+      if (shown.length > 0) {
+        if (activeIndex < 0 || activeIndex >= shown.length) {
+          activeIndex = e.key === 'ArrowDown' ? 0 : shown.length - 1;
+        } else if (e.key === 'ArrowDown') {
+          activeIndex = (activeIndex + 1) % shown.length;
+        } else {
+          activeIndex = (activeIndex - 1 + shown.length) % shown.length;
+        }
+      }
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (open && activeIndex >= 0 && activeIndex < shown.length) {
+        pick(shown[activeIndex]);
+      } else {
+        commitTypedModel(e.currentTarget.value);
+        open = false;
+      }
+      return;
+    }
+    if (e.key === 'Escape' && open) {
+      e.stopPropagation();
+      e.preventDefault();
+      open = false;
+      closedByOutside = false;
+      restoreInput();
     }
   }
 </script>
@@ -102,6 +188,7 @@
 <div
   bind:this={root}
   onmousedown={(e) => e.stopPropagation()}
+  onfocusout={handleFocusOut}
   class="relative flex flex-col gap-1"
   data-no-drag
   data-tauri-drag-region="false"
@@ -110,16 +197,28 @@
     <input
       bind:this={inputEl}
       type="text"
+      role="combobox"
+      aria-expanded={open}
+      aria-controls={listboxId}
+      aria-autocomplete="list"
+      aria-activedescendant={open && activeIndex >= 0 && activeIndex < shown.length
+        ? `${listboxId}-option-${activeIndex}`
+        : undefined}
+      aria-label="{providerName} model"
       {value}
-      oninput={(e) => (query = e.currentTarget.value)}
+      oninput={(e) => {
+        query = e.currentTarget.value;
+        activeIndex = -1;
+        closedByOutside = false;
+      }}
+      onkeydown={handleInputKeyDown}
       onchange={(e) => {
-        const trimmed = e.currentTarget.value.trim();
-        query = '';
-        if (!trimmed) {
-          e.currentTarget.value = value;
+        if (closedByOutside) {
+          closedByOutside = false;
+          restoreInput();
           return;
         }
-        if (trimmed !== value) onChange(trimmed);
+        commitTypedModel(e.currentTarget.value);
       }}
       placeholder="Model ID"
       class="flex-1 min-w-0 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
@@ -139,6 +238,7 @@
 
   {#if open}
     <div
+      id={listboxId}
       role="listbox"
       class="absolute left-0 right-0 top-full mt-1 z-50 max-h-[196px] overflow-y-auto hud-scroll rounded-xl border border-white/15 bg-[#0e1118]/95 backdrop-blur-2xl p-1 shadow-2xl"
     >
@@ -151,16 +251,19 @@
       {:else if shown.length === 0}
         <p class="px-2.5 py-1.5 text-[11px] text-slate-400">No listed model contains "{query.trim()}".</p>
       {:else}
-        {#each shown as id (id)}
+        {#each shown as id, idx (id)}
           <button
             type="button"
+            id="{listboxId}-option-{idx}"
             role="option"
             aria-selected={id === value}
             onmousedown={(e) => e.preventDefault()}
             onclick={() => pick(id)}
-            class="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-mono break-all transition-colors cursor-pointer {id === value
-              ? 'bg-emerald-500/15 text-emerald-200'
-              : 'text-slate-200 hover:bg-white/10'}"
+            class="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-mono break-all transition-colors cursor-pointer {activeIndex === idx
+              ? 'bg-emerald-500/30 text-emerald-100 ring-1 ring-emerald-400/40'
+              : id === value
+                ? 'bg-emerald-500/15 text-emerald-200'
+                : 'text-slate-200 hover:bg-white/10'}"
           >
             {id}
           </button>

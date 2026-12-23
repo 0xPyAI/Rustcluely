@@ -428,13 +428,25 @@ struct StreamState {
 }
 
 impl StreamState {
+    /// Removes up to `count` samples from the front in O(count) without shifting the tail.
+    fn drain_front(&mut self, count: usize) -> Vec<f32> {
+        let count = count.min(self.backlog.len());
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if let Some(sample) = self.backlog.pop_front() {
+                out.push(sample);
+            }
+        }
+        out
+    }
+
     fn accept(&mut self, item: Option<LiveInput>, emit: &mut impl FnMut(LiveEvent)) {
         match item {
             Some(LiveInput::Audio(samples)) => {
                 self.backlog.extend(samples);
                 let excess = self.backlog.len().saturating_sub(MAX_BACKLOG_SAMPLES);
                 if excess > 0 {
-                    self.backlog.drain(..excess);
+                    self.drain_front(excess);
                     emit(LiveEvent::Overloaded);
                 }
             }
@@ -446,7 +458,7 @@ impl StreamState {
     fn take_chunk(&mut self, all: bool) -> Option<Vec<f32>> {
         if self.backlog.len() >= CHUNK_SAMPLES || (all && !self.backlog.is_empty()) {
             let count = self.backlog.len().min(CHUNK_SAMPLES);
-            Some(self.backlog.drain(..count).collect())
+            Some(self.drain_front(count))
         } else {
             None
         }
@@ -475,16 +487,43 @@ impl StreamState {
     }
 }
 
+/// Buffered upstream messages forwarded while a connect or backoff is in progress.
+/// 4096 messages hold several minutes of audio without letting memory grow without bound.
+const INPUT_PUMP_CAPACITY: usize = 4096;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Drains upstream audio continuously from the start of the stream (including slow connects
+/// and reconnect backoffs) into an internal queue so upstream senders never fill and drop speech.
+fn spawn_input_pump(
+    mut input: mpsc::Receiver<LiveInput>,
+) -> (mpsc::Receiver<LiveInput>, AbortOnDrop) {
+    let (fed_tx, fed_rx) = mpsc::channel::<LiveInput>(INPUT_PUMP_CAPACITY);
+    let handle = tokio::spawn(async move {
+        while let Some(item) = input.recv().await {
+            if fed_tx.send(item).await.is_err() {
+                break;
+            }
+        }
+    });
+    (fed_rx, AbortOnDrop(handle))
+}
+
 /// Runs one Gemini Live stream until a stop request is handled, the input closes, or a fatal
 /// error occurs. `emit` receives captions (when live captions are on), final turns, and at most
 /// one fatal error.
-pub async fn run_stream<F>(
-    config: GeminiLiveConfig,
-    mut input: mpsc::Receiver<LiveInput>,
-    mut emit: F,
-) where
+pub async fn run_stream<F>(config: GeminiLiveConfig, input: mpsc::Receiver<LiveInput>, mut emit: F)
+where
     F: FnMut(LiveEvent),
 {
+    // Start the pump before the first connect await so slow handshakes do not drop audio.
+    let (mut fed_rx, _pump_guard) = spawn_input_pump(input);
     let live_captions = config.live_captions;
     let mut emit = |event: LiveEvent| {
         if live_captions || !matches!(event, LiveEvent::Caption(_)) {
@@ -500,7 +539,7 @@ pub async fn run_stream<F>(
     loop {
         let session_start = Instant::now();
         let outcome = match connect(&config).await {
-            Ok(socket) => run_session(&config, socket, &mut input, &mut state, &mut emit).await,
+            Ok(socket) => run_session(&config, socket, &mut fed_rx, &mut state, &mut emit).await,
             Err(end) => SessionOutcome { end, ready: false },
         };
         // A server that accepts the setup and then drops each session must not get endless retries.
@@ -519,6 +558,7 @@ pub async fn run_stream<F>(
                 return;
             }
             SessionEnd::Lost(reason) => {
+                let reason = crate::config::secrets::redact_sensitive_tokens(&reason);
                 state.assembler.close_open_piece();
                 if state.finishing {
                     break;
@@ -533,7 +573,7 @@ pub async fn run_stream<F>(
                 }
                 let delay = reconnect_delay(failures);
                 warn!(%reason, attempt = failures, delay_ms = delay.as_millis() as u64, "Gemini Live session lost, connecting again");
-                state.buffer_input_for(&mut input, delay, &mut emit).await;
+                state.buffer_input_for(&mut fed_rx, delay, &mut emit).await;
             }
         }
         if state.finishing && state.backlog.is_empty() {
@@ -579,6 +619,7 @@ fn classify_connect_error(err: tungstenite::Error) -> SessionEnd {
             .body()
             .as_deref()
             .map(String::from_utf8_lossy)
+            .map(|text| crate::config::secrets::redact_sensitive_tokens(&text))
             .map(|text| text.trim().chars().take(200).collect::<String>())
             .unwrap_or_default();
         let message = if body.is_empty() {
@@ -592,44 +633,75 @@ fn classify_connect_error(err: tungstenite::Error) -> SessionEnd {
             SessionEnd::Lost(message)
         };
     }
-    SessionEnd::Lost(err.to_string())
+    SessionEnd::Lost(crate::config::secrets::redact_sensitive_tokens(
+        &err.to_string(),
+    ))
 }
 
 fn is_fatal_status(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 400 | 401 | 403 | 404 | 429)
+    matches!(status.as_u16(), 400 | 401 | 403 | 404)
 }
 
 /// Close codes 1007 (invalid argument, for example a bad key) and 1008 (policy, for example an
-/// unknown model), quota errors, and billing errors do not recover by connecting again.
+/// unknown model) and billing or permission errors do not recover by connecting again.
+/// Per-minute rate limits and `resource_exhausted` quotas do recover with backoff.
 fn classify_close(code: u16, reason: &str) -> SessionEnd {
-    let reason = reason.trim();
+    let redacted = crate::config::secrets::redact_sensitive_tokens(reason);
+    let reason = redacted.trim();
     let lower = reason.to_ascii_lowercase();
     let detail = if reason.is_empty() {
         format!("close code {code}")
     } else {
         reason.to_string()
     };
+    // Depleted credits or billing state arrive with codes such as 1011, which otherwise mean
+    // a passing server error.
+    if lower.contains("billing")
+        || lower.contains("prepaid")
+        || lower.contains("credit")
+        || lower.contains("deactivated")
+        || lower.contains("permission_denied")
+    {
+        return SessionEnd::Fatal(format!("Gemini Live stopped: {detail}"));
+    }
+    // Google's per-minute RPM quota reports RESOURCE_EXHAUSTED / quota / rate limit and clears
+    // on its own, so it must reconnect with backoff rather than stop the stream.
+    if lower.contains("resource_exhausted")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+    {
+        return SessionEnd::Lost(format!("server rate limit or quota ({code}): {detail}"));
+    }
     if matches!(code, 1007 | 1008) {
         return SessionEnd::Fatal(with_settings_hint(format!(
             "Gemini Live rejected the session: {detail}"
         )));
     }
-    if lower.contains("quota")
-        || lower.contains("resource_exhausted")
-        || lower.contains("rate limit")
-    {
-        return SessionEnd::Fatal(format!("Gemini Live quota exceeded: {detail}"));
-    }
-    // Depleted credits arrive with code 1011, which otherwise means a passing server error.
-    if lower.contains("credits") || lower.contains("billing") {
-        return SessionEnd::Fatal(format!("Gemini Live stopped: {detail}"));
-    }
     SessionEnd::Lost(format!("server closed the session ({code}): {detail}"))
+}
+
+fn contains_number_token(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || bytes.len() < needle_bytes.len() {
+        return false;
+    }
+    (0..=(bytes.len() - needle_bytes.len())).any(|i| {
+        &bytes[i..i + needle_bytes.len()] == needle_bytes
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && (i + needle_bytes.len() == bytes.len()
+                || !bytes[i + needle_bytes.len()].is_ascii_digit())
+    })
 }
 
 fn with_settings_hint(message: String) -> String {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("api key") || lower.contains("401") || lower.contains("403") {
+    if lower.contains("api key")
+        || contains_number_token(&lower, "401")
+        || contains_number_token(&lower, "403")
+    {
         format!("{message} Check the Gemini key in Settings -> AI Models.")
     } else if lower.contains("not found") || lower.contains("not supported") {
         format!("{message} Check the Gemini Live model in Settings -> Audio & Whisper.")
@@ -712,6 +784,7 @@ async fn run_session<F: FnMut(LiveEvent)>(
     }
 
     // Keep reading audio until the server confirms the setup.
+    let mut upstream_closed = false;
     let setup_deadline = Instant::now() + SETUP_TIMEOUT;
     loop {
         tokio::select! {
@@ -720,7 +793,12 @@ async fn run_session<F: FnMut(LiveEvent)>(
                 Frame::Update(_) | Frame::Ignore => {}
                 Frame::End(end) => return SessionOutcome { end, ready: false },
             },
-            item = input.recv(), if !state.finishing => state.accept(item,emit),
+            item = input.recv(), if !upstream_closed => {
+                if item.is_none() {
+                    upstream_closed = true;
+                }
+                state.accept(item, emit);
+            },
             _ = sleep_until(setup_deadline) => {
                 return lost("no setup reply within 10 s".to_string(), false);
             }
@@ -737,12 +815,16 @@ async fn run_session<F: FnMut(LiveEvent)>(
     let mut draining_for_stop = false;
 
     loop {
-        if drain_until.is_none() {
+        // Flush queued audio at the top of every pass, including tail audio that arrived
+        // from the pump after a stop request started a drain.
+        if drain_until.is_none() || state.finishing {
             while let Some(chunk) = state.take_chunk(state.finishing) {
                 if let Err(err) = sink.send(Message::text(audio_message(&chunk))).await {
                     return lost(format!("audio send failed: {err}"), true);
                 }
             }
+        }
+        if drain_until.is_none() {
             let age = started.elapsed();
             let renew = !state.finishing
                 && (go_away
@@ -809,7 +891,12 @@ async fn run_session<F: FnMut(LiveEvent)>(
                     return SessionOutcome { end, ready: true };
                 }
             },
-            item = input.recv(), if drain_until.is_none() && !state.finishing => state.accept(item,emit),
+            item = input.recv(), if !upstream_closed => {
+                if item.is_none() {
+                    upstream_closed = true;
+                }
+                state.accept(item, emit);
+            },
             _ = sleep_until(turn_deadline.unwrap_or_else(far_future)), if turn_deadline.is_some() => {
                 if let Some(text) = state.assembler.poll(Instant::now()) {
                     emit(LiveEvent::Final(text));
@@ -1064,7 +1151,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_close(1011, "RESOURCE_EXHAUSTED: quota"),
-            SessionEnd::Fatal(_)
+            SessionEnd::Lost(_)
         ));
         // The reason text of the real service, December 2026.
         assert!(matches!(
@@ -1074,6 +1161,240 @@ mod tests {
             ),
             SessionEnd::Fatal(message) if message.contains("credits are depleted")
         ));
+    }
+
+    #[test]
+    fn status_429_and_rate_limits_are_retryable_while_billing_is_fatal() {
+        assert!(!is_fatal_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_fatal_status(StatusCode::BAD_REQUEST));
+        assert!(is_fatal_status(StatusCode::UNAUTHORIZED));
+        assert!(is_fatal_status(StatusCode::FORBIDDEN));
+        assert!(is_fatal_status(StatusCode::NOT_FOUND));
+
+        for (code, reason) in [
+            (1011, "RESOURCE_EXHAUSTED: Request rate limit exceeded"),
+            (1011, "Too Many Requests: try again later"),
+            (1008, "RESOURCE_EXHAUSTED: quota exceeded for project"),
+            (1011, "rate_limit reached, please retry shortly"),
+            (1007, "quota exceeded for requests per minute"),
+        ] {
+            assert!(
+                matches!(classify_close(code, reason), SessionEnd::Lost(_)),
+                "{code} {reason} must reconnect"
+            );
+        }
+        for reason in [
+            "Billing account is not active",
+            "Your prepaid credits are exhausted",
+            "credit balance depleted",
+            "Project deactivated due to billing",
+            "permission_denied: caller cannot use model",
+        ] {
+            assert!(
+                matches!(classify_close(1011, reason), SessionEnd::Fatal(_)),
+                "{reason} must be fatal"
+            );
+        }
+        // Retryable close codes stay transient.
+        for code in [1006, 1011, 1012, 1013] {
+            assert!(matches!(
+                classify_close(code, "try again"),
+                SessionEnd::Lost(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn settings_hint_matches_only_standalone_status_codes() {
+        assert!(
+            with_settings_hint("HTTP 401 Unauthorized".to_string())
+                .contains("Settings -> AI Models")
+        );
+        assert!(
+            with_settings_hint("HTTP 403 Forbidden".to_string()).contains("Settings -> AI Models")
+        );
+        assert!(
+            !with_settings_hint("HTTP 1401 on v1.4030 build 403401".to_string())
+                .contains("Settings -> AI Models")
+        );
+    }
+
+    #[test]
+    fn close_reason_redacts_secret_tokens() {
+        let SessionEnd::Lost(message) = classify_close(
+            1011,
+            "upstream failed with api_key=supersecretvalue12345 and Bearer abcdefgh12345678",
+        ) else {
+            panic!("expected retryable close");
+        };
+        assert!(!message.contains("supersecretvalue12345"), "{message}");
+        assert!(!message.contains("abcdefgh12345678"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    #[test]
+    fn stream_state_backlog_pop_front_keeps_order_and_cap() {
+        let mut state = StreamState {
+            backlog: VecDeque::new(),
+            assembler: TurnAssembler::new(Duration::from_millis(500)),
+            finishing: false,
+        };
+        let mut events = Vec::new();
+        state.accept(Some(LiveInput::Audio(vec![1.0; 10])), &mut |e| {
+            events.push(e)
+        });
+        state.accept(Some(LiveInput::Audio(vec![2.0; 10])), &mut |e| {
+            events.push(e)
+        });
+        assert_eq!(state.drain_front(7), vec![1.0; 7]);
+        let mut expected_rest = vec![1.0; 3];
+        expected_rest.extend(vec![2.0; 10]);
+        assert_eq!(state.take_chunk(true), Some(expected_rest));
+        assert_eq!(state.take_chunk(true), None);
+
+        // Exceeding the 20 s cap drops the oldest samples first and reports Overloaded.
+        state.accept(
+            Some(LiveInput::Audio(vec![0.5; MAX_BACKLOG_SAMPLES + 100])),
+            &mut |e| events.push(e),
+        );
+        assert_eq!(state.backlog.len(), MAX_BACKLOG_SAMPLES);
+        assert_eq!(events, vec![LiveEvent::Overloaded]);
+    }
+
+    #[tokio::test]
+    async fn input_pump_drains_upstream_beyond_channel_capacity_in_order() {
+        let (tx, rx) = mpsc::channel::<LiveInput>(256);
+        for i in 0..256 {
+            tx.try_send(LiveInput::Audio(vec![i as f32]))
+                .expect("first 256 fit in upstream channel");
+        }
+        assert!(
+            tx.try_send(LiveInput::Audio(vec![999.0])).is_err(),
+            "upstream channel is full before the pump runs"
+        );
+
+        let (mut fed_rx, _guard) = spawn_input_pump(rx);
+        // Pump drains upstream while no consumer reads `fed_rx` (slow connect).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for i in 256..1_200 {
+            tx.send(LiveInput::Audio(vec![i as f32])).await.unwrap();
+        }
+        drop(tx);
+
+        let mut seen = Vec::new();
+        while let Some(item) = fed_rx.recv().await {
+            let LiveInput::Audio(samples) = item else {
+                panic!("expected audio");
+            };
+            seen.push(samples[0] as usize);
+        }
+        assert_eq!(seen, (0..1_200).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn slow_connect_buffers_audio_and_finishing_forwards_tail_audio() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        // 300 messages exceed the upstream channel's 256 slots, while 300 * 800 samples (15 s)
+        // stay inside the 20 s `StreamState` backlog cap.
+        let chunk_len = CHUNK_SAMPLES / 2;
+        let total_chunks: usize = 300;
+        let tail_chunks: usize = 5;
+        let tag = |j: usize| ((j as f32 / 1024.0) * 32767.0).round() as i16;
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // Delay the handshake so a 256-message upstream channel would overflow without a pump.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let setup = ws.next().await.unwrap().unwrap();
+            assert!(setup.to_text().unwrap().contains("\"setup\""));
+            ws.send(Message::text(r#"{"setupComplete":{}}"#))
+                .await
+                .unwrap();
+
+            let mut pcm_samples = Vec::new();
+            let mut saw_stream_end = false;
+            let mut client_closed = false;
+            let collect = async {
+                while let Some(msg) = ws.next().await {
+                    let msg = msg.unwrap();
+                    if msg.is_close() {
+                        client_closed = true;
+                        break;
+                    }
+                    let Ok(text) = msg.to_text() else { continue };
+                    if text.contains("\"audio\"") {
+                        let value: Value = serde_json::from_str(text).unwrap();
+                        let b64 = value["realtimeInput"]["audio"]["data"].as_str().unwrap();
+                        let pcm = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .unwrap();
+                        for pair in pcm.as_chunks::<2>().0 {
+                            pcm_samples.push(i16::from_le_bytes(*pair));
+                        }
+                    } else if text.contains("audioStreamEnd") {
+                        saw_stream_end = true;
+                    }
+                }
+            };
+            timeout(Duration::from_secs(10), collect)
+                .await
+                .expect("server collection timed out");
+            (pcm_samples, saw_stream_end, client_closed)
+        });
+
+        let (tx, rx) = mpsc::channel::<LiveInput>(256);
+        let feeder = tokio::spawn(async move {
+            // Every message fits through the bounded upstream channel during the slow handshake.
+            timeout(Duration::from_secs(2), async {
+                for i in 0..total_chunks {
+                    tx.send(LiveInput::Audio(vec![i as f32 / 1024.0; chunk_len]))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await
+            .expect("upstream channel must be pumped during connect");
+            tx.send(LiveInput::Finish).await.unwrap();
+            // Audio arriving after `Finish` (while the drain window is open) must also reach
+            // the server before the socket closes.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for i in 0..tail_chunks {
+                tx.send(LiveInput::Audio(vec![
+                    (total_chunks + i) as f32 / 1024.0;
+                    chunk_len
+                ]))
+                .await
+                .unwrap();
+            }
+        });
+
+        let config = test_config(endpoint);
+        let mut events = Vec::new();
+        timeout(
+            Duration::from_secs(15),
+            run_stream(config, rx, |event| events.push(event)),
+        )
+        .await
+        .expect("stream must finish cleanly");
+        feeder.await.unwrap();
+        let (pcm_samples, saw_stream_end, client_closed) = server.await.unwrap();
+
+        assert!(saw_stream_end, "server must receive audioStreamEnd");
+        assert!(client_closed, "client must close the socket after stopping");
+        assert_eq!(pcm_samples.len(), (total_chunks + tail_chunks) * chunk_len);
+        for j in 0..(total_chunks + tail_chunks) {
+            assert!(
+                pcm_samples[j * chunk_len..(j + 1) * chunk_len]
+                    .iter()
+                    .all(|&s| s == tag(j)),
+                "chunk {j} samples mismatch"
+            );
+        }
+        assert!(!events.iter().any(|e| matches!(e, LiveEvent::Fatal(_))));
     }
 
     #[tokio::test]

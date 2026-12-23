@@ -1,6 +1,7 @@
 // Keep compiler settings local to the build. No global Rust or PATH changes.
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { updateConfig } from './update-config.mjs';
@@ -31,13 +32,22 @@ function configureMinGW() {
     '--target=x86_64-w64-windows-gnu',
     ...[headers, builtins].map((p) => '-isystem "' + p.replaceAll('\\', '/') + '"'),
   ].join(' ');
-  env.CARGO_BUILD_JOBS ??= '8';
+  const jobs = Math.max(1, Math.min(16, availableParallelism() - 1));
+  env.CARGO_BUILD_JOBS ??= String(jobs);
   if (!env.LIBCLANG_PATH) {
-    // uv caches this wheel in an isolated environment, independent of system Python.
-    env.LIBCLANG_PATH = output('uv', [
-      'run', '--no-project', '--with', 'libclang==18.1.1', 'python', '-c',
-      "import clang, pathlib; print(pathlib.Path(clang.__file__).parent / 'native')",
-    ]);
+    try {
+      // uv caches this wheel in an isolated environment, independent of system Python.
+      env.LIBCLANG_PATH = output('uv', [
+        'run', '--no-project', '--with', 'libclang==18.1.1', 'python', '-c',
+        "import clang, pathlib; print(pathlib.Path(clang.__file__).parent / 'native')",
+      ]);
+    } catch (error) {
+      throw new Error(
+        'MinGW libclang setup needs uv on PATH or set LIBCLANG_PATH to a folder containing libclang.dll. ' +
+          'Install uv (winget install astral-sh.uv) or set LIBCLANG_PATH. ' +
+          `Original error: ${error.message}`,
+      );
+    }
   }
 }
 

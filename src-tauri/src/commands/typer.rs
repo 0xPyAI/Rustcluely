@@ -1,5 +1,17 @@
 use crate::*;
 
+const MAX_TYPER_CHARS: usize = 50_000;
+
+fn check_typer_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_TYPER_CHARS * 4 || text.chars().count() > MAX_TYPER_CHARS {
+        return Err("Snippet is too long to auto-type (maximum 50,000 characters).".into());
+    }
+    if platform::windows::typer::build_typer_steps(text).is_empty() {
+        return Err("Code snippet is empty: nothing to type.".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TyperStateEvent {
@@ -11,10 +23,13 @@ struct TyperStateEvent {
 
 #[tauri::command]
 pub async fn auto_type_text(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     text: String,
 ) -> Result<(), String> {
+    require_window(&window, &["answer"])?;
+    check_typer_text(&text)?;
     let (wpm, trim_indent, delay_secs) = state
         .settings
         .lock()
@@ -22,16 +37,7 @@ pub async fn auto_type_text(
         .unwrap_or((88, true, 5));
 
     {
-        use platform::windows::typer::build_typer_steps;
-
-        let total_chars = build_typer_steps(&text).len();
-        if total_chars == 0 {
-            return Err("Code snippet is empty: nothing to auto-type.".to_string());
-        }
-        if state.typer.is_active() {
-            return Err("Auto-typer is already active.".to_string());
-        }
-
+        let total_chars = platform::windows::typer::build_typer_steps(&text).len();
         let typer = state.typer.clone();
         let app_handle = app.clone();
         let text_for_fallback = text.clone();
@@ -41,6 +47,9 @@ pub async fn auto_type_text(
                 .lock()
                 .map_err(|_| "Controls unavailable.")?;
             state.work.ready()?;
+            if state.typer.is_active() {
+                return Err("Auto-typer is already active.".to_string());
+            }
             typer.reset()
         };
 
@@ -143,10 +152,13 @@ fn handle_typer_result(app: &AppHandle, err: String, fallback_text: &str) -> Res
 
 #[tauri::command]
 pub async fn start_tap_type(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     text: String,
 ) -> Result<(), String> {
+    require_window(&window, &["answer"])?;
+    check_typer_text(&text)?;
     let trim_indent = state
         .settings
         .lock()
@@ -154,13 +166,6 @@ pub async fn start_tap_type(
         .unwrap_or(true);
 
     {
-        use platform::windows::typer::build_typer_steps;
-        if build_typer_steps(&text).is_empty() {
-            return Err("Code snippet is empty: nothing to tap-type.".to_string());
-        }
-        if state.typer.is_active() {
-            state.typer.cancel();
-        }
         let typer = state.typer.clone();
         let app_handle = app.clone();
         let text_for_fallback = text.clone();
@@ -170,6 +175,11 @@ pub async fn start_tap_type(
                 .lock()
                 .map_err(|_| "Controls unavailable.")?;
             state.work.ready()?;
+            if state.typer.is_active() {
+                return Err(
+                    "Auto-typer is already active. Stop it before starting another.".into(),
+                );
+            }
             typer.reset()
         };
         let res = tokio::task::spawn_blocking(move || {
@@ -201,55 +211,67 @@ pub async fn start_tap_type(
 }
 
 #[tauri::command]
-pub fn pause_auto_type(app: AppHandle, state: State<AppState>) {
-    {
-        state.typer.pause();
-        if state.typer.is_active() {
-            let _ = app.emit(
-                "hud:typer-state",
-                TyperStateEvent {
-                    state: "paused",
-                    typed_chars: 0,
-                    total_chars: 0,
-                    remaining_secs: None,
-                },
-            );
-        }
-    }
-}
-
-#[tauri::command]
-pub fn resume_auto_type(app: AppHandle, state: State<AppState>) {
-    {
-        let was_paused = state.typer.is_paused();
-        state.typer.skip_countdown();
-        state.typer.resume();
-        if was_paused && state.typer.is_active() {
-            let _ = app.emit(
-                "hud:typer-state",
-                TyperStateEvent {
-                    state: "typing",
-                    typed_chars: 0,
-                    total_chars: 0,
-                    remaining_secs: None,
-                },
-            );
-        }
-    }
-}
-
-#[tauri::command]
-pub fn cancel_auto_type(app: AppHandle, state: State<AppState>) {
-    {
-        state.typer.cancel();
+pub fn pause_auto_type(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["answer"])?;
+    state.typer.pause();
+    if state.typer.is_active() {
         let _ = app.emit(
             "hud:typer-state",
             TyperStateEvent {
-                state: "cancelled",
+                state: "paused",
                 typed_chars: 0,
                 total_chars: 0,
                 remaining_secs: None,
             },
         );
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resume_auto_type(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["answer"])?;
+    let was_paused = state.typer.is_paused();
+    state.typer.skip_countdown();
+    state.typer.resume();
+    if was_paused && state.typer.is_active() {
+        let _ = app.emit(
+            "hud:typer-state",
+            TyperStateEvent {
+                state: "typing",
+                typed_chars: 0,
+                total_chars: 0,
+                remaining_secs: None,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_auto_type(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["answer"])?;
+    state.typer.cancel();
+    let _ = app.emit(
+        "hud:typer-state",
+        TyperStateEvent {
+            state: "cancelled",
+            typed_chars: 0,
+            total_chars: 0,
+            remaining_secs: None,
+        },
+    );
+    Ok(())
 }

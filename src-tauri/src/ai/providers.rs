@@ -30,13 +30,84 @@ pub struct InferenceRequest {
     pub image_jpeg: Option<Vec<u8>>,
 }
 
+/// Blocks link-local cloud metadata addresses and metadata hostnames while
+/// allowing loopback and ordinary LAN addresses (users run local servers on LAN).
+pub(crate) fn is_blocked_metadata_host(url: &reqwest::Url) -> bool {
+    let host = match url.host_str() {
+        Some(h) => h
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+        None => return true,
+    };
+    if host == "metadata.google.internal" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        }
+    } else {
+        false
+    }
+}
+
+/// Parses an HTTP(S) base URL, rejects URL userinfo and metadata hosts, and strips
+/// query and fragment so appending `/chat/completions` never lands inside a query.
+pub(crate) fn sanitized_http_base(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| "Base URL is not a valid http/https address.".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err("Base URL must use http or https.".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Put credentials in the API key field, not in the Base URL.".into());
+    }
+    if is_blocked_metadata_host(&url) {
+        return Err("Link-local cloud metadata addresses are not allowed as a Base URL.".into());
+    }
+    Ok(url)
+}
+
+pub(crate) fn base_url_without_query_or_fragment(raw: &str) -> String {
+    match sanitized_http_base(raw) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string().trim_end_matches('/').to_string()
+        }
+        Err(_) => raw
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw.trim())
+            .trim_end_matches('/')
+            .to_string(),
+    }
+}
+
+/// Display URL with query, fragment and userinfo stripped so tokens never appear in errors/logs.
+pub(crate) fn url_without_secrets(url: &str) -> String {
+    match reqwest::Url::parse(url.trim()) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => url.split(['?', '#']).next().unwrap_or(url).to_string(),
+    }
+}
+
 /// Never send a prompt or a saved key to the example host, even after a
 /// trailing slash, capitalization or a different path is pasted into the box.
 pub fn custom_base_url(base_url: Option<&str>) -> Option<&str> {
     let base = base_url?.trim();
-    let url = reqwest::Url::parse(base).ok()?;
+    let url = sanitized_http_base(base).ok()?;
     let host = url.host_str()?.trim_end_matches('.');
-    (matches!(url.scheme(), "http" | "https") && host != "api.example.com").then_some(base)
+    (host != "api.example.com").then_some(base)
 }
 
 pub fn endpoint_for_provider(
@@ -45,19 +116,26 @@ pub fn endpoint_for_provider(
     model: &str,
 ) -> String {
     match provider {
-        LlmProviderId::Gemini => format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
-        ),
+        LlmProviderId::Gemini => {
+            let mut url =
+                reqwest::Url::parse("https://generativelanguage.googleapis.com/v1beta/models")
+                    .expect("static Gemini base URL");
+            if let Ok(mut segments) = url.path_segments_mut() {
+                segments.push(&format!("{model}:streamGenerateContent"));
+            }
+            url.query_pairs_mut().append_pair("alt", "sse");
+            url.to_string()
+        }
         LlmProviderId::Groq => "https://api.groq.com/openai/v1/chat/completions".to_string(),
         LlmProviderId::Openrouter => "https://openrouter.ai/api/v1/chat/completions".to_string(),
         LlmProviderId::Openai => "https://api.openai.com/v1/chat/completions".to_string(),
         LlmProviderId::Anthropic => "https://api.anthropic.com/v1/messages".to_string(),
         LlmProviderId::Ollama => {
-            let base = custom_base
+            let raw = custom_base
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("http://127.0.0.1:11434")
-                .trim_end_matches('/');
+                .unwrap_or("http://127.0.0.1:11434");
+            let base = base_url_without_query_or_fragment(raw);
             if base.ends_with("/v1") {
                 format!("{base}/chat/completions")
             } else {
@@ -67,16 +145,61 @@ pub fn endpoint_for_provider(
         LlmProviderId::Custom => {
             // No fallback to a real provider: the Custom key must only go to the user's URL.
             // stream_provider_response refuses a Custom route without a real Base URL.
-            let base = custom_base_url(custom_base)
-                .unwrap_or_default()
-                .trim_end_matches('/');
-            if base.ends_with("/chat/completions") {
-                base.to_string()
+            let raw = custom_base_url(custom_base).unwrap_or_default();
+            let base = base_url_without_query_or_fragment(raw);
+            if base.is_empty() {
+                String::new()
+            } else if base.ends_with("/chat/completions") {
+                base
             } else {
                 format!("{base}/chat/completions")
             }
         }
     }
+}
+
+/// Reads an error response body up to `max_bytes` (extra bytes are ignored, never buffered).
+pub(crate) async fn read_error_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    loop {
+        if buf.len() >= max_bytes {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let remaining = max_bytes - buf.len();
+                let take = remaining.min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Reads a success body into memory only up to `max_bytes`, failing cleanly on overflow.
+pub(crate) async fn read_success_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(65_536));
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err("Server response exceeded the allowed size limit.".to_string());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(format!("Could not read server response: {err}")),
+            Err(_) => return Err("Timed out while reading server response.".to_string()),
+        }
+    }
+    String::from_utf8(buf).map_err(|_| "Server response was not valid UTF-8.".to_string())
 }
 
 pub fn extract_openai_sse_delta(raw_json: &str) -> Option<String> {
@@ -270,9 +393,11 @@ where
                 "generationConfig": { "temperature": 0.25 }
             });
 
+            let key_header = crate::config::secrets::sensitive_header_value(key)
+                .ok_or_else(|| "Invalid characters in Gemini API key".to_string())?;
             client
                 .post(url)
-                .header("x-goog-api-key", key)
+                .header("x-goog-api-key", key_header)
                 .json(&payload)
                 .send()
                 .await
@@ -305,9 +430,11 @@ where
                 "messages": messages
             });
 
+            let key_header = crate::config::secrets::sensitive_header_value(key)
+                .ok_or_else(|| "Invalid characters in Anthropic API key".to_string())?;
             client
                 .post(url)
-                .header("x-api-key", key)
+                .header("x-api-key", key_header)
                 .header("anthropic-version", "2023-06-01")
                 .json(&payload)
                 .send()
@@ -345,8 +472,8 @@ where
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(180).collect();
+        let body = read_error_body_capped(response, 65_536).await;
+        let snippet: String = redact_sensitive_tokens(&body).chars().take(180).collect();
         let reason = failure_reason(status.as_u16(), &body);
         return Err(format!(
             "{reason} (HTTP {status} from {provider:?}): {snippet}"
@@ -355,7 +482,7 @@ where
 
     // A 200 reply that is a web page or has no text must fail. Before, it ended as an empty
     // answer with no error, so the chat showed nothing.
-    let url = response.url().to_string();
+    let url = url_without_secrets(response.url().as_str());
     let content_type = reply_content_type(response.headers());
     if content_type == "text/html" {
         return Err(web_page_error(provider, &url, status));
@@ -363,10 +490,8 @@ where
     let mut got_text = false;
     if content_type == "application/json" {
         // Some servers ignore "stream": true and send the whole reply as one JSON object.
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("{provider:?} reply could not be read: {e}"))?;
+        // Cap whole-JSON bodies so a misbehaving endpoint cannot OOM the app.
+        let body = read_success_body_capped(response, 16 * 1024 * 1024).await?;
         if serde_json::from_str::<Value>(&body).is_ok() {
             if let Some(err) = extract_sse_error("", &body) {
                 return Err(format!("{provider:?} error: {err}"));
@@ -571,12 +696,16 @@ async fn verify_provider_api_key_inner(
     }
 
     let res = match provider {
-        LlmProviderId::Gemini => client
-            .get("https://generativelanguage.googleapis.com/v1beta/models")
-            .header("x-goog-api-key", key)
-            .send()
-            .await
-            .map_err(|e| format!("Gemini check failed: {e}"))?,
+        LlmProviderId::Gemini => {
+            let value = crate::config::secrets::sensitive_header_value(key)
+                .ok_or_else(|| "Invalid characters in Gemini API key".to_string())?;
+            client
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", value)
+                .send()
+                .await
+                .map_err(|e| format!("Gemini check failed: {e}"))?
+        }
         LlmProviderId::Groq => client
             .get("https://api.groq.com/openai/v1/models")
             .bearer_auth(key)
@@ -595,13 +724,17 @@ async fn verify_provider_api_key_inner(
             .send()
             .await
             .map_err(|e| format!("OpenAI check failed: {e}"))?,
-        LlmProviderId::Anthropic => client
-            .get("https://api.anthropic.com/v1/models")
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01")
-            .send()
-            .await
-            .map_err(|e| format!("Anthropic check failed: {e}"))?,
+        LlmProviderId::Anthropic => {
+            let value = crate::config::secrets::sensitive_header_value(key)
+                .ok_or_else(|| "Invalid characters in Anthropic API key".to_string())?;
+            client
+                .get("https://api.anthropic.com/v1/models")
+                .header("x-api-key", value)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await
+                .map_err(|e| format!("Anthropic check failed: {e}"))?
+        }
         LlmProviderId::Ollama => {
             let url = crate::ai::model_list::models_url(provider, base_url)?;
             client
@@ -626,18 +759,18 @@ async fn verify_provider_api_key_inner(
     if status.is_success() {
         // A website answers 200 to any address, so a web page does not prove the key.
         if reply_content_type(res.headers()) == "text/html" {
-            return Err(web_page_error(provider, res.url().as_str(), status));
+            return Err(web_page_error(
+                provider,
+                &url_without_secrets(res.url().as_str()),
+                status,
+            ));
         }
         Ok(format!("{provider:?} key verified (HTTP {status})"))
     } else {
-        let body = res.text().await.unwrap_or_default();
+        let body = read_error_body_capped(res, 65_536).await;
         let snippet: String = body.chars().take(160).collect();
         let message = format!("HTTP {status}: {snippet}");
-        Err(if provider == LlmProviderId::Custom {
-            redact_sensitive_tokens(&message)
-        } else {
-            message
-        })
+        Err(redact_sensitive_tokens(&message))
     }
 }
 

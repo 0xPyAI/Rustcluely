@@ -134,6 +134,8 @@ if (Test-Path -LiteralPath $portablePath) {
                 $info = (Get-Item -LiteralPath $launcherPath).VersionInfo
                 Check ($info.ProductName -eq 'UtilityApp' -and $info.FileDescription -eq 'UtilityApp') "portable HostLauncher ProductName and FileDescription are neutral ($($info.ProductName) / $($info.FileDescription))"
                 Check ($info.CompanyName -eq 'Vendor') "portable HostLauncher CompanyName is neutral ($($info.CompanyName))"
+                Check ($info.ProductVersion -eq $version) "portable HostLauncher ProductVersion matches package version ($($info.ProductVersion))"
+                Check ($info.FileVersion -eq $version) "portable HostLauncher FileVersion matches package version ($($info.FileVersion))"
                 Check ([string]$info.LegalCopyright -notmatch $productPattern) 'portable HostLauncher LegalCopyright contains no product name'
                 $bytes = [IO.File]::ReadAllBytes($launcherPath)
                 $unsignedBytes = Get-PayloadWithoutCertificateTable -Bytes $bytes

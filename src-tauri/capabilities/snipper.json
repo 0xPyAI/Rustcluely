@@ -4,6 +4,7 @@
   "description": "Region capture overlay: event bridge only",
   "windows": ["snipper"],
   "permissions": [
-    "core:default"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

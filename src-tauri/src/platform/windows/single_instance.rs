@@ -10,10 +10,10 @@ use std::sync::OnceLock;
 use std::thread;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, SetLastError,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -24,6 +24,7 @@ const INSTANCE_PREFIX: &str = "Local\\WinHostRuntime-";
 const EVENT_SUFFIX: &str = "-evt";
 const SIGNAL_RETRY_COUNT: u32 = 40;
 const SIGNAL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+const LISTENER_POLL_MS: u32 = 500;
 
 fn wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -53,15 +54,19 @@ pub struct InstanceGuard {
 
 // SAFETY: kernel handles can be waited on and closed from any thread.
 unsafe impl Send for InstanceGuard {}
-// SAFETY: Tauri state only needs shared access; both handles stay open until Drop.
+// SAFETY: Tauri state only needs shared access; handles stay open for the process lifetime.
 unsafe impl Sync for InstanceGuard {}
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
+        // SAFETY: the mutex handle is owned by this guard and is not closed elsewhere.
         unsafe {
-            let _ = CloseHandle(self.event);
             let _ = CloseHandle(self.mutex);
         }
+        // `self.event` is intentionally NOT closed here: the detached listener thread holds a
+        // copy of this handle value, and closing it while the thread might wake could close a
+        // recycled handle or leave the thread waiting on a closed handle. Windows reclaims all
+        // process handles on process exit anyway.
     }
 }
 
@@ -81,8 +86,18 @@ pub struct InstanceListener {
 unsafe impl Send for InstanceListener {}
 
 impl InstanceListener {
+    /// Waits in bounded slices so the thread never blocks in an `INFINITE` wait.
     fn wait_once(&self) -> bool {
-        unsafe { WaitForSingleObject(self.event, INFINITE).0 == 0 }
+        loop {
+            // SAFETY: `self.event` remains open for the entire process lifetime.
+            let status = unsafe { WaitForSingleObject(self.event, LISTENER_POLL_MS) };
+            if status == WAIT_OBJECT_0 {
+                return true;
+            }
+            if status != WAIT_TIMEOUT {
+                return false;
+            }
+        }
     }
 
     /// Starts a listener thread that calls `on_reactivate` for every later launch.
@@ -106,36 +121,48 @@ impl InstanceListener {
 
 /// Returns `Some` for the first instance. When another instance exists, signals
 /// it to restore its HUD and returns `None`.
+///
+/// The named event is created before the mutex, so any process that observes an
+/// existing mutex is guaranteed to find the named event already created.
 pub fn acquire_primary() -> Option<InstanceGuard> {
     let (mutex_name, event_name) = object_names();
     let mutex_wide = wide_null(mutex_name);
     let event_wide = wide_null(event_name);
+    // SAFETY: name buffers are NUL-terminated and valid for the duration of each call.
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) }.ok()?;
+    // SAFETY: no pointers; resets last error so mutex creation result is unambiguous.
     unsafe { SetLastError(ERROR_SUCCESS) };
-    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) }.ok()?;
-    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    if already_exists {
-        unsafe {
-            let _ = CloseHandle(mutex);
-        }
-        signal_existing_instance(&event_wide);
-        return None;
-    }
-    let event = match unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) } {
+    // SAFETY: name buffer is NUL-terminated and valid for the duration of the call.
+    let mutex = match unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) } {
         Ok(handle) => handle,
         Err(_) => {
+            // SAFETY: `event` is a valid handle owned by this function on the failure path.
             unsafe {
-                let _ = CloseHandle(mutex);
+                let _ = CloseHandle(event);
             }
             return None;
         }
     };
+    // SAFETY: reads thread-local last error set by CreateMutexW.
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_exists {
+        // SAFETY: both handles are valid and owned locally; the primary holds its own handles.
+        unsafe {
+            let _ = CloseHandle(mutex);
+            let _ = CloseHandle(event);
+        }
+        signal_existing_instance(&event_wide);
+        return None;
+    }
     Some(InstanceGuard { mutex, event })
 }
 
 fn signal_existing_instance(event_name: &[u16]) {
     for _ in 0..SIGNAL_RETRY_COUNT {
+        // SAFETY: `event_name` is a NUL-terminated UTF-16 buffer valid for this call.
         match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) } {
             Ok(event) => {
+                // SAFETY: `event` is a valid handle opened with EVENT_MODIFY_STATE.
                 unsafe {
                     let _ = SetEvent(event);
                     let _ = CloseHandle(event);

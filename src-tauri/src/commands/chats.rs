@@ -1,8 +1,13 @@
 use crate::*;
 
-/// Called while the chat lock is held. A failed deletion must still purge old
-/// backup copies when the next save succeeds.
-pub(crate) fn persist_chats(app: &AppHandle, state: &AppState, chats: &ChatStore, purge: bool) {
+/// Persists chats and records `storage_warning`. Returns `Err` when the disk write
+/// failed so mutating commands never report unsaved changes as saved.
+pub(crate) fn persist_chats(
+    app: &AppHandle,
+    state: &AppState,
+    chats: &ChatStore,
+    purge: bool,
+) -> Result<(), String> {
     let purge = purge || state.purge_pending.load(Ordering::Acquire);
     let warning = save_chats(app, chats, purge).err();
     state
@@ -12,63 +17,87 @@ pub(crate) fn persist_chats(app: &AppHandle, state: &AppState, chats: &ChatStore
         .storage_warning
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if *current != warning {
-        *current = warning;
-        let _ = app.emit("hud:storage-warning", &*current);
+    let changed = *current != warning;
+    if changed {
+        *current = warning.clone();
     }
-}
-
-#[tauri::command(async)]
-pub fn retry_chat_save(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let chats = state
-        .chats
-        .lock()
-        .map_err(|_| "Chat storage is unavailable.")?;
-    persist_chats(&app, &state, &chats, false);
-    match state
-        .storage_warning
-        .lock()
-        .map_err(|_| "Chat storage is unavailable.")?
-        .clone()
-    {
-        Some(err) => Err(err),
+    drop(current);
+    if changed {
+        let _ = app.emit("hud:storage-warning", &warning);
+    }
+    match warning {
+        Some(error) => Err(error),
         None => Ok(()),
     }
 }
 
 #[tauri::command(async)]
+pub fn retry_chat_save(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, ALL_WINDOWS)?;
+    let chats = state
+        .chats
+        .lock()
+        .map_err(|_| "Chat storage is unavailable.")?;
+    persist_chats(&app, &state, &chats, false)
+}
+
+#[tauri::command(async)]
 pub fn set_chat_profile(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     session_id: String,
     fields: ProfileSelection,
 ) -> Result<ChatStore, String> {
-    let mut chats = state
-        .chats
-        .lock()
-        .map_err(|_| "Chat storage is unavailable.")?;
-    let chat = chats
-        .sessions
-        .iter_mut()
-        .find(|c| c.id == session_id)
-        .ok_or("Chat no longer exists.")?;
-    if chat.profile_fields != fields {
-        state.work.cancel_chat(&session_id);
-        chat.profile_fields = fields;
-        chats.revision += 1;
-        persist_chats(&app, &state, &chats, false);
-        let _ = app.emit("hud:chats-updated", &*chats);
-    }
-    Ok(chats.clone())
+    require_window(&window, &["answer", "pill"])?;
+    let snapshot = {
+        let mut chats = state
+            .chats
+            .lock()
+            .map_err(|_| "Chat storage is unavailable.")?;
+        let chat = chats
+            .sessions
+            .iter_mut()
+            .find(|c| c.id == session_id)
+            .ok_or("Chat no longer exists.")?;
+        if chat.profile_fields != fields {
+            chat.profile_fields = fields;
+            chats.revision += 1;
+            let snapshot = chats.clone();
+            state.work.cancel_chat(&session_id);
+            persist_chats(&app, &state, &snapshot, false)?;
+            let _ = app.emit("hud:chats-updated", &snapshot);
+            return Ok(snapshot);
+        }
+        chats.clone()
+    };
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn stop_answer(state: State<AppState>, request_id: String) {
+pub fn stop_answer(
+    window: WebviewWindow,
+    state: State<AppState>,
+    request_id: String,
+) -> Result<(), String> {
+    require_window(&window, &["answer"])?;
     state.work.cancel(&request_id);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn review_image(state: State<AppState>, request_id: String, allow: bool) -> Result<(), String> {
+pub fn review_image(
+    window: WebviewWindow,
+    state: State<AppState>,
+    request_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    // Only the answer window can approve an image, and only with the server-issued token.
+    require_window(&window, &["answer"])?;
     state.work.decide(&request_id, allow)
 }
 
@@ -83,16 +112,22 @@ pub(crate) fn switch_active_chat_history(state: &AppState, store: &ChatStore) {
 }
 
 #[tauri::command(async)]
-pub fn create_chat_session(app: AppHandle, state: State<AppState>) -> Result<ChatStore, String> {
+pub fn create_chat_session(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<ChatStore, String> {
+    require_window(&window, &["pill", "answer"])?;
     let snapshot = {
         let mut guard = state
             .chats
             .lock()
             .map_err(|_| "chats lock poisoned".to_string())?;
         guard.create_session();
-        persist_chats(&app, &state, &guard, false);
-        switch_active_chat_history(&state, &guard);
-        guard.clone()
+        let snapshot = guard.clone();
+        persist_chats(&app, &state, &snapshot, false)?;
+        switch_active_chat_history(&state, &snapshot);
+        snapshot
     };
     let _ = app.emit("hud:chats-updated", &snapshot);
     info!(session_id = %snapshot.active_session_id, "created new chat session");
@@ -101,19 +136,22 @@ pub fn create_chat_session(app: AppHandle, state: State<AppState>) -> Result<Cha
 
 #[tauri::command(async)]
 pub fn select_chat_session(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     session_id: String,
 ) -> Result<ChatStore, String> {
+    require_window(&window, &["pill", "answer"])?;
     let snapshot = {
         let mut guard = state
             .chats
             .lock()
             .map_err(|_| "chats lock poisoned".to_string())?;
         guard.select_session(&session_id)?;
-        persist_chats(&app, &state, &guard, false);
-        switch_active_chat_history(&state, &guard);
-        guard.clone()
+        let snapshot = guard.clone();
+        persist_chats(&app, &state, &snapshot, false)?;
+        switch_active_chat_history(&state, &snapshot);
+        snapshot
     };
     let _ = app.emit("hud:chats-updated", &snapshot);
     Ok(snapshot)
@@ -121,20 +159,23 @@ pub fn select_chat_session(
 
 #[tauri::command(async)]
 pub fn delete_chat_session(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     session_id: String,
 ) -> Result<ChatStore, String> {
+    require_window(&window, &["pill", "answer"])?;
     let snapshot = {
         let mut guard = state
             .chats
             .lock()
             .map_err(|_| "chats lock poisoned".to_string())?;
         guard.delete_session(&session_id)?;
+        let snapshot = guard.clone();
         state.work.cancel_chat(&session_id);
-        persist_chats(&app, &state, &guard, true);
-        switch_active_chat_history(&state, &guard);
-        guard.clone()
+        persist_chats(&app, &state, &snapshot, true)?;
+        switch_active_chat_history(&state, &snapshot);
+        snapshot
     };
     let _ = app.emit("hud:chats-updated", &snapshot);
     info!(deleted = %session_id, active = %snapshot.active_session_id, "deleted chat session");
@@ -142,18 +183,27 @@ pub fn delete_chat_session(
 }
 
 #[tauri::command(async)]
-pub fn clear_session_history(app: AppHandle, state: State<AppState>) {
+pub fn clear_session_history(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
     // Starts a fresh active chat while keeping previous stored chats accessible via < >.
     if let Ok(mut guard) = state.chats.lock() {
         guard.create_session();
-        persist_chats(&app, &state, &guard, false);
-        switch_active_chat_history(&state, &guard);
-        let _ = app.emit("hud:chats-updated", &*guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        persist_chats(&app, &state, &snapshot, false)?;
+        switch_active_chat_history(&state, &snapshot);
+        let _ = app.emit("hud:chats-updated", &snapshot);
     } else {
         state.pipeline.clear_history();
         let _ = app.emit("hud:history-cleared", ());
+        return Err("Chat storage is unavailable.".into());
     }
     info!("started new chat session");
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,7 +223,11 @@ pub(crate) fn emit_loading_answer_card(
     source: &str,
     preview_prompt: &str,
 ) {
-    if let Ok(mut chats) = state.chats.lock() {
+    let snapshot = {
+        let mut chats = match state.chats.lock() {
+            Ok(chats) => chats,
+            Err(_) => return,
+        };
         if !chats.upsert_entry_init(
             session_id,
             StoredAnswerEntry {
@@ -194,11 +248,12 @@ pub(crate) fn emit_loading_answer_card(
         ) {
             return;
         }
-        let _ = app.emit("hud:chats-updated", &*chats);
-    }
+        chats.clone()
+    };
+    let _ = app.emit("hud:chats-updated", &snapshot);
     let _ = state
         .coordinator
-        .open_answer_deck(app, settings.window_gap_px);
+        .open_answer_deck_if_visible(app, settings.window_gap_px);
     let payload = serde_json::json!({
         "sessionId": session_id,
         "requestId": request_id,
@@ -216,7 +271,7 @@ pub(crate) fn emit_answer_error_delta(
     request_id: &str,
     err: &str,
 ) {
-    if let Ok(mut chats) = state.chats.lock() {
+    let updated = if let Ok(mut chats) = state.chats.lock() {
         if !chats.sessions.iter().any(|s| s.id == session_id) {
             return;
         }
@@ -229,8 +284,14 @@ pub(crate) fn emit_answer_error_delta(
             None,
             Some(err.to_string()),
         );
-        persist_chats(app, state, &chats, false);
-        let _ = app.emit("hud:chats-updated", &*chats);
+        let snapshot = chats.clone();
+        let _ = persist_chats(app, state, &snapshot, false);
+        Some(snapshot)
+    } else {
+        None
+    };
+    if let Some(snapshot) = updated {
+        let _ = app.emit("hud:chats-updated", &snapshot);
     }
     let delta = StreamDelta {
         request_id: request_id.to_string(),

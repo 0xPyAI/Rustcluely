@@ -3,8 +3,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
+const MAX_SKILL_BYTES: u64 = 64 * 1024;
+
+/// Strict skill file identifier: ASCII letters, digits, `_` or `-` only, 1..=64 chars.
+/// Dots, slashes and backslashes are never allowed so a skill id cannot traverse directories.
+pub fn is_valid_skill_id(skill_id: &str) -> bool {
+    !skill_id.is_empty()
+        && skill_id.len() <= 64
+        && skill_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn safe_skill_stem(skill_id: &str) -> Option<String> {
+    let stem: String = skill_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (!stem.is_empty() && stem.len() <= 64).then_some(stem)
+}
+
 fn read_custom_skill(path: &Path) -> Option<String> {
-    let stored = fs::read(path).ok()?;
+    let stored = crate::config::chats::read_capped_bytes(path, MAX_SKILL_BYTES).ok()?;
     let plain = crate::config::at_rest::decode_record(&stored);
     let text = String::from_utf8(plain).ok()?;
     (!text.trim().is_empty()).then_some(text)
@@ -71,24 +91,28 @@ pub fn builtin_skill_prompt(skill_id: &str, coding_language: &str) -> String {
         "general" => "You are a sharp, direct engineering & meeting copilot.\n\
             Answer questions, live dictation, and screen queries clearly and concisely with structured Markdown."
             .to_string(),
-        _ => "You are Rustcluely, a concise, accurate engineering copilot.\n\
+        _ => "You are a concise, accurate engineering copilot.\n\
               Provide direct, practical Markdown answers tailored to the prompt and context."
             .to_string(),
     }
 }
 
 /// Loads user override Markdown prompt if present under `%APPDATA%\RuntimeHost\skills\<skill>.md`.
+/// Refuses path-traversing ids and oversized files, falling back to the builtin prompt.
 pub fn resolve_system_prompt(
     app: Option<&AppHandle>,
     skill_id: &str,
     coding_language: &str,
     resume_context: Option<&str>,
 ) -> String {
-    let custom_override = app
-        .map(|_| crate::config::paths::config_dir())
-        .map(|dir| dir.join("skills").join(format!("{skill_id}.md")))
-        .filter(|p| p.is_file())
-        .and_then(|p| read_custom_skill(&p));
+    let custom_override = if is_valid_skill_id(skill_id) {
+        app.map(|_| crate::config::paths::config_dir())
+            .map(|dir| dir.join("skills").join(format!("{skill_id}.md")))
+            .filter(|p| p.is_file())
+            .and_then(|p| read_custom_skill(&p))
+    } else {
+        None
+    };
 
     let mut prompt =
         custom_override.unwrap_or_else(|| builtin_skill_prompt(skill_id, coding_language));
@@ -110,13 +134,15 @@ pub fn save_custom_skill(
     skill_id: &str,
     markdown: &str,
 ) -> Result<PathBuf, String> {
+    let stem = safe_skill_stem(skill_id).ok_or_else(|| {
+        "Skill name must contain letters, digits, underscores or hyphens.".to_string()
+    })?;
+    if markdown.len() as u64 > MAX_SKILL_BYTES {
+        return Err("Custom skill prompt is too long (maximum 64 KB).".to_string());
+    }
     let dir = crate::config::paths::config_dir().join("skills");
     fs::create_dir_all(&dir).map_err(|e| format!("failed creating skills dir: {e}"))?;
-    let safe_id: String = skill_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let path = dir.join(format!("{safe_id}.md"));
+    let path = dir.join(format!("{stem}.md"));
     let sealed = seal_custom_skill(markdown)?;
     replace_file(&path, &sealed).map_err(|e| format!("failed writing custom skill: {e}"))?;
     Ok(path)
@@ -158,6 +184,28 @@ mod tests {
     }
 
     #[test]
+    fn skill_ids_reject_path_traversal_and_empty_stems() {
+        assert!(is_valid_skill_id("dsa"));
+        assert!(is_valid_skill_id("system_design"));
+        assert!(is_valid_skill_id("my-skill_2"));
+        for bad in [
+            "",
+            "..",
+            "../../notes",
+            "../notes",
+            "..\\notes",
+            "a/b",
+            "a\\b",
+            "skill.md",
+            "a b",
+        ] {
+            assert!(!is_valid_skill_id(bad), "should reject {bad:?}");
+        }
+        assert_eq!(safe_skill_stem("///").as_deref(), None);
+        assert_eq!(safe_skill_stem("../../notes").as_deref(), Some("notes"));
+    }
+
+    #[test]
     fn custom_skill_files_load_legacy_plaintext_and_sealed_records() {
         let dir = std::env::temp_dir().join(format!(
             "rustcluely-skill-seal-{}-{}",
@@ -185,6 +233,11 @@ mod tests {
             Some("sealed skill prompt")
         );
         assert!(read_custom_skill(&dir.join("missing.md")).is_none());
+
+        // Oversized skill file is ignored instead of read into prompt memory.
+        let big = dir.join("big.md");
+        fs::write(&big, vec![b'a'; (MAX_SKILL_BYTES + 1) as usize]).unwrap();
+        assert!(read_custom_skill(&big).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 }

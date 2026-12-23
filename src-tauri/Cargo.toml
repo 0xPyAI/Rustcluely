@@ -90,9 +90,12 @@ windows = { version = "0.62", features = [
   "Foundation_Collections",
 ] }
 
-# Local patches in src-tauri/vendor rename the default helper window classes
-# ("HostWindow", "HostWebView", "HOST_RESIZE_BORDERS", "EventTargetWindow") so
-# they do not advertise the UI toolkit. No behavior other than class names changes.
+# Local patches in src-tauri/vendor rename toolkit window classes and helper window
+# titles ("HostWindow", "HostWebView", "HOST_RESIZE_BORDERS", "HostResizeBorders"
+# window title, "EventTargetWindow", "ShortcutHost") so they do not advertise the
+# UI toolkit. The wry patch also adds hardening browser args
+# (--disable-renderer-accessibility --disable-breakpad --disable-crash-reporter)
+# and keeps other default behavior unchanged.
 [patch.crates-io]
 tao = { path = "vendor/tao" }
 wry = { path = "vendor/wry" }

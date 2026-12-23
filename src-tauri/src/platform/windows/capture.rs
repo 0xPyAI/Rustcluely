@@ -1,13 +1,13 @@
 use crate::platform::traits::{
     CaptureRect, CapturedFrame, ScreenGrabber, swap_rb_channels_in_place,
 };
-use image::{ImageFormat, RgbaImage, imageops};
+use image::{ImageFormat, imageops};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,17 +26,9 @@ pub fn resolve_physical_rect_with_origin(
         return desktop;
     };
 
-    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
-        scale_factor
-    } else {
-        1.0
-    };
-
-    let (base_x, base_y) = origin_override.unwrap_or((desktop.x, desktop.y));
-    let phys_x = base_x.saturating_add((f64::from(logical.x) * scale).round() as i32);
-    let phys_y = base_y.saturating_add((f64::from(logical.y) * scale).round() as i32);
-    let phys_w = ((f64::from(logical.width) * scale).round() as i32).max(1);
-    let phys_h = ((f64::from(logical.height) * scale).round() as i32).max(1);
+    let physical = physical_selection_unclamped(logical, desktop, origin_override, scale_factor);
+    let (phys_x, phys_y) = (physical.x, physical.y);
+    let (phys_w, phys_h) = (physical.width as i32, physical.height as i32);
 
     let max_right = desktop.x.saturating_add(desktop.width as i32);
     let max_bottom = desktop.y.saturating_add(desktop.height as i32);
@@ -54,6 +46,41 @@ pub fn resolve_physical_rect_with_origin(
         width: clamped_w,
         height: clamped_h,
     }
+}
+
+/// Computes physical selection bounds before clamping so callers can reject off-desktop selections.
+fn physical_selection_unclamped(
+    logical: CaptureRect,
+    desktop: CaptureRect,
+    origin_override: Option<(i32, i32)>,
+    scale_factor: f64,
+) -> CaptureRect {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let (base_x, base_y) = origin_override.unwrap_or((desktop.x, desktop.y));
+    let phys_x = base_x.saturating_add((f64::from(logical.x) * scale).round() as i32);
+    let phys_y = base_y.saturating_add((f64::from(logical.y) * scale).round() as i32);
+    let phys_w = ((f64::from(logical.width) * scale).round() as i32).max(1) as u32;
+    let phys_h = ((f64::from(logical.height) * scale).round() as i32).max(1) as u32;
+    CaptureRect {
+        x: phys_x,
+        y: phys_y,
+        width: phys_w,
+        height: phys_h,
+    }
+}
+
+fn rects_overlap(first: CaptureRect, second: CaptureRect) -> bool {
+    let right_of = |r: CaptureRect| i64::from(r.x) + i64::from(r.width);
+    let bottom_of = |r: CaptureRect| i64::from(r.y) + i64::from(r.height);
+    let left = i64::from(first.x).max(i64::from(second.x));
+    let top = i64::from(first.y).max(i64::from(second.y));
+    let right = right_of(first).min(right_of(second));
+    let bottom = bottom_of(first).min(bottom_of(second));
+    right > left && bottom > top
 }
 
 /// Normalizes logical capture coordinates by monitor DPI scale factor and clamps to desktop bounds.
@@ -101,12 +128,24 @@ pub fn fit_within(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     (scale(width), scale(height))
 }
 
-/// Computes a fast perceptual digest over sampled image rows to drop identical live-watch frames.
+/// Computes a fast perceptual digest over a spatial byte sample to drop identical live-watch frames.
 pub fn frame_fingerprint(rgba: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    // Stride across 64-byte offsets for sub-millisecond change detection on 4K buffers.
-    for chunk in rgba.chunks(64).step_by(4) {
-        hasher.update(chunk);
+    hasher.update((rgba.len() as u64).to_le_bytes());
+    // 4093 is prime, so stepping by 4093 bytes is coprime to power-of-two and common display
+    // widths. Successive samples rotate across pixel columns instead of re-sampling one fixed
+    // column like a 64-byte chunk stride did.
+    for byte in rgba.iter().step_by(4093) {
+        hasher.update([*byte]);
+    }
+    // Also sample 64 evenly spaced small blocks so low-offset edits near byte 0 are covered.
+    for slot in 0..64usize {
+        let start = slot.saturating_mul(rgba.len()) / 64;
+        if start < rgba.len() {
+            let end = (start + 32).min(rgba.len());
+            hasher.update((start as u64).to_le_bytes());
+            hasher.update(&rgba[start..end]);
+        }
     }
     hasher.finalize().into()
 }
@@ -117,17 +156,30 @@ pub fn encode_frame_jpeg(
     max_dim: u32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
-        .ok_or_else(|| "invalid RGBA frame buffer dimensions".to_string())?;
+    // Borrow the frame slice directly instead of cloning the full RGBA buffer.
+    let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        frame.rgba.as_slice(),
+    )
+    .ok_or_else(|| "invalid RGBA frame buffer dimensions".to_string())?;
 
     let (width, height) = fit_within(frame.width, frame.height, max_dim);
-    let resized = if (width, height) != (frame.width, frame.height) {
-        imageops::resize(&img, width, height, imageops::FilterType::Triangle)
+    let rgb = if (width, height) != (frame.width, frame.height) {
+        let resized = imageops::resize(&view, width, height, imageops::FilterType::Triangle);
+        image::DynamicImage::ImageRgba8(resized).into_rgb8()
     } else {
-        img
+        // Convert straight to packed RGB from the borrowed view without an intermediate RGBA copy.
+        let mut rgb = image::RgbImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let px = view.get_pixel(x, y);
+                rgb.put_pixel(x, y, image::Rgb([px[0], px[1], px[2]]));
+            }
+        }
+        rgb
     };
 
-    let rgb = image::DynamicImage::ImageRgba8(resized).into_rgb8();
     let mut out = Cursor::new(Vec::new());
     let mut encoder =
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(50, 95));
@@ -205,9 +257,18 @@ impl WindowsScreenGrabber {
 impl ScreenGrabber for WindowsScreenGrabber {
     fn capture_screen(&self, rect: Option<CaptureRect>) -> Result<CapturedFrame, String> {
         let desktop = Self::virtual_desktop_bounds();
-        let target = if rect.is_some() {
+        let target = if let Some(logical) = rect {
+            let unclamped = physical_selection_unclamped(
+                logical,
+                desktop,
+                self.origin_override,
+                self.scale_factor,
+            );
+            if !rects_overlap(unclamped, desktop) {
+                return Err("Capture region is outside the screen bounds.".into());
+            }
             resolve_physical_rect_with_origin(
-                rect,
+                Some(logical),
                 desktop,
                 self.origin_override,
                 self.scale_factor,
@@ -245,7 +306,7 @@ impl ScreenGrabber for WindowsScreenGrabber {
                 Some(screen_dc),
                 target.x,
                 target.y,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             );
 
             let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -455,5 +516,57 @@ mod tests {
         let mut b = a.clone();
         b[1024] = 99;
         assert_ne!(frame_fingerprint(&a), frame_fingerprint(&b));
+    }
+
+    #[test]
+    fn frame_fingerprint_catches_column_bands_missed_by_old_fixed_stride() {
+        // 1920x100 RGBA frame (row stride 7680 bytes, not a multiple of 64).
+        let baseline = vec![0u8; 4 * 1920 * 100];
+        let mut changed = baseline.clone();
+        for (index, byte) in changed.iter_mut().enumerate() {
+            // Old code hashed only chunks [256k, 256k + 64), so offsets with mod 256 in 64..128
+            // were never read by it.
+            if index % 256 >= 64 && index % 256 < 128 {
+                *byte = 200;
+            }
+        }
+
+        let mut old_hasher = Sha256::new();
+        for chunk in baseline.chunks(64).step_by(4) {
+            old_hasher.update(chunk);
+        }
+        let old_baseline: [u8; 32] = old_hasher.finalize().into();
+        let mut new_old_hasher = Sha256::new();
+        for chunk in changed.chunks(64).step_by(4) {
+            new_old_hasher.update(chunk);
+        }
+        let old_changed: [u8; 32] = new_old_hasher.finalize().into();
+        assert_eq!(
+            old_baseline, old_changed,
+            "fixture must evade the old stride"
+        );
+
+        assert_ne!(frame_fingerprint(&baseline), frame_fingerprint(&changed));
+    }
+
+    #[test]
+    fn off_desktop_selection_is_detected_before_clamping() {
+        let desktop = rect(0, 0, 1920, 1080);
+        let outside = physical_selection_unclamped(rect(5000, 10, 400, 300), desktop, None, 1.0);
+        assert!(!rects_overlap(outside, desktop));
+        assert_eq!(
+            resolve_physical_rect(Some(rect(5000, 10, 400, 300)), desktop, 1.0),
+            rect(1919, 10, 1, 300)
+        );
+
+        let overlapping =
+            physical_selection_unclamped(rect(-50, -40, 200, 100), desktop, None, 1.0);
+        assert!(rects_overlap(overlapping, desktop));
+
+        // capture_screen rejects off-desktop selections before creating any GDI handles.
+        let err = WindowsScreenGrabber::default()
+            .capture_screen(Some(rect(50_000, 50_000, 200, 200)))
+            .expect_err("far off-desktop rect must be rejected");
+        assert_eq!(err, "Capture region is outside the screen bounds.");
     }
 }

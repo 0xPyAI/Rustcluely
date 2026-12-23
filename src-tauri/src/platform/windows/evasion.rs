@@ -85,14 +85,22 @@ pub fn evasion_enabled_in_settings_raw(raw: &str) -> bool {
         .unwrap_or(true)
 }
 
+fn evasion_enabled_in_bytes(stored: &[u8]) -> bool {
+    let plaintext = crate::config::at_rest::decode_record(stored);
+    match String::from_utf8(plaintext) {
+        Ok(raw) => evasion_enabled_in_settings_raw(&raw),
+        Err(_) => true,
+    }
+}
+
 fn configured_evasion_enabled() -> bool {
     let neutral = crate::config::paths::settings_path();
-    if let Ok(raw) = fs::read_to_string(&neutral) {
-        return evasion_enabled_in_settings_raw(&raw);
+    if let Ok(bytes) = fs::read(&neutral) {
+        return evasion_enabled_in_bytes(&bytes);
     }
     let legacy = crate::config::paths::legacy_roaming_dir().join("settings.json");
-    fs::read_to_string(legacy)
-        .map(|raw| evasion_enabled_in_settings_raw(&raw))
+    fs::read(legacy)
+        .map(|bytes| evasion_enabled_in_bytes(&bytes))
         .unwrap_or(true)
 }
 
@@ -126,36 +134,77 @@ pub fn suppress_error_ui() {
     }
 }
 
+fn unique_staged_temp_path(parent: &Path, file_name: &str) -> PathBuf {
+    parent.join(format!(
+        ".{file_name}.{}.{tag}.tmp",
+        std::process::id(),
+        tag = random_tag()
+    ))
+}
+
+/// Replaces `target` with `staged` without a remove-then-rename window. When `target` exists,
+/// it is first renamed to a unique backup; if activating `staged` fails, the backup is
+/// renamed back so the previous target file is never left missing.
+fn replace_file_via_swap(staged: &Path, target: &Path) -> Result<(), String> {
+    if !target.exists() {
+        return fs::rename(staged, target)
+            .map_err(|e| format!("cannot activate {}: {e}", target.display()));
+    }
+    let name = target
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(LAUNCHER_EXE_NAME);
+    let backup = target.with_file_name(format!(
+        ".{name}.{}.{}.old",
+        std::process::id(),
+        random_tag()
+    ));
+    fs::rename(target, &backup).map_err(|e| {
+        format!(
+            "cannot stage previous {} for replacement: {e}",
+            target.display()
+        )
+    })?;
+    match fs::rename(staged, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => match fs::rename(&backup, target) {
+            Ok(()) => Err(format!("cannot activate {}: {error}", target.display())),
+            Err(restore) => Err(format!(
+                "cannot activate {}: {error}; restoring previous file also failed: {restore}",
+                target.display()
+            )),
+        },
+    }
+}
+
 /// Builds a brand-scrubbed copy with neutral metadata and the package version
 /// kept for shadow-copy randomization. Used by the launcher creator and by the
-/// `--make-launcher` packaging command.
+/// `--make-launcher` packaging command. Keeps the source COFF timestamp so launcher
+/// staleness checks can compare build timestamps directly.
 fn write_scrubbed_launcher_copy(source_exe: &Path, target: &Path) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| "launcher path has no parent".to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create launcher folder: {e}"))?;
-    let temporary = parent.join(format!(
-        ".{}.tmp",
-        target
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or(LAUNCHER_EXE_NAME)
-    ));
+    let target_name = target
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(LAUNCHER_EXE_NAME);
+    let temporary = unique_staged_temp_path(parent, target_name);
     fs::copy(source_exe, &temporary).map_err(|e| format!("cannot copy launcher: {e}"))?;
     let staged = (|| -> Result<(), String> {
         let mut bytes = fs::read(&temporary).map_err(|e| format!("cannot read launcher: {e}"))?;
         let scrubbed = scrub_pe_identity(&mut bytes);
-        let timestamped = randomize_pe_timestamp(&mut bytes);
         let username = std::env::var("USERNAME").unwrap_or_default();
         let path_cleaned = scrub_pe_username(&mut bytes, &username);
         let checksummed = write_pe_checksum(&mut bytes);
-        if scrubbed || timestamped || path_cleaned || checksummed {
+        if scrubbed || path_cleaned || checksummed {
             fs::write(&temporary, &bytes).map_err(|e| format!("cannot write launcher: {e}"))?;
         }
-        if target.exists() {
-            let _ = fs::remove_file(target);
-        }
-        fs::rename(&temporary, target).map_err(|e| format!("cannot activate launcher: {e}"))
+        replace_file_via_swap(&temporary, target)
     })();
     if staged.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -165,16 +214,26 @@ fn write_scrubbed_launcher_copy(source_exe: &Path, target: &Path) -> Result<(), 
 
 /// Handles `--make-launcher <destination>` used by package scripts and the
 /// NSIS installer. Returns true when the command was recognized so the caller
-/// exits without starting the UI.
+/// exits without starting the UI. Exits with code 1 on any recognized-command failure.
 pub fn handle_launcher_cli() -> bool {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(OsStr::new("--make-launcher")) {
         return false;
     }
-    if let Some(destination) = args.next()
-        && let Ok(source_exe) = std::env::current_exe()
-    {
-        let _ = write_scrubbed_launcher_copy(&source_exe, &PathBuf::from(destination));
+    let Some(destination) = args.next() else {
+        eprintln!("cannot write launcher: missing destination path");
+        std::process::exit(1);
+    };
+    let source_exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("cannot write launcher: cannot locate current executable: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = write_scrubbed_launcher_copy(&source_exe, &PathBuf::from(destination)) {
+        eprintln!("cannot write launcher: {e}");
+        std::process::exit(1);
     }
     true
 }
@@ -218,6 +277,44 @@ fn scrub_launcher_bytes_if_needed(bytes: &mut [u8]) -> bool {
     true
 }
 
+fn pe_coff_timestamp(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut header = vec![0u8; 64 * 1024];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    header.truncate(filled);
+    let layout = parse_pe_layout(&header)?;
+    read_u32_le(&header, layout.timestamp_offset)
+}
+
+/// A launcher is current only when length, COFF build timestamp and mtime all match
+/// the source executable. Mtime alone misses builds stamped within the same second.
+fn launcher_is_current(source_exe: &Path, target: &Path) -> bool {
+    let (Ok(source_meta), Ok(target_meta)) = (fs::metadata(source_exe), fs::metadata(target))
+    else {
+        return false;
+    };
+    if target_meta.len() != source_meta.len() {
+        return false;
+    }
+    if let (Some(source_time), Some(target_time)) =
+        (source_meta.modified().ok(), target_meta.modified().ok())
+        && target_time < source_time
+    {
+        return false;
+    }
+    match (pe_coff_timestamp(source_exe), pe_coff_timestamp(target)) {
+        (Some(source_stamp), Some(target_stamp)) => source_stamp == target_stamp,
+        _ => false,
+    }
+}
+
 /// Writes a neutral-named, brand-scrubbed copy of the executable under
 /// `%LOCALAPPDATA%\HostLauncher\HostLauncher.exe` and copies runtime DLLs
 /// beside it. Launching that copy for later sessions keeps Windows Prefetch,
@@ -229,25 +326,13 @@ fn ensure_neutral_launcher(source_exe: &Path) {
     if same_path_case_insensitive(source_exe, &target) {
         return;
     }
-    let Ok(source_meta) = fs::metadata(source_exe) else {
-        return;
-    };
     let Some(parent) = target.parent() else {
         return;
     };
     let Some(source_dir) = source_exe.parent() else {
         return;
     };
-    let launcher_is_current = match fs::metadata(&target) {
-        Ok(target_meta) if target_meta.len() == source_meta.len() => {
-            match (source_meta.modified().ok(), target_meta.modified().ok()) {
-                (Some(source_time), Some(target_time)) => target_time >= source_time,
-                _ => true,
-            }
-        }
-        _ => false,
-    };
-    if launcher_is_current {
+    if launcher_is_current(source_exe, &target) {
         copy_launcher_dlls(source_dir, parent);
         return;
     }
@@ -255,7 +340,7 @@ fn ensure_neutral_launcher(source_exe: &Path) {
         return;
     }
     copy_launcher_dlls(source_dir, parent);
-    let temporary = parent.join(format!(".{LAUNCHER_EXE_NAME}.tmp"));
+    let temporary = unique_staged_temp_path(parent, LAUNCHER_EXE_NAME);
     let staged = fs::copy(source_exe, &temporary)
         .map_err(|e| format!("cannot copy launcher: {e}"))
         .and_then(|_| {
@@ -266,12 +351,7 @@ fn ensure_neutral_launcher(source_exe: &Path) {
             }
             Ok(())
         })
-        .and_then(|_| {
-            if target.exists() {
-                let _ = fs::remove_file(&target);
-            }
-            fs::rename(&temporary, &target).map_err(|e| format!("cannot activate launcher: {e}"))
-        });
+        .and_then(|_| replace_file_via_swap(&temporary, &target));
     if staged.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -347,9 +427,57 @@ fn path_is_within_dir(path: &Path, dir: &Path) -> bool {
         || target.starts_with(&format!("{base}/"))
 }
 
-/// True when an enabled release launch should hand off to a copy outside the shadow folder.
+/// Pure lexical path components for case-insensitive path equality without touching disk.
+/// Handles `\\?\` verbatim prefixes, `/` and `\` separators, `.` and `..` segments.
+fn lexical_path_components(path: &Path) -> Vec<String> {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = absolute.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        text = format!("\\\\{rest}");
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        text = rest.to_string();
+    }
+    let is_unc = text.starts_with("\\\\");
+    let mut parts: Vec<String> = Vec::new();
+    for segment in text.split('\\') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last() {
+                    let anchored = last.ends_with(':') || (is_unc && parts.len() <= 2);
+                    if !anchored {
+                        parts.pop();
+                    }
+                }
+            }
+            other => parts.push(other.to_ascii_lowercase()),
+        }
+    }
+    parts
+}
+
+fn lexical_paths_equal(first: &Path, second: &Path) -> bool {
+    lexical_path_components(first) == lexical_path_components(second)
+}
+
+/// True when an enabled release launch should hand off to a fresh run folder copy.
+/// Skips relocation ONLY when already running from an `<8hex>-<8hex>` run folder directly
+/// under `shadow_dir` (a Neutral install inside `shadow_dir\app` must still relocate).
 fn should_relocate(current_exe: &Path, shadow_dir: &Path, enabled: bool) -> bool {
-    enabled && !path_is_within_dir(current_exe, shadow_dir)
+    if !enabled {
+        return false;
+    }
+    let already_in_run_dir = current_exe
+        .parent()
+        .filter(|run_dir| {
+            run_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_safe_run_dir_name)
+        })
+        .and_then(Path::parent)
+        .is_some_and(|grandparent| lexical_paths_equal(grandparent, shadow_dir));
+    !already_in_run_dir
 }
 
 fn fill_random(buf: &mut [u8]) {
@@ -654,33 +782,68 @@ fn version_quad(version: &str) -> [u16; 4] {
     parts
 }
 
-/// Builds a dotted numeric version with the same shape as `version` that differs from it.
+/// Builds a dotted numeric version with the exact character shape (and byte length) of
+/// `version` that keeps the FIRST numeric component (major version) unchanged and differs
+/// from `version` in the remaining numeric components.
 fn random_version_like(version: &str) -> String {
     if !version.bytes().any(|byte| byte.is_ascii_digit()) {
         return version.to_string();
     }
-    for _ in 0..8 {
+    // Find end of first numeric run so major version digits stay untouched.
+    let mut seen_digit = false;
+    let mut major_end = 0usize;
+    for (index, ch) in version.char_indices() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            major_end = index + ch.len_utf8();
+        } else if seen_digit {
+            break;
+        }
+    }
+
+    let render = || {
         let mut candidate = String::with_capacity(version.len());
-        for ch in version.chars() {
-            if ch.is_ascii_digit() {
+        for (index, ch) in version.char_indices() {
+            if ch.is_ascii_digit() && index >= major_end {
                 candidate.push((b'0' + random_index(10) as u8) as char);
             } else {
                 candidate.push(ch);
             }
         }
+        candidate
+    };
+
+    for _ in 0..16 {
+        let candidate = render();
         if candidate != version {
             return candidate;
         }
     }
-    let mut chars: Vec<char> = version.chars().collect();
-    if let Some(position) = chars.iter().position(|ch| ch.is_ascii_digit()) {
-        chars[position] = if chars[position] == '9' {
-            '8'
-        } else {
-            (chars[position] as u8 + 1) as char
-        };
+
+    // Deterministic fallback: bump the last digit after the major component (or last major digit).
+    let mut last_change_index = version[..major_end]
+        .char_indices()
+        .filter(|(_, ch)| ch.is_ascii_digit())
+        .map(|(i, _)| i)
+        .next_back();
+    for (index, ch) in version.char_indices() {
+        if index >= major_end && ch.is_ascii_digit() {
+            last_change_index = Some(index);
+        }
     }
-    chars.into_iter().collect()
+    if let Some(position) = last_change_index {
+        let mut candidate = String::with_capacity(version.len());
+        for (index, ch) in version.char_indices() {
+            if index == position && ch.is_ascii_digit() {
+                let digit = ch as u8 - b'0';
+                candidate.push((b'0' + (digit + 1) % 10) as char);
+            } else {
+                candidate.push(ch);
+            }
+        }
+        return candidate;
+    }
+    version.to_string()
 }
 
 /// Replaces the version strings and VS_FIXEDFILEINFO version numbers in the shadow
@@ -770,34 +933,52 @@ fn write_pe_checksum(bytes: &mut [u8]) -> bool {
     true
 }
 
-/// Replaces the COFF build timestamp with fresh random bytes and returns true
-/// when the value changed.
+/// Replaces the COFF build timestamp with a realistic timestamp within the last 45 days
+/// (never arbitrary far-past or future years) that differs from the previous value.
 fn randomize_pe_timestamp(bytes: &mut [u8]) -> bool {
     let Some(layout) = parse_pe_layout(bytes) else {
         return false;
     };
+    const MAX_AGE_SECS: u64 = 45 * 86_400;
     let offset = layout.timestamp_offset;
     let previous = read_u32_le(bytes, offset).unwrap_or(0);
-    let mut stamp = [0u8; 4];
-    for _ in 0..4 {
-        fill_random(&mut stamp);
-        if u32::from_le_bytes(stamp) != previous {
-            bytes[offset..offset + 4].copy_from_slice(&stamp);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(u64::from(u32::MAX)))
+        .unwrap_or(1_700_000_000);
+    for _ in 0..8 {
+        let age = random_index(MAX_AGE_SECS as usize + 1) as u64;
+        let candidate = now_secs.saturating_sub(age) as u32;
+        if candidate != previous && candidate != 0 {
+            bytes[offset..offset + 4].copy_from_slice(&candidate.to_le_bytes());
             return true;
         }
     }
-    let next = previous.wrapping_add(1);
+    let base = now_secs.saturating_sub(MAX_AGE_SECS / 2) as u32;
+    let next = if base != previous {
+        base
+    } else {
+        base.wrapping_sub(60)
+    };
     bytes[offset..offset + 4].copy_from_slice(&next.to_le_bytes());
     true
 }
 
-/// Replaces a build-machine user name in the scrubbed string sections with a
-/// same-length neutral word so embedded source paths do not leak it.
+fn to_utf16le_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+/// Replaces a build-machine user name ONLY as a full path component (`\user\` or `/user/`)
+/// in the scrubbed string sections with a same-length neutral segment. Bare occurrences like
+/// `"userText"` or `"role":"user"` are never touched.
 fn scrub_pe_username(bytes: &mut [u8], username: &str) -> bool {
     let username = username.trim();
     if username.len() < 3
         || username.len() > 64
         || !username.is_ascii()
+        || username.contains(['\\', '/'])
         || username.eq_ignore_ascii_case("builder")
     {
         return false;
@@ -805,29 +986,27 @@ fn scrub_pe_username(bytes: &mut [u8], username: &str) -> bool {
     let Some(layout) = parse_pe_layout(bytes) else {
         return false;
     };
-    let ranges = brand_section_ranges(bytes, &layout);
-    let replacement: Vec<u8> = b"builder"
+    let middle: String = b"builder"
         .iter()
         .copied()
         .cycle()
         .take(username.len())
+        .map(char::from)
         .collect();
-    let mut utf16_user = Vec::with_capacity(username.len() * 2);
-    let mut utf16_replacement = Vec::with_capacity(username.len() * 2);
-    for (source, target) in username.bytes().zip(replacement.iter().copied()) {
-        utf16_user.push(u16::from(source));
-        utf16_replacement.push(u16::from(target));
+    let mut patterns: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (open, close) in [('\\', '\\'), ('/', '/')] {
+        let needle = format!("{open}{username}{close}");
+        let replacement = format!("{open}{middle}{close}");
+        patterns.push((needle.as_bytes().to_vec(), replacement.as_bytes().to_vec()));
+        patterns.push((to_utf16le_bytes(&needle), to_utf16le_bytes(&replacement)));
     }
-    let utf16_user: Vec<u8> = utf16_user.iter().flat_map(|u| u.to_le_bytes()).collect();
-    let utf16_replacement: Vec<u8> = utf16_replacement
-        .iter()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
+    let ranges = brand_section_ranges(bytes, &layout);
     let mut changed = false;
     for (start, end) in ranges {
         let section = &mut bytes[start..end];
-        changed |= replace_all_same_len(section, username.as_bytes(), &replacement);
-        changed |= replace_all_same_len(section, &utf16_user, &utf16_replacement);
+        for (needle, replacement) in &patterns {
+            changed |= replace_all_same_len(section, needle, replacement);
+        }
     }
     changed
 }
@@ -942,21 +1121,45 @@ fn webview_profile_dir() -> PathBuf {
     shadow_base_dir().join(SHADOW_PROFILE_DIR)
 }
 
+/// Splits command-line style arguments on whitespace outside double quotes, keeping
+/// surrounding quotes intact so re-joining with spaces round-trips quoted values.
+fn tokenize_webview_arguments(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            current.push(ch);
+        } else if ch.is_whitespace() && !in_quotes {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// Keeps harmless caller-supplied WebView2 arguments, drops remote debugging
-/// and DevTools switches, and appends the accessibility and crash-reporting
-/// hardening switches once.
+/// and DevTools switches (case-insensitively), and appends the accessibility
+/// and crash-reporting hardening switches once.
 fn hardened_webview_arguments(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
     let existing = existing
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut args: Vec<String> = existing
-        .split_whitespace()
+    let mut args: Vec<String> = tokenize_webview_arguments(&existing)
+        .into_iter()
         .filter(|arg| {
+            let normalized = arg.trim_matches('"').to_ascii_lowercase();
             !WEBVIEW2_BLOCKED_ARG_PREFIXES
                 .iter()
-                .any(|prefix| arg.starts_with(prefix))
+                .any(|prefix| normalized.starts_with(prefix))
         })
-        .map(str::to_string)
         .collect();
     for required in WEBVIEW2_HARDENING_ARGS {
         if !args.iter().any(|arg| arg == required) {
@@ -1019,10 +1222,12 @@ pub fn launch_handoff() -> Option<crate::platform::windows::single_instance::Ins
     if cfg!(debug_assertions) {
         return Some(guard);
     }
+    // Always configure WebView2 profile location and browser args before reading the evasion
+    // setting so turning evasion off does not write a browser profile beside the executable.
+    configure_webview_runtime();
     if !configured_evasion_enabled() {
         return Some(guard);
     }
-    configure_webview_runtime();
     let Ok(source_exe) = std::env::current_exe() else {
         return Some(guard);
     };
@@ -1215,6 +1420,11 @@ fn title_mentions_product(title: &str) -> bool {
     lower.contains("rustcluely") || lower.contains(APP_IDENTIFIER)
 }
 
+/// Matches toolkit helper windows titled with "TAURI" (e.g. tao's drag/resize helper).
+fn title_mentions_toolkit(title: &str) -> bool {
+    title.to_ascii_uppercase().contains("TAURI")
+}
+
 fn neutral_title_for_configured_title(title: &str) -> &'static str {
     if title.contains("Preferences") {
         neutral_window_title("settings")
@@ -1240,7 +1450,9 @@ unsafe extern "system" fn harden_process_window(hwnd: HWND, _lparam: LPARAM) -> 
     let class_name = window_class(hwnd);
     if class_name == TAURI_WINDOW_CLASS {
         let title = window_title(hwnd);
-        if title_mentions_product(&title) {
+        if title_mentions_toolkit(&title) {
+            set_window_title(hwnd, "");
+        } else if title_mentions_product(&title) {
             set_window_title(hwnd, neutral_title_for_configured_title(&title));
         }
     } else if class_name == EVENT_LOOP_TARGET_CLASS {
@@ -1260,8 +1472,13 @@ unsafe extern "system" fn harden_process_window(hwnd: HWND, _lparam: LPARAM) -> 
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
         }
         set_window_title(hwnd, "");
-    } else if title_mentions_product(&window_title(hwnd)) {
-        set_window_title(hwnd, "");
+    } else {
+        let title = window_title(hwnd);
+        if title_mentions_product(&title)
+            || (super::stealth::evasion_is_enabled() && title_mentions_toolkit(&title))
+        {
+            set_window_title(hwnd, "");
+        }
     }
     unsafe {
         let _ = EnumChildWindows(Some(hwnd), Some(harden_accessibility_child), LPARAM(0));
@@ -1296,10 +1513,13 @@ unsafe extern "system" fn accessibility_subclass_proc(
 
 unsafe extern "system" fn harden_accessibility_child(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     let mut process_id = 0u32;
+    // SAFETY: hwnd is a live child window handle supplied by EnumChildWindows.
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut process_id));
     }
+    // SAFETY: GetCurrentProcessId has no preconditions.
     if process_id == unsafe { GetCurrentProcessId() } {
+        // SAFETY: hwnd belongs to this process; subclass proc follows expected signature.
         unsafe {
             let _ = SetWindowSubclass(
                 hwnd,
@@ -1307,6 +1527,12 @@ unsafe extern "system" fn harden_accessibility_child(hwnd: HWND, _lparam: LPARAM
                 ACCESSIBILITY_SUBCLASS_ID,
                 0,
             );
+        }
+        if super::stealth::evasion_is_enabled() && window_class(hwnd) != "HostWebView" {
+            let title = window_title(hwnd);
+            if title_mentions_toolkit(&title) || title_mentions_product(&title) {
+                set_window_title(hwnd, "");
+            }
         }
     }
     BOOL(1)
@@ -1398,7 +1624,19 @@ mod tests {
 
         assert!(should_relocate(&source, &shadow_dir, true));
         assert!(!should_relocate(&source, &shadow_dir, false));
-        assert!(!should_relocate(&shadow, &shadow_dir, true));
+        // A legacy shadow exe sitting directly at the root of shadow_dir must also relocate;
+        // only copies inside an actual `<8hex>-<8hex>` run subfolder skip relocation.
+        assert!(should_relocate(&shadow, &shadow_dir, true));
+        let in_run_dir = shadow_dir
+            .join("a1b2c3d4-e5f60718")
+            .join("HostRuntime-a1b2c3d4.exe");
+        assert!(!should_relocate(&in_run_dir, &shadow_dir, true));
+        // The Neutral install path inside shadow_dir\app MUST relocate.
+        assert!(should_relocate(
+            &shadow_dir.join("app").join("HostLauncher.exe"),
+            &shadow_dir,
+            true
+        ));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1512,8 +1750,10 @@ mod tests {
         pe[0x47c..0x480].copy_from_slice(&0u32.to_le_bytes());
         pe[0x480..0x484].copy_from_slice(&0x0001_0003u32.to_le_bytes());
         pe[0x484..0x488].copy_from_slice(&0u32.to_le_bytes());
-        pe[0x3c0..0x3cb].copy_from_slice(b"aswathvanan");
-        write_utf16(&mut pe, 0x3d0, "aswathvanan");
+        // Build username embedded as a full path component inside source paths.
+        pe[0x3a0..0x3bc].copy_from_slice(b"C:\\Users\\aswathvanan\\lib.rs\0");
+        pe[0x3c0..0x3cb].copy_from_slice(b"role:\"user\"");
+        write_utf16(&mut pe, 0x3d0, "C:\\Users\\aswathvanan\\");
         pe
     }
 
@@ -1525,7 +1765,19 @@ mod tests {
         let first = read_u32_le(&pe, 0x48).unwrap();
         assert_ne!(first, original);
         assert!(randomize_pe_timestamp(&mut pe));
-        assert_ne!(read_u32_le(&pe, 0x48).unwrap(), first);
+        let second = read_u32_le(&pe, 0x48).unwrap();
+        assert_ne!(second, first);
+
+        // Timestamps must look like realistic recent builds (within the last 45 days, not future).
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        for stamp in [first, second] {
+            assert!(stamp > 0 && stamp <= now_secs);
+            assert!(now_secs - stamp <= 45 * 86_400);
+        }
+
         assert!(scrub_pe_username(&mut pe, "aswathvanan"));
         assert!(!pe[0x300..0x500].windows(11).any(|w| w == b"aswathvanan"));
         let name: Vec<u8> = "aswathvanan"
@@ -1537,9 +1789,46 @@ mod tests {
                 .windows(name.len())
                 .any(|w| w == name.as_slice())
         );
+        assert_eq!(&pe[0x3c0..0x3cb], b"role:\"user\"");
         assert!(!scrub_pe_username(&mut pe, "aswathvanan"));
         assert!(!scrub_pe_username(&mut pe, ""));
         assert!(!scrub_pe_username(&mut pe, "ab"));
+    }
+
+    #[test]
+    fn scrub_pe_username_replaces_only_full_path_components_and_never_user_text() {
+        let mut pe = synthetic_pe();
+        pe[0x3a0..0x3c0].fill(0);
+        pe[0x3c0..0x3d0].fill(0);
+        pe[0x3d0..0x400].fill(0);
+        let ascii_in = b"C:/Users/user/a.rs\0";
+        let bare_in = b"user:userText\0";
+        pe[0x3a0..0x3a0 + ascii_in.len()].copy_from_slice(ascii_in);
+        pe[0x3c0..0x3c0 + bare_in.len()].copy_from_slice(bare_in);
+        write_utf16(&mut pe, 0x3d0, "C:\\Users\\user\\src");
+
+        assert!(scrub_pe_username(&mut pe, "user"));
+        let ascii_out = b"C:/Users/buil/a.rs\0";
+        assert_eq!(ascii_out.len(), ascii_in.len());
+        assert_eq!(&pe[0x3a0..0x3a0 + ascii_out.len()], ascii_out);
+        assert_eq!(&pe[0x3c0..0x3c0 + bare_in.len()], bare_in);
+        assert_eq!(read_utf16(&pe, 0x3d0, 17), "C:\\Users\\buil\\src");
+        assert!(!scrub_pe_username(&mut pe, "user"));
+    }
+
+    #[test]
+    fn dpapi_sealed_evasion_setting_bytes_decode_to_configured_bool() {
+        let plain = br#"{"stealth":{"evasionMode":false}}"#;
+        let sealed = crate::config::at_rest::seal(plain).expect("dpapi seal succeeds");
+        assert!(crate::config::at_rest::is_sealed(&sealed));
+        assert!(!evasion_enabled_in_bytes(&sealed));
+        assert!(!evasion_enabled_in_bytes(plain));
+
+        let sealed_true = crate::config::at_rest::seal(br#"{"stealth":{"evasionMode":true}}"#)
+            .expect("dpapi seal succeeds");
+        assert!(evasion_enabled_in_bytes(&sealed_true));
+        assert!(evasion_enabled_in_bytes(b"not json"));
+        assert!(evasion_enabled_in_bytes(&[0xff, 0xfe, 0xfd]));
     }
 
     #[test]
@@ -1578,6 +1867,7 @@ mod tests {
             let candidate = random_version_like("1.3.0");
             assert_eq!(candidate.len(), 5);
             assert_ne!(candidate, "1.3.0");
+            assert!(candidate.starts_with("1."), "major version stays unchanged");
             assert_eq!(candidate.as_bytes()[1], b'.');
             assert_eq!(candidate.as_bytes()[3], b'.');
             for (index, byte) in candidate.bytes().enumerate() {
@@ -1585,6 +1875,12 @@ mod tests {
                     assert!(byte.is_ascii_digit());
                 }
             }
+        }
+        for _ in 0..16 {
+            let candidate = random_version_like("12.34.56");
+            assert_eq!(candidate.len(), 8);
+            assert!(candidate.starts_with("12."));
+            assert_ne!(candidate, "12.34.56");
         }
         assert_eq!(random_version_like("dev"), "dev");
     }
@@ -1617,6 +1913,27 @@ mod tests {
                     .into(),
             ))
             .to_string_lossy(),
+            expected
+        );
+
+        // Quoted values with embedded spaces survive intact, case-insensitive debug flags drop.
+        let quoted = hardened_webview_arguments(Some(
+            "\"--foo=bar baz\" --Remote-Debugging-Port=9222 \"--Remote-Debugging-Pipe\" --lang=fr"
+                .into(),
+        ));
+        let quoted_text = quoted.to_string_lossy();
+        assert!(quoted_text.contains("\"--foo=bar baz\""));
+        assert!(
+            !quoted_text
+                .to_ascii_lowercase()
+                .contains("remote-debugging")
+        );
+        assert!(quoted_text.contains("--lang=fr"));
+        // Round-trip through hardened_webview_arguments again stays identical.
+        assert_eq!(hardened_webview_arguments(Some(quoted.clone())), quoted);
+        assert_eq!(
+            hardened_webview_arguments(Some("\"--auto-open-devtools-for-tabs\"".into()))
+                .to_string_lossy(),
             expected
         );
     }
@@ -1823,6 +2140,122 @@ mod tests {
         let outside = root.parent().unwrap().join("outside.exe");
         assert!(!path_is_within_dir(&outside, &root));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn relocation_uses_pure_lexical_run_dir_check_without_disk() {
+        let shadow_dir = Path::new(r"C:\fake-local\RuntimeHost");
+        assert!(should_relocate(
+            Path::new(r"C:\fake-local\RuntimeHost\app\HostLauncher.exe"),
+            shadow_dir,
+            true
+        ));
+        assert!(should_relocate(
+            Path::new(r"C:\fake-local\RuntimeHost\HostRuntime-12345678.exe"),
+            shadow_dir,
+            true
+        ));
+        assert!(!should_relocate(
+            Path::new(r"C:\fake-local\RuntimeHost\deadbeef-cafebabe\HostRuntime-12345678.exe"),
+            shadow_dir,
+            true
+        ));
+        assert!(!should_relocate(
+            Path::new(r"\\?\C:\fake-local\RuntimeHost\deadbeef-cafebabe\HostRuntime-12345678.exe"),
+            shadow_dir,
+            true
+        ));
+        assert!(!should_relocate(
+            Path::new("C:/fake-local/runtimehost/deadbeef-cafebabe/./HostRuntime-12345678.exe"),
+            shadow_dir,
+            true
+        ));
+        assert!(should_relocate(
+            Path::new(
+                r"C:\fake-local\RuntimeHost\other\deadbeef-cafebabe\HostRuntime-12345678.exe"
+            ),
+            shadow_dir,
+            true
+        ));
+        assert!(should_relocate(
+            Path::new(r"C:\fake-local\RuntimeHost\run-deadbeef\HostRuntime-12345678.exe"),
+            shadow_dir,
+            true
+        ));
+        assert!(!should_relocate(
+            Path::new(r"C:\fake-local\RuntimeHost\app\HostLauncher.exe"),
+            shadow_dir,
+            false
+        ));
+    }
+
+    #[test]
+    fn replace_file_via_swap_swaps_and_rolls_back_on_failure() {
+        let dir = test_directory("swap");
+        let target = dir.join("HostLauncher.exe");
+        let staged = dir.join(format!(".staged.{}.tmp", std::process::id()));
+        fs::write(&target, b"previous-launcher").unwrap();
+        fs::write(&staged, b"new-launcher!").unwrap();
+
+        replace_file_via_swap(&staged, &target).expect("swap succeeds");
+        assert_eq!(fs::read(&target).unwrap(), b"new-launcher!");
+        assert!(!staged.exists(), "staged temp moved into place");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".old"))
+            .collect();
+        assert!(leftovers.is_empty(), "backup removed after successful swap");
+
+        // Failure path: staged file does not exist, previous target is restored intact.
+        let missing_staged = dir.join("does-not-exist-staged.exe");
+        assert!(replace_file_via_swap(&missing_staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new-launcher!");
+
+        // Fresh target that does not exist yet.
+        let fresh = dir.join("fresh-launcher.exe");
+        let staged_fresh = dir.join("fresh-staged.exe");
+        fs::write(&staged_fresh, b"brand-new").unwrap();
+        replace_file_via_swap(&staged_fresh, &fresh).expect("fresh swap");
+        assert_eq!(fs::read(&fresh).unwrap(), b"brand-new");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn launcher_currency_checks_length_mtime_and_coff_timestamp() {
+        let dir = test_directory("launcher-currency");
+        let source = dir.join("source.exe");
+        let target = dir.join("HostLauncher.exe");
+        let source_bytes = synthetic_pe();
+        let mut source_with_stamp = source_bytes.clone();
+        source_with_stamp[0x48..0x4c].copy_from_slice(&1_750_000_000u32.to_le_bytes());
+        fs::write(&source, &source_with_stamp).unwrap();
+
+        // Build target from source the way ensure_neutral_launcher does (len + COFF stamp kept).
+        let mut target_bytes = source_with_stamp.clone();
+        assert!(scrub_launcher_bytes_if_needed(&mut target_bytes));
+        fs::write(&target, &target_bytes).unwrap();
+        assert!(launcher_is_current(&source, &target));
+
+        // Change ONLY COFF timestamp while keeping identical length and a fresh mtime.
+        target_bytes[0x48..0x4c].copy_from_slice(&1_760_000_000u32.to_le_bytes());
+        fs::write(&target, &target_bytes).unwrap();
+        assert!(!launcher_is_current(&source, &target));
+
+        // write_scrubbed_launcher_copy keeps COFF timestamp un-randomized.
+        write_scrubbed_launcher_copy(&source, &target).expect("write launcher copy");
+        assert_eq!(pe_coff_timestamp(&source), pe_coff_timestamp(&target));
+        assert_eq!(pe_coff_timestamp(&target), Some(1_750_000_000u32));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn toolkit_titles_are_detected_case_insensitively() {
+        assert!(title_mentions_toolkit("TAURI_DRAG_RESIZE_WINDOW"));
+        assert!(title_mentions_toolkit("tauri helper"));
+        assert!(!title_mentions_toolkit("Notes"));
     }
 
     #[test]

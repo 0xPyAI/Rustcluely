@@ -102,6 +102,24 @@ pub fn decode_record(stored: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Reads a stored file up to `max_bytes`. Returns `Ok(None)` when the file is missing
+/// or exceeds the cap so a hostile or corrupt file cannot force a huge allocation.
+pub fn read_stored(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

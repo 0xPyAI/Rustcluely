@@ -6,15 +6,16 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE,
-    VK_HOME, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_TAB, VkKeyScanW,
+    GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_ESCAPE, VK_HOME, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VkKeyScanExW, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Normalizes CRLF line endings while preserving every line's exact leading indentation.
@@ -86,9 +87,21 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 static TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TAP_HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static TAP_SWALLOWED_VKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TAP_HELD_VKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TAP_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static ESCAPE_SWALLOWED: AtomicBool = AtomicBool::new(false);
 static TAP_SIGNAL_TX: RwLock<Option<mpsc::SyncSender<()>>> = RwLock::new(None);
 static TAP_CANCEL_REF: RwLock<Option<Arc<AtomicBool>>> = RwLock::new(None);
 static TAP_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+const TAP_OVERFLOW_MESSAGE: &str = "Tap-to-Type stopped: too many queued taps. Tap slower.";
+
+// Auto-type Esc cancellation hook state: swallows physical Esc keydown/keyup during typing.
+static ESC_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ESC_HOOK_SLOT_TAKEN: AtomicBool = AtomicBool::new(false);
+static ESC_HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static AUTO_ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static ESC_HOOK_CANCEL_FLAG: RwLock<Option<Arc<AtomicBool>>> = RwLock::new(None);
 
 fn mark_vk_swallowed(vk: u32, swallowed: bool) {
     if vk >= 256 {
@@ -118,6 +131,44 @@ fn clear_swallowed_vks() {
     }
 }
 
+/// Marks a VK bit as physically held and returns true when it was ALREADY held (auto-repeat).
+fn mark_held_vk(vk: u32) -> bool {
+    if vk >= 256 {
+        return false;
+    }
+    let idx = (vk / 64) as usize;
+    let bit = 1u64 << (vk % 64);
+    (TAP_HELD_VKS[idx].fetch_or(bit, Ordering::SeqCst) & bit) != 0
+}
+
+fn clear_held_vk(vk: u32) {
+    if vk >= 256 {
+        return;
+    }
+    let idx = (vk / 64) as usize;
+    let bit = 1u64 << (vk % 64);
+    TAP_HELD_VKS[idx].fetch_and(!bit, Ordering::SeqCst);
+}
+
+fn reset_tap_hook_state() {
+    clear_swallowed_vks();
+    for word in &TAP_HELD_VKS {
+        word.store(0, Ordering::SeqCst);
+    }
+    TAP_OVERFLOW.store(false, Ordering::SeqCst);
+    ESCAPE_SWALLOWED.store(false, Ordering::SeqCst);
+}
+
+/// Marks currently held printable keys as held without swallowing their future keyup, so
+/// holding a key before the session starts only produces swallowed auto-repeat until release.
+fn init_held_vks_from_physical_state() {
+    for vk in 0u32..=255 {
+        if is_tap_printable_vk(vk) && unsafe { GetAsyncKeyState(vk as i32) } < 0 {
+            mark_held_vk(vk);
+        }
+    }
+}
+
 fn is_modifier_chord_held() -> bool {
     unsafe {
         GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0
@@ -143,44 +194,235 @@ unsafe extern "system" fn low_level_keyboard_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
-    if n_code >= 0 && TAP_ACTIVE.load(Ordering::Acquire) {
+    if n_code >= 0 {
         let info = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
         let is_injected = (info.flags.0 & LLKHF_INJECTED.0) != 0;
         if !is_injected {
             let msg = w_param.0 as u32;
             let vk = info.vkCode;
-            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                if vk == u32::from(VK_ESCAPE.0) {
-                    TAP_ACTIVE.store(false, Ordering::SeqCst);
-                    if let Ok(guard) = TAP_CANCEL_REF.try_read()
-                        && let Some(flag) = guard.as_ref()
-                    {
-                        flag.store(true, Ordering::SeqCst);
-                    }
-                    if let Ok(guard) = TAP_SIGNAL_TX.try_read()
-                        && let Some(tx) = guard.as_ref()
-                    {
-                        let _ = tx.try_send(());
-                    }
-                    let tid = TAP_HOOK_TID.load(Ordering::Acquire);
-                    if tid != 0 {
-                        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
-                    }
-                } else if !is_modifier_chord_held() && is_tap_printable_vk(vk) {
-                    mark_vk_swallowed(vk, true);
-                    if let Ok(guard) = TAP_SIGNAL_TX.try_read()
-                        && let Some(tx) = guard.as_ref()
-                    {
-                        let _ = tx.try_send(());
-                    }
+            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                clear_held_vk(vk);
+                // Never let an Esc keyup reach the target when its keydown was swallowed,
+                // even if TAP_ACTIVE was already cleared by the cancel branch.
+                if vk == u32::from(VK_ESCAPE.0) && ESCAPE_SWALLOWED.swap(false, Ordering::SeqCst) {
                     return LRESULT(1);
                 }
-            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && take_vk_swallowed(vk) {
+            }
+            if TAP_ACTIVE.load(Ordering::Acquire) {
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if vk == u32::from(VK_ESCAPE.0) {
+                        TAP_ACTIVE.store(false, Ordering::SeqCst);
+                        ESCAPE_SWALLOWED.store(true, Ordering::SeqCst);
+                        if let Ok(guard) = TAP_CANCEL_REF.try_read()
+                            && let Some(flag) = guard.as_ref()
+                        {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        if let Ok(guard) = TAP_SIGNAL_TX.try_read()
+                            && let Some(tx) = guard.as_ref()
+                        {
+                            let _ = tx.try_send(());
+                        }
+                        let tid = TAP_HOOK_TID.load(Ordering::Acquire);
+                        if tid != 0 {
+                            let _ =
+                                unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                        }
+                        return LRESULT(1);
+                    } else if !is_modifier_chord_held() && is_tap_printable_vk(vk) {
+                        if mark_held_vk(vk) {
+                            // Auto-repeat while the key stays held: swallow without a tap signal.
+                            return LRESULT(1);
+                        }
+                        mark_vk_swallowed(vk, true);
+                        let mut overflow = false;
+                        if let Ok(guard) = TAP_SIGNAL_TX.try_read()
+                            && let Some(tx) = guard.as_ref()
+                            && let Err(mpsc::TrySendError::Full(_)) = tx.try_send(())
+                        {
+                            overflow = true;
+                        }
+                        if overflow {
+                            TAP_OVERFLOW.store(true, Ordering::SeqCst);
+                            TAP_ACTIVE.store(false, Ordering::SeqCst);
+                            let tid = TAP_HOOK_TID.load(Ordering::Acquire);
+                            if tid != 0 {
+                                let _ = unsafe {
+                                    PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0))
+                                };
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && take_vk_swallowed(vk) {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(Some(HHOOK::default()), n_code, w_param, l_param) }
+}
+
+unsafe extern "system" fn auto_esc_hook_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && ESC_HOOK_ACTIVE.load(Ordering::Acquire) {
+        let info = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+        let is_injected = (info.flags.0 & LLKHF_INJECTED.0) != 0;
+        if !is_injected && info.vkCode == u32::from(VK_ESCAPE.0) {
+            let msg = w_param.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                AUTO_ESC_SWALLOWED.store(true, Ordering::SeqCst);
+                if let Ok(guard) = ESC_HOOK_CANCEL_FLAG.try_read()
+                    && let Some(flag) = guard.as_ref()
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                return LRESULT(1);
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                && AUTO_ESC_SWALLOWED.swap(false, Ordering::SeqCst)
+            {
                 return LRESULT(1);
             }
         }
     }
     unsafe { CallNextHookEx(Some(HHOOK::default()), n_code, w_param, l_param) }
+}
+
+/// Swallows physical Esc keydown+keyup for the duration of auto-typing and cancels the session.
+/// If the OS blocks hook installation, typing still runs and relies on `is_aborted` polling.
+struct EscSwallowHook {
+    owns_slot: bool,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl EscSwallowHook {
+    fn start(cancel_flag: Arc<AtomicBool>) -> Self {
+        if ESC_HOOK_SLOT_TAKEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Self {
+                owns_slot: false,
+                thread: None,
+            };
+        }
+        AUTO_ESC_SWALLOWED.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = ESC_HOOK_CANCEL_FLAG.write() {
+            *guard = Some(cancel_flag);
+        }
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let spawned = thread::Builder::new()
+            .name("winhost-esc-filter".to_string())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                ESC_HOOK_TID.store(tid, Ordering::Release);
+
+                // Create the message queue before signaling ready so Drop's WM_QUIT always lands.
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                }
+
+                let hook =
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(auto_esc_hook_proc), None, 0) };
+                let hook_handle = match hook {
+                    Ok(h) => h,
+                    Err(err) => {
+                        ESC_HOOK_ACTIVE.store(false, Ordering::Release);
+                        ESC_HOOK_TID.store(0, Ordering::Release);
+                        let _ = ready_tx.send(Err(format!("Failed installing Esc hook: {err}")));
+                        return;
+                    }
+                };
+
+                ESC_HOOK_ACTIVE.store(true, Ordering::Release);
+                let _ = ready_tx.send(Ok(()));
+
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                ESC_HOOK_ACTIVE.store(false, Ordering::Release);
+                ESC_HOOK_TID.store(0, Ordering::Release);
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook_handle);
+                }
+            });
+
+        match spawned {
+            Ok(handle) => match ready_rx.recv() {
+                Ok(Ok(())) => Self {
+                    owns_slot: true,
+                    thread: Some(handle),
+                },
+                _ => {
+                    let _ = handle.join();
+                    Self::clear_statics();
+                    ESC_HOOK_SLOT_TAKEN.store(false, Ordering::Release);
+                    Self {
+                        owns_slot: false,
+                        thread: None,
+                    }
+                }
+            },
+            Err(_) => {
+                Self::clear_statics();
+                ESC_HOOK_SLOT_TAKEN.store(false, Ordering::Release);
+                Self {
+                    owns_slot: false,
+                    thread: None,
+                }
+            }
+        }
+    }
+
+    fn clear_statics() {
+        if let Ok(mut guard) = ESC_HOOK_CANCEL_FLAG.write() {
+            *guard = None;
+        }
+        AUTO_ESC_SWALLOWED.store(false, Ordering::SeqCst);
+        ESC_HOOK_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for EscSwallowHook {
+    fn drop(&mut self) {
+        if !self.owns_slot {
+            return;
+        }
+        Self::clear_statics();
+        if let Some(handle) = self.thread.take() {
+            let tid = ESC_HOOK_TID.load(Ordering::Acquire);
+            if tid != 0 {
+                let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            }
+            let _ = handle.join();
+        }
+        ESC_HOOK_SLOT_TAKEN.store(false, Ordering::Release);
+    }
+}
+
+/// Cleans tap hook globals on every exit path of `run_tap_session`, including early returns.
+struct TapSessionGlobalsGuard;
+
+impl Drop for TapSessionGlobalsGuard {
+    fn drop(&mut self) {
+        TAP_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = TAP_SIGNAL_TX.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = TAP_CANCEL_REF.write() {
+            *guard = None;
+        }
+        reset_tap_hook_state();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -400,7 +642,23 @@ impl WindowsKeyTyper {
         if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'') {
             let shift_physically_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0;
             if !shift_physically_held {
-                let mapped = unsafe { VkKeyScanW(ch as u16) };
+                let hkl = unsafe {
+                    let foreground = GetForegroundWindow();
+                    let thread_id = if foreground.0.is_null() {
+                        0
+                    } else {
+                        GetWindowThreadProcessId(foreground, None)
+                    };
+                    GetKeyboardLayout(thread_id)
+                };
+                let mut mapped = if hkl.is_invalid() {
+                    -1
+                } else {
+                    unsafe { VkKeyScanExW(ch as u16, hkl) }
+                };
+                if mapped == -1 {
+                    mapped = unsafe { VkKeyScanW(ch as u16) };
+                }
                 if mapped != -1 {
                     let vk_code = (mapped & 0xff) as u16;
                     let shift_state = (mapped >> 8) & 0xff;
@@ -424,11 +682,19 @@ impl WindowsKeyTyper {
             }
         }
 
+        // Emit all UTF-16 units of one character (including surrogate pairs) in a single SendInput.
         let mut utf16 = [0u16; 2];
-        for &unit in ch.encode_utf16(&mut utf16).iter() {
-            Self::send_unicode_unit(unit)?;
+        let units = ch.encode_utf16(&mut utf16);
+        let mut inputs = Vec::with_capacity(units.len() * 2);
+        for &unit in units.iter() {
+            inputs.push(Self::key_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
+            inputs.push(Self::key_input(
+                VIRTUAL_KEY(0),
+                unit,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+            ));
         }
-        Ok(())
+        Self::send_inputs(&inputs, "unicode character")
     }
 
     fn execute_step(step: &TyperStep, trim_auto_indent: bool) -> Result<(), String> {
@@ -511,6 +777,9 @@ impl WindowsKeyTyper {
     where
         F: FnMut(&'static str, usize, usize),
     {
+        // Swallow physical Esc during typing so cancelling never leaks Esc into the target app.
+        // Dropped on every return path below.
+        let _esc_hook = EscSwallowHook::start(Arc::clone(&self.cancel_flag));
         let steps = build_typer_steps(text);
         let total = steps.len();
         if total == 0 {
@@ -598,7 +867,8 @@ impl WindowsKeyTyper {
         if self.is_stopped(expected_gen) {
             return Ok(());
         }
-        clear_swallowed_vks();
+        reset_tap_hook_state();
+        init_held_vks_from_physical_state();
 
         let (sig_tx, sig_rx) = mpsc::sync_channel::<()>(128);
         if let Ok(mut guard) = TAP_SIGNAL_TX.write() {
@@ -607,11 +877,18 @@ impl WindowsKeyTyper {
         if let Ok(mut guard) = TAP_CANCEL_REF.write() {
             *guard = Some(Arc::clone(&self.cancel_flag));
         }
+        let _globals_guard = TapSessionGlobalsGuard;
 
         let (hook_ready_tx, hook_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let hook_thread = thread::spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
             TAP_HOOK_TID.store(tid, Ordering::Release);
+
+            // Ensure the thread message queue exists before reporting ready for WM_QUIT delivery.
+            let mut msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
 
             let hook = unsafe {
                 SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
@@ -629,7 +906,6 @@ impl WindowsKeyTyper {
                 }
             };
 
-            let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -645,10 +921,12 @@ impl WindowsKeyTyper {
         match hook_ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                let _ = hook_thread.join();
                 self.finish_if_gen(expected_gen);
                 return Err(err);
             }
             Err(_) => {
+                let _ = hook_thread.join();
                 self.finish_if_gen(expected_gen);
                 return Err("Tap-to-Type hook initialization interrupted".to_string());
             }
@@ -659,6 +937,10 @@ impl WindowsKeyTyper {
         let mut outcome: Result<(), String> = Ok(());
 
         while cursor < total {
+            if TAP_OVERFLOW.load(Ordering::Acquire) {
+                outcome = Err(TAP_OVERFLOW_MESSAGE.to_string());
+                break;
+            }
             if self.current_generation() != expected_gen
                 || self.cancel_flag.load(Ordering::Acquire)
                 || !TAP_ACTIVE.load(Ordering::Acquire)
@@ -669,6 +951,10 @@ impl WindowsKeyTyper {
 
             match sig_rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(()) => {
+                    if TAP_OVERFLOW.load(Ordering::Acquire) {
+                        outcome = Err(TAP_OVERFLOW_MESSAGE.to_string());
+                        break;
+                    }
                     if self.current_generation() != expected_gen
                         || self.cancel_flag.load(Ordering::Acquire)
                     {
@@ -681,12 +967,17 @@ impl WindowsKeyTyper {
                         self.current_generation() != expected_gen
                             || self.cancel_flag.load(Ordering::Acquire)
                             || !TAP_ACTIVE.load(Ordering::Acquire)
+                            || TAP_OVERFLOW.load(Ordering::Acquire)
                     };
                     while is_modifier_chord_held() && !tap_stopped() {
                         thread::sleep(POLL_INTERVAL);
                     }
                     if tap_stopped() {
-                        outcome = Err("Tap-to-Type stopped".to_string());
+                        if TAP_OVERFLOW.load(Ordering::Acquire) {
+                            outcome = Err(TAP_OVERFLOW_MESSAGE.to_string());
+                        } else {
+                            outcome = Err("Tap-to-Type stopped".to_string());
+                        }
                         break;
                     }
                     if let Err(_e) = Self::execute_step(&steps[cursor], trim_auto_indent) {
@@ -701,7 +992,11 @@ impl WindowsKeyTyper {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    outcome = Err("Tap-to-Type stopped".to_string());
+                    if TAP_OVERFLOW.load(Ordering::Acquire) {
+                        outcome = Err(TAP_OVERFLOW_MESSAGE.to_string());
+                    } else {
+                        outcome = Err("Tap-to-Type stopped".to_string());
+                    }
                     break;
                 }
             }
@@ -713,13 +1008,6 @@ impl WindowsKeyTyper {
             let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         let _ = hook_thread.join();
-        clear_swallowed_vks();
-        if let Ok(mut guard) = TAP_SIGNAL_TX.write() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = TAP_CANCEL_REF.write() {
-            *guard = None;
-        }
         self.finish_if_gen(expected_gen);
 
         if outcome.is_ok() {
@@ -959,5 +1247,39 @@ mod tests {
         assert!(!typer.is_active());
         assert!(!typer.is_paused());
         assert!(!typer.should_skip_countdown());
+    }
+
+    #[test]
+    fn held_vk_bitset_and_tap_reset_track_auto_repeat_and_overflow() {
+        // Keep all assertions touching these globals inside one test so parallel tests
+        // cannot race on the bitsets.
+        reset_tap_hook_state();
+
+        assert!(!mark_held_vk(0x41), "first press of A is not auto-repeat");
+        assert!(
+            mark_held_vk(0x41),
+            "second keydown while held is auto-repeat"
+        );
+        assert!(mark_held_vk(0x41), "repeat stays repeat until keyup");
+        clear_held_vk(0x41);
+        assert!(!mark_held_vk(0x41), "fresh press after keyup is a new tap");
+        clear_held_vk(0x41);
+
+        assert!(!mark_held_vk(0), "VK 0 tracks independently");
+        assert!(!mark_held_vk(255), "VK 255 tracks independently");
+        assert!(!mark_held_vk(256), "out-of-range VK is ignored");
+        assert!(!mark_held_vk(256), "VK 256 never sets bit 0");
+
+        TAP_OVERFLOW.store(true, Ordering::SeqCst);
+        ESCAPE_SWALLOWED.store(true, Ordering::SeqCst);
+        mark_vk_swallowed(0x42, true);
+        reset_tap_hook_state();
+
+        assert!(!TAP_OVERFLOW.load(Ordering::SeqCst));
+        assert!(!ESCAPE_SWALLOWED.load(Ordering::SeqCst));
+        assert!(!mark_held_vk(0));
+        assert!(!mark_held_vk(255));
+        assert!(!take_vk_swallowed(0x42));
+        reset_tap_hook_state();
     }
 }

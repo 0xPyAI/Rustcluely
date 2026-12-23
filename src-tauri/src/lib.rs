@@ -31,12 +31,11 @@ use config::chats::{
     ChatSession, ChatStore, StoredAnswerEntry, load_chats, now_ms, replay_prompt_text, save_chats,
 };
 use config::secrets;
-use config::settings::{AppSettings, LlmProviderId, WhisperModelId, load_settings, save_settings};
+use config::settings::{AppSettings, LlmProviderId, WhisperModelId, load_settings};
 use logger::LogEntry;
 use pipeline::{CaptureSummary, PipelineRuntime, PromptRunInput};
 use platform::traits::{CaptureRect, KeyTyper, StealthStatus, TyperOptions};
 use serde::Serialize;
-use skills::loader::save_custom_skill;
 use skills::profile::{CandidateProfile, load_profile, save_profile};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -52,8 +51,10 @@ use window_coordinator::{HudVisibilitySnapshot, WindowCoordinator, stealth_hw_ch
 
 use platform::windows::typer::WindowsKeyTyper;
 
+/// Monotonic revision source for settings writes. Incremented under `lifecycle` lock.
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
+    pub settings_revision: std::sync::atomic::AtomicU64,
     work: Work,
     lifecycle: Mutex<()>,
     storage_warning: Mutex<Option<String>>,
@@ -113,6 +114,9 @@ impl AppState {
         id: &str,
         session: Option<String>,
     ) -> Result<(Job, String, AppSettings), String> {
+        if id.is_empty() || id.len() > 128 || !id.is_ascii() {
+            return Err("Invalid request id.".into());
+        }
         let (job, target) = {
             let chats = self.chats.lock().map_err(|_| "Chat storage unavailable.")?;
             let target = session.unwrap_or_else(|| chats.active_session_id.clone());
@@ -178,6 +182,8 @@ pub struct AppBootstrapPayload {
     pub chat_revision: u64,
 }
 
+pub(crate) const ALL_WINDOWS: &[&str] = &["pill", "answer", "settings", "onboarding", "snipper"];
+
 const KEY_PROVIDERS: [&str; 9] = [
     "gemini",
     "groq",
@@ -192,6 +198,22 @@ const KEY_PROVIDERS: [&str; 9] = [
 
 fn is_known_key_provider(provider: &str) -> bool {
     KEY_PROVIDERS.contains(&provider)
+}
+
+/// Pure check of allowed caller window labels for a Tauri command.
+pub(crate) fn require_window_label(label: &str, allowed: &[&str]) -> Result<(), String> {
+    if allowed.contains(&label) {
+        Ok(())
+    } else {
+        Err("This action is not available from this window. Open the relevant panel in Preferences."
+            .to_string())
+    }
+}
+
+/// Enforces which overlay window may invoke a command. Tauri injects `WebviewWindow`
+/// from the caller; capabilities only cover core/plugin commands, not custom ones.
+pub(crate) fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    require_window_label(window.label(), allowed)
 }
 
 /// Returns configured-provider flags. When Local only is on, it does not read
@@ -234,13 +256,17 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         .unwrap_or_default();
     let (brand_name, brand_handle) = brand_identity(settings.stealth.evasion_mode);
     let keys_configured = key_presence_map(settings.local_only);
+    // Bind lock guards into locals so no lock is held while later struct fields
+    // acquire coordinator locks.
+    let storage_warning = state
+        .storage_warning
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let visibility = state.coordinator.snapshot();
     AppBootstrapPayload {
         paused: state.work.paused(),
-        storage_warning: state
-            .storage_warning
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        storage_warning,
         os: std::env::consts::OS,
         brand_name: brand_name.to_string(),
         brand_handle: brand_handle.to_string(),
@@ -251,7 +277,7 @@ fn build_bootstrap_payload(state: &AppState) -> AppBootstrapPayload {
         shortcut_status,
         settings,
         stealth,
-        visibility: state.coordinator.snapshot(),
+        visibility,
         api_keys_configured: keys_configured,
         chats,
         active_chat_id,
@@ -307,15 +333,12 @@ fn register_global_shortcuts(app: &AppHandle) {
                     let _ = execute_panic_wipe(app_handle, &state);
                 }
                 "click_through" => {
-                    if let Ok(mut settings) = state.settings.lock() {
-                        settings.stealth.click_through = !settings.stealth.click_through;
-                        let clone = settings.clone();
-                        drop(settings);
-                        let _ = save_settings(app_handle, &clone);
+                    if let Ok(saved) = mutate_settings_locked(app_handle, &state, |s| {
+                        s.stealth.click_through = !s.stealth.click_through;
+                    }) {
                         let _ = state
                             .coordinator
-                            .apply_stealth_to_all(app_handle, &clone.stealth);
-                        let _ = app_handle.emit("hud:settings-updated", &clone);
+                            .apply_stealth_to_all(app_handle, &saved.stealth);
                     }
                 }
                 "snap" => {
@@ -323,15 +346,26 @@ fn register_global_shortcuts(app: &AppHandle) {
                 }
                 "snip" => {
                     if let Err(error) =
-                        open_snipper(app_handle.clone(), app_handle.state::<AppState>())
+                        open_snipper_inner(app_handle.clone(), &app_handle.state::<AppState>())
                     {
                         let _ = app_handle.emit_to("pill", "hud:feature-error", &error);
-                    } else {
-                        let _ = app_handle.emit("hud:shortcut-snip", ());
                     }
                 }
                 "chat_focus" => {
+                    if state.work.paused() {
+                        return;
+                    }
                     let gap = state.settings.lock().map(|s| s.window_gap_px).unwrap_or(10);
+                    if !state.coordinator.snapshot().hud_visible {
+                        let stealth = state
+                            .settings
+                            .lock()
+                            .map(|s| s.stealth.clone())
+                            .unwrap_or_default();
+                        let _ = state
+                            .coordinator
+                            .toggle_all_visibility(app_handle, &stealth);
+                    }
                     let _ = state.coordinator.open_answer_deck(app_handle, gap);
                     let _ = app_handle.emit("hud:focus-followup", ());
                 }
@@ -393,9 +427,15 @@ pub fn run() {
     let listener = instance.listener();
     let env_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    // Release builds use the Windows subsystem (no console), so skip console fmt layer.
+    let fmt_layer = if cfg!(debug_assertions) {
+        Some(tracing_subscriber::fmt::layer().with_target(false))
+    } else {
+        None
+    };
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(fmt_layer)
         .with(logger::CaptureLogLayer)
         .init();
 
@@ -431,8 +471,11 @@ pub fn run() {
 
             let pipeline = Arc::new(PipelineRuntime::new(models_dir));
             pipeline.set_history(chats.active_history_messages());
+            pipeline.set_app_handle(app.handle().clone());
+            let initial_settings_revision = loaded.settings_revision.max(1);
             app.manage(AppState {
                 settings: Mutex::new(loaded),
+                settings_revision: std::sync::atomic::AtomicU64::new(initial_settings_revision),
                 work: Work::default(),
                 lifecycle: Mutex::new(()),
                 storage_warning: Mutex::new(storage_warning),
@@ -590,7 +633,6 @@ pub fn run() {
             get_candidate_profile,
             save_candidate_profile,
             list_provider_models,
-            save_skill_prompt,
             auto_type_text,
             start_tap_type,
             pause_auto_type,
@@ -626,5 +668,14 @@ mod brand_tests {
         assert!(is_known_key_provider("azure_region"));
         assert!(!is_known_key_provider("ollama"));
         assert!(!is_known_key_provider("unknown"));
+    }
+
+    #[test]
+    fn window_allowlist_guard_only_accepts_listed_labels() {
+        assert!(super::require_window_label("settings", &["settings", "onboarding"]).is_ok());
+        assert!(super::require_window_label("onboarding", &["settings", "onboarding"]).is_ok());
+        for denied in ["snipper", "pill", "answer", "unknown"] {
+            assert!(super::require_window_label(denied, &["settings", "onboarding"]).is_err());
+        }
     }
 }

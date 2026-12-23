@@ -11,7 +11,7 @@
   import SkillsTab from '../components/settings/SkillsTab.svelte';
   import StealthTab from '../components/settings/StealthTab.svelte';
   import VoiceTab from '../components/settings/VoiceTab.svelte';
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import {
     BookOpen,
     Cpu,
@@ -160,8 +160,29 @@
   let keyInputs = $state<Record<string, string>>({});
   let keyStatus = $state<string | null>(null);
   let keyStatusError = $state(false);
+  let keyStatusTimer: ReturnType<typeof setTimeout> | null = null;
   let lastSettingsJson = '';
   let lastTabTick = 0;
+
+  function clearKeyStatusTimer() {
+    if (keyStatusTimer !== null) {
+      clearTimeout(keyStatusTimer);
+      keyStatusTimer = null;
+    }
+  }
+
+  function setKeyStatus(message: string | null, error = false, autoClearMs?: number) {
+    clearKeyStatusTimer();
+    keyStatusError = error;
+    keyStatus = message;
+    if (message !== null && autoClearMs !== undefined && autoClearMs > 0) {
+      const expected = message;
+      keyStatusTimer = setTimeout(() => {
+        keyStatusTimer = null;
+        if (keyStatus === expected) keyStatus = null;
+      }, autoClearMs);
+    }
+  }
 
   $effect(() => {
     if (requestedTab && requestedTab.tick !== lastTabTick) {
@@ -198,34 +219,23 @@
   async function saveKeyInput(provider: string, label: string) {
     let raw = (keyInputs[provider] ?? '').trim();
     if (!raw) {
-      keyStatusError = true;
-      keyStatus = `Enter a valid ${label} key before clicking Save`;
+      setKeyStatus(`Enter a valid ${label} key before clicking Save`, true);
       return;
     }
     try {
       await onSaveKey(provider, raw);
     } catch (err) {
-      keyStatusError = true;
-      keyStatus = err instanceof Error ? err.message : String(err);
+      setKeyStatus(err instanceof Error ? err.message : String(err), true);
       return;
     }
-    if (keyInputs[provider]?.trim() === raw) {
-      keyInputs[provider] = '';
-      clearMatchingPasswordInputs(raw);
+    const savedRaw = raw;
+    if (keyInputs[provider]?.trim() === savedRaw) {
+      for (const key of Object.keys(keyInputs)) {
+        if ((keyInputs[key] ?? '').trim() === savedRaw) keyInputs[key] = '';
+      }
     }
     raw = '';
-    keyStatusError = false;
-    keyStatus = `Saved ${label} key in Windows Credential Manager`;
-    setTimeout(() => {
-      keyStatus = null;
-    }, 3200);
-  }
-
-  function clearMatchingPasswordInputs(savedValue: string) {
-    if (!settingsBody) return;
-    for (const input of settingsBody.querySelectorAll<HTMLInputElement>('input[type="password"]')) {
-      if (input.value.trim() === savedValue) input.value = '';
-    }
+    setKeyStatus(`Saved ${label} key in Windows Credential Manager`, false, 3200);
   }
 
   function clearKeyInputs() {
@@ -233,9 +243,14 @@
   }
 
   function handleClose() {
+    clearKeyStatusTimer();
     clearKeyInputs();
     onClose();
   }
+
+  onDestroy(() => {
+    clearKeyStatusTimer();
+  });
 
   onMount(() => {
     const handleVisibilityChange = () => {
@@ -257,7 +272,7 @@
 </script>
 <svelte:window
   onkeydown={(e) => {
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || e.repeat || e.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       handleClose();
@@ -300,9 +315,12 @@
         {#if updateState?.status === 'available' && onInstallUpdate}
           <button
             type="button"
+            disabled={settings.localOnly}
             onclick={() => onInstallUpdate?.()}
-            class="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-2 py-1 text-[10px] font-medium text-emerald-100 transition-colors cursor-pointer"
-            title="New version available: click to download, install, and restart"
+            class="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 border border-emerald-400/35 px-2 py-1 text-[10px] font-medium text-emerald-100 transition-colors cursor-pointer disabled:cursor-not-allowed"
+            title={settings.localOnly
+              ? 'Turn off Local only in AI Models to check for updates'
+              : 'New version available: click to download, install, and restart'}
           >
             <Download class="w-3 h-3 text-emerald-300" />
             <span>Install v{updateState.availableVersion}</span>
@@ -314,6 +332,7 @@
               <button
                 type="button"
                 onclick={() => onCancelUpdate?.()}
+                aria-label="Cancel update download"
                 class="rounded p-0.5 hover:bg-white/15 text-slate-300 hover:text-white cursor-pointer"
                 title="Cancel update download"
               >
@@ -328,14 +347,16 @@
         {:else if onCheckForUpdate && updateState && updateState.status !== 'disabled'}
           <button
             type="button"
-            disabled={updateState?.status === 'checking'}
+            disabled={settings.localOnly || updateState?.status === 'checking'}
             onclick={() => onCheckForUpdate?.()}
             class="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-50 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
-            title={updateState?.status === 'error'
-              ? (updateState.error ?? 'Update check failed. Click to retry')
-              : updateState?.status === 'up_to_date'
-                ? `On latest version (v${updateState.currentVersion}). Click to check again`
-                : 'Check for the latest ' + brand.name + ' version'}
+            title={settings.localOnly
+              ? 'Turn off Local only in AI Models to check for updates'
+              : updateState?.status === 'error'
+                ? (updateState.error ?? 'Update check failed. Click to retry')
+                : updateState?.status === 'up_to_date'
+                  ? `On latest version (v${updateState.currentVersion}). Click to check again`
+                  : 'Check for the latest ' + brand.name + ' version'}
           >
             <RefreshCw class="w-3 h-3 {updateState?.status === 'checking' ? 'animate-spin' : ''}" />
             <span>
@@ -372,6 +393,7 @@
         <button
           type="button"
           onclick={handleClose}
+          aria-label="Close preferences"
           class="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
         >
           <X class="w-4 h-4" />
@@ -466,6 +488,7 @@
           {onVerifyKey}
           {onListModels}
           {onTestRoute}
+          onKeyStatus={setKeyStatus}
           {commit}
         />
       {:else if activeTab === 'voice'}
@@ -504,6 +527,7 @@
         />
       {:else}
         <AboutTab
+          localOnly={settings.localOnly}
           {updateState}
           {githubStats}
           {onCheckForUpdate}

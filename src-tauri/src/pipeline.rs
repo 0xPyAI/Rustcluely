@@ -128,6 +128,7 @@ pub struct PipelineRuntime {
     audio_worker: Mutex<Option<ActiveAudioPipeline>>,
     drain: Mutex<Option<tokio::task::AbortHandle>>,
     voice_generation: Arc<Mutex<u64>>,
+    app_handle: Mutex<Option<AppHandle>>,
 }
 
 #[derive(Clone)]
@@ -221,6 +222,13 @@ impl PipelineRuntime {
             audio_worker: Mutex::new(None),
             drain: Mutex::new(None),
             voice_generation: Arc::new(Mutex::new(0)),
+            app_handle: Mutex::new(None),
+        }
+    }
+
+    pub fn set_app_handle(&self, app: AppHandle) {
+        if let Ok(mut slot) = self.app_handle.lock() {
+            *slot = Some(app);
         }
     }
 
@@ -435,6 +443,8 @@ impl PipelineRuntime {
                                 &nemotron,
                                 &http,
                                 &settings,
+                                turn.source,
+                                turn.sequence,
                                 turn.samples,
                                 turn.part,
                             )));
@@ -490,7 +500,7 @@ impl PipelineRuntime {
                         maybe_chunk = rx.recv(), if !stopped => {
                             if let Some(chunk)=maybe_chunk {
                                 let channel=if chunk.source==AudioSourceKind::Microphone {&mut mic} else {&mut loopback};
-                                let lagging=caption_backlog_too_long(rx.queued_chunks(),chunk.samples.len());
+                                let lagging=caption_backlog_too_long(rx.queued_samples(chunk.source));
                                 for action in channel.push(chunk.source,&chunk.samples) {
                                     if !queue.push(action,lagging) {rx.warn();}
                                 }
@@ -526,13 +536,16 @@ impl PipelineRuntime {
                 }
             });
 
-            if let Ok(mut guard) = self.audio_worker.lock() {
-                *guard = Some(ActiveAudioPipeline {
-                    capture,
-                    stop_tx: Some(stop_tx),
-                    task,
-                });
-            }
+            let mut guard = self.audio_worker.lock().map_err(|_| {
+                task.abort();
+                let _ = capture.stop();
+                "audio worker lock poisoned".to_string()
+            })?;
+            *guard = Some(ActiveAudioPipeline {
+                capture,
+                stop_tx: Some(stop_tx),
+                task,
+            });
             Ok(())
         }
     }
@@ -551,6 +564,7 @@ impl PipelineRuntime {
                 let handle = worker.task;
                 let abort = handle.inner().abort_handle();
                 *self.drain.lock().map_err(|_| "Voice drain unavailable.")? = Some(abort.clone());
+                let app_for_drain = self.app_handle.lock().ok().and_then(|h| h.clone());
                 tauri::async_runtime::spawn(async move {
                     if tokio::time::timeout(std::time::Duration::from_secs(30), handle)
                         .await
@@ -558,6 +572,13 @@ impl PipelineRuntime {
                     {
                         abort.abort();
                         warn!("voice drain timed out");
+                        if let Some(app) = app_for_drain {
+                            let _ = app.emit(
+                                "hud:audio-error",
+                                "Voice stopped after a 30s drain timeout. Some final words may not have been transcribed.",
+                            );
+                            let _ = app.emit("hud:listening-changed", false);
+                        }
                     }
                 });
             } else {
@@ -652,6 +673,7 @@ impl PipelineRuntime {
             &input.request_id,
             &req,
             job,
+            settings.local_only,
             |delta| {
                 if delta.kind == "chunk"
                     && let Some(t) = &delta.text
@@ -724,11 +746,22 @@ impl PipelineRuntime {
                 if trimmed.is_empty() {
                     return Err(format!("Dropped file `{file_name}` is empty"));
                 }
+                // Bound the immediate prompt too (not only replay history) so a large
+                // dropped text file cannot blow up context windows or token cost.
+                const MAX_DROP_PROMPT_CHARS: usize = 60_000;
+                let bounded: String = trimmed.chars().take(MAX_DROP_PROMPT_CHARS).collect();
+                let prompt_body = if trimmed.chars().count() > MAX_DROP_PROMPT_CHARS {
+                    format!(
+                        "{bounded}\n\n[Note: dropped text truncated to the first {MAX_DROP_PROMPT_CHARS} characters.]"
+                    )
+                } else {
+                    bounded
+                };
                 let snippet: String = trimmed.chars().take(120).collect();
                 Ok(PreparedDropPrompt {
                     preview: format!("[File: {file_name}] {snippet}"),
                     prompt: format!(
-                        "Analyze this dropped file (`{file_name}`) and provide a concise, actionable answer:\n\n{trimmed}"
+                        "Analyze this dropped file (`{file_name}`) and provide a concise, actionable answer:\n\n{prompt_body}"
                     ),
                     ocr_elapsed_ms: None,
                     image_jpeg: None,
@@ -748,8 +781,21 @@ impl PipelineRuntime {
                 }
                 let bytes = std::fs::read(path)
                     .map_err(|e| format!("Failed reading dropped image `{file_name}`: {e}"))?;
-                let decoded = image::load_from_memory(&bytes)
-                    .map_err(|e| format!("Failed decoding dropped image `{file_name}`: {e}"))?
+                // Strict pixel/dimension and allocation limits before decode so a tiny
+                // compressed decompression bomb cannot expand into gigabytes of RGBA.
+                let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes[..]));
+                reader.set_format(
+                    image::guess_format(&bytes)
+                        .map_err(|e| format!("Dropped image `{file_name}` format unknown: {e}"))?,
+                );
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(6_000);
+                limits.max_image_height = Some(6_000);
+                limits.max_alloc = Some(256 * 1024 * 1024);
+                reader.limits(limits);
+                let decoded = reader
+                    .decode()
+                    .map_err(|e| format!("Failed decoding dropped image `{file_name}` (dimension or size limit): {e}"))?
                     .to_rgba8();
                 let frame = CapturedFrame {
                     width: decoded.width(),
@@ -844,11 +890,14 @@ fn analyze_captured_frame(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transcribe_turn(
     whisper: &Arc<WhisperEngine>,
     nemotron: &Arc<NemotronEngine>,
     http: &reqwest::Client,
     settings: &AppSettings,
+    source: AudioSourceKind,
+    sequence: u64,
     samples: Vec<f32>,
     part: TurnPart,
 ) -> Result<String, String> {
@@ -858,9 +907,11 @@ async fn transcribe_turn(
     match settings.stt_engine {
         SttEngineMode::LocalWhisper if settings.whisper_model.is_nemotron() => {
             let engine = Arc::clone(nemotron);
-            tokio::task::spawn_blocking(move || engine.transcribe(&samples, part))
-                .await
-                .map_err(|e| format!("nemotron task join error: {e}"))?
+            tokio::task::spawn_blocking(move || {
+                engine.transcribe_for_source(source, sequence, &samples, part)
+            })
+            .await
+            .map_err(|e| format!("nemotron task join error: {e}"))?
         }
         SttEngineMode::LocalWhisper => {
             let engine = Arc::clone(whisper);
@@ -929,12 +980,13 @@ async fn transcribe_turn(
 /// VAD frame size in samples (32 ms at 16 kHz).
 const VAD_FRAME_SAMPLES: usize = 512;
 /// When more queued audio than this (300 ms) waits, live captions are skipped until the voice
-/// worker catches up. Final turns are never skipped.
+/// worker catches up. Final turns are kept within `SpeechQueue`'s bounded per-source budget;
+/// if a final cannot be buffered, `rx.warn()` emits an audio-overload warning to the UI.
 const MAX_CAPTION_BACKLOG_SAMPLES: usize = 16_000 * 3 / 10;
 
-/// True when the audio still queued is too long to spend time on a live caption now.
-fn caption_backlog_too_long(queued_chunks: usize, chunk_samples: usize) -> bool {
-    queued_chunks.saturating_mul(chunk_samples.max(1)) > MAX_CAPTION_BACKLOG_SAMPLES
+/// True when the exact sample count still queued is too long to spend time on a live caption now.
+fn caption_backlog_too_long(queued_samples: usize) -> bool {
+    queued_samples > MAX_CAPTION_BACKLOG_SAMPLES
 }
 
 /// One audio source in the voice worker: its unread samples, its VAD and its turn detector.
@@ -958,9 +1010,13 @@ impl VoiceChannel {
         self.buf.extend_from_slice(samples);
         let mut actions = Vec::new();
         while self.buf.len() >= VAD_FRAME_SAMPLES {
-            let frame: Vec<f32> = self.buf.drain(..VAD_FRAME_SAMPLES).collect();
-            let prob = self.scorer.speech_probability(&frame);
-            match self.detector.push_frame(source, &frame, prob) {
+            let action = {
+                let frame = &self.buf[..VAD_FRAME_SAMPLES];
+                let prob = self.scorer.speech_probability(frame);
+                self.detector.push_frame(source, frame, prob)
+            };
+            self.buf.drain(..VAD_FRAME_SAMPLES);
+            match action {
                 TurnAction::None => {}
                 action => actions.push(action),
             }
@@ -1106,10 +1162,9 @@ mod tests {
     #[test]
     fn captions_wait_while_older_audio_is_queued() {
         // About 10 ms chunks at 16 kHz.
-        assert!(!caption_backlog_too_long(0, 160));
-        assert!(!caption_backlog_too_long(30, 160));
-        assert!(caption_backlog_too_long(31, 160));
-        assert!(caption_backlog_too_long(3, 3200));
+        assert!(!caption_backlog_too_long(0));
+        assert!(!caption_backlog_too_long(16_000 * 3 / 10));
+        assert!(caption_backlog_too_long(16_000 * 3 / 10 + 1));
         // The speech that starts a caption still reaches the turn detector.
         let mut mic = channel();
         let actions = mic.push(AudioSourceKind::Microphone, &vec![0.3; 16 * 1000]);

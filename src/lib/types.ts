@@ -90,7 +90,8 @@ export interface CustomHeader {
 
 /**
  * Advanced request options of the Custom route. They change only the requests to the Custom
- * Base URL and are plain text in settings.json; the API key stays in the credential store.
+ * Base URL and are saved in settings protected for this Windows user; the API key stays in the
+ * credential store.
  */
 export interface CustomAdvanced {
   /** The tool name that goes in the User-Agent header; '' sends no User-Agent. */
@@ -282,6 +283,7 @@ export interface ShortcutStatus {
 
 export interface ImageReview {
   requestId: string;
+  reviewToken?: string;
   sessionId: string;
   image: string;
   destinations: string[];
@@ -314,4 +316,5 @@ export interface AppSettings {
   typerDelaySecs: number;
   typerTapEnabled: boolean;
   onboardingCompleted: boolean;
+  settingsRevision?: number;
 }

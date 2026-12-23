@@ -105,7 +105,7 @@ mod windows {
   }
 
   const CLASS_NAME: PCWSTR = w!("HOST_RESIZE_BORDERS");
-  const WINDOW_NAME: PCWSTR = w!("TAURI_DRAG_RESIZE_WINDOW");
+  const WINDOW_NAME: PCWSTR = w!("HostResizeBorders");
 
   const WM_UPDATE_UNDECORATED_SHADOWS: u32 = WM_USER + 100;
 

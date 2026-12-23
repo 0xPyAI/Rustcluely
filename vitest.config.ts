@@ -8,6 +8,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    pool: 'vmThreads',
     include: ['src/**/*.test.ts', 'scripts/**/*.test.mjs'],
   },
 });

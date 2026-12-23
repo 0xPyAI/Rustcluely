@@ -98,35 +98,69 @@ pub fn legacy_local_dir() -> PathBuf {
     env_dir("LOCALAPPDATA", &legacy_identifier())
 }
 
-/// Moves one file or folder to `destination` unless the destination already
-/// exists. Returns true when the source entry no longer exists.
+/// Moves one file to `destination`, or merges folders recursively. Never deletes
+/// source data on collision: existing destination files win and conflicting legacy
+/// files stay in `legacy` so nothing is silently lost. Returns true when `source`
+/// no longer exists (fully moved).
 fn move_entry(source: &Path, destination: &Path) -> bool {
     if !source.exists() {
         return true;
     }
+    if source.is_dir() {
+        if !destination.exists() && fs::rename(source, destination).is_ok() {
+            return true;
+        }
+        if fs::create_dir_all(destination).is_err() {
+            return false;
+        }
+        let mut all_moved = true;
+        match fs::read_dir(source) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let src_child = entry.path();
+                    let dst_child = destination.join(entry.file_name());
+                    if !move_entry(&src_child, &dst_child) {
+                        all_moved = false;
+                    }
+                }
+            }
+            Err(_) => return false,
+        }
+        if all_moved {
+            let _ = fs::remove_dir(source);
+        }
+        return !source.exists();
+    }
+
     if destination.exists() {
-        let removed = if source.is_dir() {
-            fs::remove_dir_all(source).is_ok()
-        } else {
-            fs::remove_file(source).is_ok()
-        };
-        return removed || !source.exists();
+        // Never remove legacy data just because a destination file exists.
+        return false;
     }
     if fs::rename(source, destination).is_ok() {
         return true;
     }
     if source.is_file() {
-        let copied = fs::copy(source, destination).is_ok();
-        if copied && fs::remove_file(source).is_ok() {
+        let source_len = fs::metadata(source).map(|m| m.len()).unwrap_or(u64::MAX);
+        if let Ok(copied) = fs::copy(source, destination)
+            && copied == source_len
+            && fs::remove_file(source).is_ok()
+        {
             return true;
         }
+        if source_len != u64::MAX
+            && fs::metadata(destination).map(|m| m.len()).ok() == Some(source_len)
+        {
+            // Copy is intact even if removing source failed; keep both copies.
+            return false;
+        }
+        let _ = fs::remove_file(destination);
         return false;
     }
     false
 }
 
 /// Moves the listed entries from `legacy` to `neutral` and removes the legacy
-/// folder only when all entries were moved or already present at `neutral`.
+/// folder only when it is empty afterwards. Leftover colliding files are kept.
 fn migrate_entries(legacy: &Path, neutral: &Path, entries: &[&str]) -> bool {
     if !legacy.is_dir() {
         return true;
@@ -134,18 +168,15 @@ fn migrate_entries(legacy: &Path, neutral: &Path, entries: &[&str]) -> bool {
     if fs::create_dir_all(neutral).is_err() {
         return false;
     }
-    let mut complete = true;
+    let mut all_moved = true;
     for entry in entries {
         let moved = move_entry(&legacy.join(entry), &neutral.join(entry));
-        complete &= moved;
+        all_moved &= moved;
     }
-    if complete {
-        let _ = fs::remove_dir_all(legacy);
-        if legacy.exists() {
-            let _ = fs::remove_dir(legacy);
-        }
-    }
-    complete && !legacy.exists()
+    // Only remove the legacy folder when it is empty; never delete leftover
+    // colliding or unrelated files here (disposable caches are handled by caller).
+    let _ = fs::remove_dir(legacy);
+    all_moved
 }
 
 /// Migrates files from the product-identifier folders to the neutral folders,
@@ -174,10 +205,8 @@ pub fn migrate_legacy_install() {
         }
     }
     if complete {
-        let _ = fs::remove_dir_all(&legacy_local);
-        if legacy_local.exists() {
-            let _ = fs::remove_dir(legacy_local);
-        }
+        // Non-recursive: remove only when every model and disposable folder is gone.
+        let _ = fs::remove_dir(&legacy_local);
     }
 }
 
@@ -271,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_keeps_existing_neutral_files_and_removes_duplicate_legacy_entries() {
+    fn migration_keeps_existing_neutral_files_and_preserves_conflicting_legacy_entries() {
         let root = temp_root("duplicate");
         let legacy = root.join("legacy");
         let neutral = root.join("neutral");
@@ -280,9 +309,71 @@ mod tests {
         fs::write(legacy.join("settings.json"), b"old").unwrap();
         fs::write(neutral.join("settings.json"), b"new").unwrap();
 
-        assert!(migrate_entries(&legacy, &neutral, &ROAMING_ENTRIES));
+        assert!(!migrate_entries(&legacy, &neutral, &ROAMING_ENTRIES));
         assert_eq!(fs::read(neutral.join("settings.json")).unwrap(), b"new");
-        assert!(!legacy.exists());
+        // Colliding legacy data is never deleted on upgrade.
+        assert_eq!(fs::read(legacy.join("settings.json")).unwrap(), b"old");
+        assert!(legacy.exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migration_merges_skill_and_model_folders_without_losing_files() {
+        let root = temp_root("merge-dirs");
+        let legacy = root.join("legacy");
+        let neutral = root.join("neutral");
+        fs::create_dir_all(legacy.join("skills")).unwrap();
+        fs::create_dir_all(neutral.join("skills")).unwrap();
+        fs::write(
+            legacy.join("skills").join("only-legacy.md"),
+            b"legacy skill",
+        )
+        .unwrap();
+        fs::write(
+            neutral.join("skills").join("only-neutral.md"),
+            b"neutral skill",
+        )
+        .unwrap();
+        fs::write(legacy.join("skills").join("shared.md"), b"legacy shared").unwrap();
+        fs::write(neutral.join("skills").join("shared.md"), b"neutral shared").unwrap();
+
+        assert!(!migrate_entries(&legacy, &neutral, &ROAMING_ENTRIES));
+        assert_eq!(
+            fs::read(neutral.join("skills").join("only-legacy.md")).unwrap(),
+            b"legacy skill"
+        );
+        assert_eq!(
+            fs::read(neutral.join("skills").join("only-neutral.md")).unwrap(),
+            b"neutral skill"
+        );
+        assert_eq!(
+            fs::read(neutral.join("skills").join("shared.md")).unwrap(),
+            b"neutral shared"
+        );
+        assert_eq!(
+            fs::read(legacy.join("skills").join("shared.md")).unwrap(),
+            b"legacy shared"
+        );
+        let _ = fs::remove_dir_all(root);
+
+        // Non-conflicting model folders merge into an existing models directory.
+        let root2 = temp_root("merge-models");
+        let l2 = root2.join("l");
+        let n2 = root2.join("n");
+        fs::create_dir_all(l2.join("models").join("m1")).unwrap();
+        fs::create_dir_all(n2.join("models").join("m2")).unwrap();
+        fs::write(l2.join("models").join("m1").join("weights.bin"), b"weights").unwrap();
+        fs::write(n2.join("models").join("m2").join("weights.bin"), b"other").unwrap();
+        assert!(migrate_entries(&l2, &n2, &["models"]));
+        assert_eq!(
+            fs::read(n2.join("models").join("m1").join("weights.bin")).unwrap(),
+            b"weights"
+        );
+        assert_eq!(
+            fs::read(n2.join("models").join("m2").join("weights.bin")).unwrap(),
+            b"other"
+        );
+        assert!(!l2.exists());
+        let _ = fs::remove_dir_all(root2);
     }
 }

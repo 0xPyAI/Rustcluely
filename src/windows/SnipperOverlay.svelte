@@ -39,7 +39,10 @@
   function releaseActivePointer() {
     if (overlayEl && activePointerId !== null) {
       try {
-        if (overlayEl.hasPointerCapture(activePointerId)) {
+        if (
+          typeof overlayEl.hasPointerCapture === 'function' &&
+          overlayEl.hasPointerCapture(activePointerId)
+        ) {
           overlayEl.releasePointerCapture(activePointerId);
         }
       } catch {
@@ -57,10 +60,10 @@
   }
 
   function handlePointerDown(e: PointerEvent & { currentTarget: HTMLDivElement }) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || dragging) return;
+    activePointerId = e.pointerId;
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      activePointerId = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
     } catch {
       // Ignore synthetic pointer capture rejection in tests
     }
@@ -73,36 +76,49 @@
   }
 
   function handlePointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== activePointerId) return;
     currentX = e.clientX;
     currentY = e.clientY;
   }
 
   function finalizeSelection() {
     if (!dragging) return;
+    const rect = {
+      x: Math.round(selection.x),
+      y: Math.round(selection.y),
+      width: Math.round(selection.width),
+      height: Math.round(selection.height),
+    };
+    const valid = selection.width >= 12 && selection.height >= 12;
     dragging = false;
     releaseActivePointer();
-    if (selection.width >= 12 && selection.height >= 12) {
+    if (valid) {
       captured = true;
-      onConfirmRegion({
-        x: Math.round(selection.x),
-        y: Math.round(selection.y),
-        width: Math.round(selection.width),
-        height: Math.round(selection.height),
-      });
+      onConfirmRegion(rect);
     } else {
+      // A click or tiny slip keeps the overlay open so the user can drag again.
       captured = false;
-      onCancel();
+      startX = 0;
+      startY = 0;
+      currentX = 0;
+      currentY = 0;
     }
   }
 
-  function handlePointerUp(_e: PointerEvent & { currentTarget: HTMLDivElement }) {
-    if (!dragging) return;
+  function handlePointerUp(e: PointerEvent) {
+    if (!dragging || e.pointerId !== activePointerId) return;
     finalizeSelection();
   }
 
+  function handlePointerCancel(e: PointerEvent) {
+    if (!dragging || e.pointerId !== activePointerId) return;
+    releaseActivePointer();
+    dragging = false;
+    captured = false;
+  }
+
   function handleKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.repeat) {
       cancelOverlay();
     }
   }
@@ -117,7 +133,7 @@
   onpointerdown={handlePointerDown}
   onpointermove={handlePointerMove}
   onpointerup={handlePointerUp}
-  onpointercancel={cancelOverlay}
+  onpointercancel={handlePointerCancel}
   oncontextmenu={(e) => {
     e.preventDefault();
     cancelOverlay();

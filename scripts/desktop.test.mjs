@@ -39,6 +39,25 @@ it('keeps the offline sample, attribution and Windows packages in sync', () => {
   expect(hooks.split(/\r?\n/).some(line => line.trim().startsWith('Delete ') && line.includes(filename))).toBe(true);
 });
 
+describe('packaging and vendor hygiene', () => {
+  it('renames the undecorated resize helper window title', () => {
+    const src = read('src-tauri/vendor/tauri-runtime-wry/src/undecorated_resizing.rs');
+    expect(src).toContain('"HostResizeBorders"');
+    expect(src).not.toContain('TAURI_DRAG_RESIZE_WINDOW');
+  });
+
+  it('keeps neutral install marker, preuninstall hook and launcher process checks', () => {
+    const hooks = read('src-tauri/windows/hooks.nsh');
+    expect(hooks).toContain('Software\\RuntimeHost');
+    expect(hooks).toContain('NSIS_HOOK_PREUNINSTALL');
+    expect(hooks).toContain('CheckIfAppIsRunning "$INSTDIR\\HostLauncher.exe"');
+  });
+
+  it('ignores spike build target directories', () => {
+    expect(read('.gitignore').split(/\r?\n/)).toContain('spikes/**/target/');
+  });
+});
+
 describe('desktop updates', () => {
   const signing = {
     TAURI_SIGNING_PRIVATE_KEY: 'private-test-value',

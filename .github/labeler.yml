@@ -19,6 +19,13 @@ rust:
           - 'src-tauri/build.rs'
           - 'src-tauri/tauri.conf.json'
           - 'src-tauri/windows/**'
+          - 'src-tauri/vendor/**'
+          - 'src-tauri/samples/**'
+
+scripts:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'scripts/**'
 
 ci:
   - changed-files:

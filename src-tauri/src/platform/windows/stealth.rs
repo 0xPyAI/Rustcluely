@@ -289,7 +289,7 @@ fn ensure_affinity_watchdog() {
         return;
     }
     let spawned = std::thread::Builder::new()
-        .name("rustcluely-stealth".to_string())
+        .name("winhost-watchdog".to_string())
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_millis(AFFINITY_REASSERT_INTERVAL_MS));
@@ -419,17 +419,29 @@ where
 
     let label = window.label().to_string();
     let win_clone = window.clone();
+    let aborted = std::sync::Arc::new(AtomicBool::new(false));
+    let aborted_clone = aborted.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {
-            let _ = tx.send(op(&win_clone));
+            if !aborted_clone.load(Ordering::Acquire) {
+                let _ = tx.send(op(&win_clone));
+            }
         })
         .map_err(|e| {
+            aborted.store(true, Ordering::Release);
             format!("failed dispatching UI operation for `{label}` to main thread: {e}")
         })?;
 
-    rx.recv_timeout(Duration::from_millis(800))
-        .map_err(|_| format!("main thread window operation for `{label}` timed out after 800ms"))?
+    match rx.recv_timeout(Duration::from_millis(800)) {
+        Ok(result) => result,
+        Err(err) => {
+            aborted.store(true, Ordering::Release);
+            Err(format!(
+                "main thread window operation for `{label}` failed or timed out after 800ms: {err}"
+            ))
+        }
+    }
 }
 
 fn step_window_drag(
@@ -824,10 +836,10 @@ impl WindowsStealth {
 impl StealthOverlay for WindowsStealth {
     fn capabilities(&self) -> StealthStatus {
         StealthStatus {
-            capture_excluded: true,
-            non_activating: true,
-            layered_stripped: true,
-            summary: "Hidden from screen share · Never steals focus".to_string(),
+            capture_excluded: false,
+            non_activating: false,
+            layered_stripped: false,
+            summary: "Capture protection not verified yet".to_string(),
         }
     }
 
@@ -947,5 +959,14 @@ mod tests {
         assert!(AffinityMode::Exclude.is_protected());
         assert!(AffinityMode::Monitor.is_protected());
         assert!(!AffinityMode::Off.is_protected());
+    }
+
+    #[test]
+    fn capabilities_do_not_claim_unverified_capture_protection() {
+        let status = WindowsStealth.capabilities();
+        assert!(!status.capture_excluded);
+        assert!(!status.non_activating);
+        assert!(!status.layered_stripped);
+        assert_eq!(status.summary, "Capture protection not verified yet");
     }
 }

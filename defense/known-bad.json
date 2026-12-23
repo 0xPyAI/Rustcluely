@@ -48,12 +48,6 @@
                         "kind":  "portable",
                         "file":  "rustcluely.exe",
                         "sha256":  "4137a5c08139cb372f5a8690bb71b8982de894c5d5aeaacc0087e17bd8391bc0"
-                    },
-                    {
-                        "version":  "1.3.0",
-                        "kind":  "portable-local",
-                        "file":  "rustcluely.exe",
-                        "sha256":  "4137a5c08139cb372f5a8690bb71b8982de894c5d5aeaacc0087e17bd8391bc0"
                     }
                 ]
 }

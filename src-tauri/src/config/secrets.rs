@@ -114,6 +114,9 @@ pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return delete_api_key(provider);
     }
+    if provider == "azure_region" && !crate::stt::cloud_stt::is_valid_azure_region(trimmed) {
+        return Err("Invalid Azure region. Use a lowercase region name such as eastus.".into());
+    }
 
     let target = HSTRING::from(target_name(provider));
     let legacy = HSTRING::from(legacy_target_name(provider));
@@ -147,6 +150,18 @@ pub fn store_api_key(provider: &str, secret: &str) -> Result<(), String> {
     }
 }
 
+fn zeroize_cred_blob(cred_ptr: *mut CREDENTIALW) {
+    unsafe {
+        let cred = &*cred_ptr;
+        if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+            let blob =
+                slice::from_raw_parts_mut(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+            zeroize_bytes(blob);
+        }
+        CredFree(cred_ptr.cast());
+    }
+}
+
 fn read_credential(target: &HSTRING) -> Option<String> {
     let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
 
@@ -162,16 +177,16 @@ fn read_credential(target: &HSTRING) -> Option<String> {
         } else {
             let size = cred.CredentialBlobSize as usize;
             let bytes = slice::from_raw_parts(cred.CredentialBlob, size);
-            let value = String::from_utf8(bytes.to_vec()).ok();
-            // Clear the CredRead buffer before CredFree releases it.
-            let blob = slice::from_raw_parts_mut(cred.CredentialBlob, size);
-            zeroize_bytes(blob);
-            value
+            match String::from_utf8(bytes.to_vec()) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    zeroize_bytes(&mut error.into_bytes());
+                    None
+                }
+            }
         }
     };
-    unsafe {
-        CredFree(cred_ptr.cast());
-    }
+    zeroize_cred_blob(cred_ptr);
     extracted.filter(|s| !s.is_empty())
 }
 
@@ -199,9 +214,7 @@ fn delete_credential(target: &HSTRING) -> Result<(), String> {
             match unsafe { CredReadW(target, CRED_TYPE_GENERIC, None, &mut credential) } {
                 Ok(()) => {
                     if !credential.is_null() {
-                        unsafe {
-                            CredFree(credential.cast());
-                        }
+                        zeroize_cred_blob(credential);
                     }
                     Ok(true)
                 }

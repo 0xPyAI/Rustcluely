@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use tauri_plugin_global_shortcut::{Modifiers, Shortcut};
+use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
 pub const DEFAULTS: [(&str, &str); 9] = [
     ("voice", "Alt+R"),
@@ -23,6 +23,25 @@ pub struct Status {
     pub error: Option<String>,
 }
 
+/// OS-critical combinations that hijack task switching, window closing or session lock
+/// when registered globally through RegisterHotKey.
+fn is_os_reserved(shortcut: &Shortcut) -> bool {
+    let m = shortcut.mods;
+    match shortcut.key {
+        Code::F4 if m == Modifiers::ALT => true,
+        Code::Tab if m == Modifiers::ALT => true,
+        Code::Escape
+            if m == Modifiers::ALT
+                || m == Modifiers::CONTROL
+                || m == (Modifiers::CONTROL | Modifiers::SHIFT) =>
+        {
+            true
+        }
+        Code::KeyL if m == Modifiers::SUPER => true,
+        _ => false,
+    }
+}
+
 fn parse(text: &str) -> Result<Shortcut, String> {
     let shortcut = text
         .parse::<Shortcut>()
@@ -33,11 +52,15 @@ fn parse(text: &str) -> Result<Shortcut, String> {
     {
         return Err("Include Ctrl, Alt or the Windows key.".into());
     }
+    if is_os_reserved(&shortcut) {
+        return Err("Reserved Windows system key (Alt+F4, Alt+Tab, Esc chords or Win+L) cannot be assigned."
+            .into());
+    }
     Ok(shortcut)
 }
 
-/// The empty override explicitly unassigns a key. Only the factory voice key
-/// tries an alternate chord, and the UI is told which one Windows accepted.
+/// The empty override explicitly unassigns a key. User-customized bindings are
+/// registered before untouched factory defaults so overrides win conflicts.
 pub fn bind(
     saved: &BTreeMap<String, String>,
     mut register: impl FnMut(&'static str, Shortcut) -> Result<(), String>,
@@ -45,7 +68,8 @@ pub fn bind(
     let mut taken = HashMap::new();
     let mut result = Vec::new();
     let mut specs = DEFAULTS;
-    specs.sort_by_key(|(id, _)| saved.contains_key(*id));
+    // `false` (not in saved = factory default) sorts after `true` (user override).
+    specs.sort_by_key(|(id, _)| !saved.contains_key(*id));
     for (id, default) in specs {
         let requested = saved.get(id).map(|s| s.trim()).unwrap_or(default);
         let mut status = Status {
@@ -119,7 +143,37 @@ mod tests {
         let status = bind(&restored.shortcuts, |_, _| Ok(()));
         assert_eq!(status[1].registered.as_deref(), Some("Alt+F8"));
         assert!(status[0].error.is_none() && status[0].registered.is_none());
-        assert!(status[2].error.as_deref().unwrap().contains("chat_focus"));
+        // Custom override binds first: `snip` gets Ctrl+Shift+C and default `chat_focus` loses.
+        assert_eq!(status[2].registered.as_deref(), Some("CTRL+SHIFT+C"));
+        assert!(status[2].error.is_none());
+        assert!(status[5].registered.is_none());
+        assert!(status[5].error.as_deref().unwrap().contains("snip"));
         assert!(status[3].error.is_some());
+    }
+
+    #[test]
+    fn custom_override_beats_factory_default_and_system_chords_are_blocked() {
+        let saved = BTreeMap::from([("voice".to_string(), "Ctrl+Shift+C".to_string())]);
+        let status = bind(&saved, |_, _| Ok(()));
+        let voice = status.iter().find(|s| s.id == "voice").unwrap();
+        let chat_focus = status.iter().find(|s| s.id == "chat_focus").unwrap();
+        assert_eq!(voice.registered.as_deref(), Some("Ctrl+Shift+C"));
+        assert!(chat_focus.registered.is_none());
+        assert!(chat_focus.error.is_some());
+
+        for chord in [
+            "Alt+F4",
+            "Alt+Tab",
+            "Ctrl+Esc",
+            "Ctrl+Shift+Esc",
+            "Win+L",
+            "Alt+Esc",
+        ] {
+            let map = BTreeMap::from([("snap".to_string(), chord.to_string())]);
+            let rows = bind(&map, |_, _| Ok(()));
+            let snap = rows.iter().find(|s| s.id == "snap").unwrap();
+            assert!(snap.registered.is_none(), "{chord} must not register");
+            assert!(snap.error.is_some(), "{chord} error missing");
+        }
     }
 }

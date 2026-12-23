@@ -5,9 +5,10 @@ Report launch artifacts that mention Rustcluely on this Windows PC.
 
 .DESCRIPTION
 Read-only inspection. It lists matching Prefetch files (when readable),
-MuiCache entries, UserAssist entries and Run-key values. It never deletes or
-changes anything. Clearing these records needs administrator tools and is
-deliberately not automated because cleanup itself is auditable.
+MuiCache entries, UserAssist entries and Run-key values. This report script never
+deletes or changes anything; use clean-launch-artifacts.ps1 -Clean explicitly for
+opt-in cleanup. AmCache and the USN journal are not touched. Clearing records is
+itself auditable.
 
 .PARAMETER AsJson
 Write the report as JSON instead of text.
@@ -17,7 +18,8 @@ param([switch]$AsJson)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$pattern = '(?i)rustcluely|RuntimeHost|HostRuntime|NativeHost|WindowHost|SessionHost|[\\/]HostLauncher\.exe'
+$namePattern = '(?i)rustcluely|0xpyai|^(?:HOSTLAUNCHER|HOSTRUNTIME-[0-9a-f]{8}|NATIVEHOST-[0-9a-f]{8}|WINDOWHOST-[0-9a-f]{8}|SESSIONHOST-[0-9a-f]{8})'
+$pathPattern = '(?i)rustcluely|0xpyai|[\\/]HostLauncher\.exe|RuntimeHost\\[0-9a-f]{8}-[0-9a-f]{8}\\|RuntimeHost\\app\\HostLauncher'
 
 function Rot13 {
     param([string]$Text)
@@ -36,7 +38,7 @@ $prefetchDir = Join-Path $env:WINDIR 'Prefetch'
 if (Test-Path -LiteralPath $prefetchDir) {
     try {
         Get-ChildItem -LiteralPath $prefetchDir -File -ErrorAction Stop |
-            Where-Object { $_.Name -match $pattern } |
+            Where-Object { $_.Name -match $namePattern } |
             ForEach-Object { $prefetch.Add($_.FullName) }
         $prefetchStatus = 'readable'
     } catch {
@@ -49,7 +51,7 @@ $muiPath = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\She
 if (Test-Path -LiteralPath $muiPath) {
     $props = Get-ItemProperty -LiteralPath $muiPath
     foreach ($prop in $props.PSObject.Properties) {
-        if ($prop.Name -match $pattern -or [string]$prop.Value -match $pattern) {
+        if ($prop.Name -match $pathPattern -or [string]$prop.Value -match $pathPattern) {
             $mui.Add("$($prop.Name) = $($prop.Value)")
         }
     }
@@ -64,7 +66,7 @@ if (Test-Path -LiteralPath $uaPath) {
         $props = Get-ItemProperty -LiteralPath $countPath
         foreach ($prop in $props.PSObject.Properties) {
             $decoded = Rot13 $prop.Name
-            if ($decoded -match $pattern) {
+            if ($decoded -match $pathPattern) {
                 $userAssist.Add($decoded)
             }
         }
@@ -80,7 +82,7 @@ foreach ($runPath in @(
     try {
         $props = Get-ItemProperty -LiteralPath $runPath -ErrorAction Stop
         foreach ($prop in $props.PSObject.Properties) {
-            if ($prop.Name -match $pattern -or [string]$prop.Value -match $pattern) {
+            if ($prop.Name -match $pathPattern -or [string]$prop.Value -match $pathPattern) {
                 $runKeys.Add("$runPath :: $($prop.Name) = $($prop.Value)")
             }
         }
@@ -108,4 +110,4 @@ $report.MuiCache | ForEach-Object { "  $_" }
 $report.UserAssist | ForEach-Object { "  $_" }
 "Run-key matches: $($report.RunKeys.Count)"
 $report.RunKeys | ForEach-Object { "  $_" }
-'This report is read-only. Clearing these records needs an explicit administrator procedure.'
+'This report is read-only. Use clean-launch-artifacts.ps1 -Clean for explicit opt-in cleanup (Run-key entries are reported only).'

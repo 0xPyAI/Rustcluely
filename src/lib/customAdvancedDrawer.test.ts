@@ -67,7 +67,7 @@ describe('Advanced part of the Custom route', () => {
     ui.toggle.click();
     flushSync();
     expect(ui.toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(ui.panel()?.textContent).toContain('Saved as plain text in settings.json. Put secrets in the API key field.');
+    expect(ui.panel()?.textContent).toContain('Saved in settings protected for this Windows user. Put account secrets in the API key field.');
     // Only one toggle: the other route cards have none.
     expect(ui.target.querySelectorAll('button[aria-controls="custom-advanced"]').length).toBe(1);
     ui.done();

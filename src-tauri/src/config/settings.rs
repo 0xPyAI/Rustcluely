@@ -2,6 +2,7 @@ use crate::platform::traits::StealthConfig;
 use crate::stt::gemini_live::DEFAULT_GEMINI_LIVE_MODEL;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+#[cfg(any(test, feature = "stealth-test-hook"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
@@ -219,6 +220,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub typer_tap_enabled: bool,
     pub onboarding_completed: bool,
+    /// Monotonic revision set by the native writer so WebViews can ignore stale broadcasts.
+    #[serde(default)]
+    pub settings_revision: u64,
 }
 
 impl AppSettings {
@@ -327,6 +331,7 @@ impl Default for AppSettings {
             typer_delay_secs: default_typer_delay_secs(),
             typer_tap_enabled: false,
             onboarding_completed: false,
+            settings_revision: 0,
         }
     }
 }
@@ -337,7 +342,33 @@ const DEFAULT_GROQ_MODEL: &str = "openai/gpt-oss-120b";
 const RETIRED_GROQ_MODEL: &str = "llama-3.3-70b-versatile";
 
 /// Ensures missing default provider presets are present and never boots locked in click-through mode.
-pub fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
+/// Clamps numeric ranges and bounds free-text lengths without changing user toggles
+/// such as `click_through`. Runs on both load and save.
+pub fn sanitize_settings_ranges(mut settings: AppSettings) -> AppSettings {
+    settings.typer_wpm = settings.typer_wpm.clamp(30, 220);
+    settings.typer_delay_secs = settings.typer_delay_secs.min(15);
+    settings.live_watch_interval_ms = settings.live_watch_interval_ms.clamp(1200, 60_000);
+    settings.vad_silence_ms = settings.vad_silence_ms.clamp(300, 10_000);
+    settings.window_gap_px = settings.window_gap_px.min(400);
+    if !settings.stealth.opacity.is_finite() {
+        settings.stealth.opacity = 0.94;
+    } else {
+        settings.stealth.opacity = settings.stealth.opacity.clamp(0.2, 1.0);
+    }
+    if !crate::skills::loader::is_valid_skill_id(&settings.active_skill) {
+        settings.active_skill = "dsa".to_string();
+    }
+    settings.coding_language = settings.coding_language.chars().take(64).collect();
+    settings.whisper_language = settings.whisper_language.chars().take(32).collect();
+    settings.gemini_live_model = settings.gemini_live_model.chars().take(128).collect();
+    for route in &mut settings.routes {
+        route.model = route.model.chars().take(256).collect();
+    }
+    settings
+}
+
+pub fn normalize_loaded_settings(settings: AppSettings) -> AppSettings {
+    let mut settings = sanitize_settings_ranges(settings);
     for route in &mut settings.routes {
         if route.provider == LlmProviderId::Groq && route.model.trim() == RETIRED_GROQ_MODEL {
             route.model = DEFAULT_GROQ_MODEL.to_string();
@@ -345,7 +376,6 @@ pub fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
         route.advanced.move_user_agent_header();
     }
     settings.stealth.click_through = false;
-    settings.typer_delay_secs = settings.typer_delay_secs.min(15);
     for preset in AppSettings::default().routes {
         if !settings
             .routes
@@ -403,14 +433,50 @@ fn encode_saved_settings(settings: &AppSettings) -> Result<Vec<u8>, String> {
     Ok(sealed)
 }
 
-/// Loads settings from `path`. Missing files give defaults; damaged or
-/// unreadable files give recovery defaults with every provider route disabled.
-pub fn load_settings_from_path(path: &Path) -> AppSettings {
-    match fs::read(path) {
-        Ok(raw) => decode_saved_settings(&raw),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
-        Err(_) => recovery_settings(),
+const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Decodes saved settings only when the unsealed content is valid JSON. Returns
+/// None for unreadable DPAPI blobs or non-JSON bytes so callers can try `.bak`.
+fn try_decode_valid_settings(raw: &[u8]) -> Option<AppSettings> {
+    let plain = crate::config::at_rest::decode_record(raw);
+    if plain.is_empty() {
+        return None;
     }
+    let text = std::str::from_utf8(&plain).ok()?;
+    let value: Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    Some(decode_saved_settings(raw))
+}
+
+/// Loads settings from `path`. Missing files give defaults. Legacy plain files are
+/// re-sealed immediately on load. When the primary file is unreadable or corrupt,
+/// a valid `settings.json.bak` is loaded; otherwise recovery defaults with every
+/// provider route disabled.
+pub fn load_settings_from_path(path: &Path) -> AppSettings {
+    match super::chats::read_capped_bytes(path, MAX_SETTINGS_BYTES) {
+        Ok(raw) => {
+            if let Some(settings) = try_decode_valid_settings(&raw) {
+                if !crate::config::at_rest::is_sealed(&raw) {
+                    let _ = save_settings_to_path(path, &settings);
+                }
+                return settings;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AppSettings::default();
+        }
+        Err(_) => {}
+    }
+    let backup = path.with_added_extension("bak");
+    if let Ok(raw) = super::chats::read_capped_bytes(&backup, MAX_SETTINGS_BYTES)
+        && let Some(settings) = try_decode_valid_settings(&raw)
+    {
+        warn!("settings file unreadable; recovered settings from settings.json.bak");
+        return settings;
+    }
+    recovery_settings()
 }
 
 pub fn load_settings(app: &AppHandle) -> AppSettings {
@@ -458,15 +524,16 @@ fn keep_readable_value(merged: &mut Map<String, Value>, key: &str, value: Value)
     if let Some(items) = items {
         merged.insert(key.to_owned(), Value::Array(Vec::new()));
         if settings_readable(merged) {
-            let mut kept = Vec::new();
             for item in items {
-                kept.push(item);
-                merged.insert(key.to_owned(), Value::Array(kept.clone()));
-                if !settings_readable(merged) {
-                    kept.pop();
+                if let Some(Value::Array(arr)) = merged.get_mut(key) {
+                    arr.push(item);
+                }
+                if !settings_readable(merged)
+                    && let Some(Value::Array(arr)) = merged.get_mut(key)
+                {
+                    arr.pop();
                 }
             }
-            merged.insert(key.to_owned(), Value::Array(kept));
             warn!(setting = %key, "dropped saved items that this version cannot read");
             return;
         }
@@ -482,9 +549,18 @@ fn keep_readable_value(merged: &mut Map<String, Value>, key: &str, value: Value)
 /// save concurrently through the shared writer lock.
 pub fn save_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let sealed = encode_saved_settings(settings)?;
-    // Toolbar, shortcut and settings windows can save concurrently.
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITER.lock().map_err(|_| "Settings writer unavailable.")?;
+    // Rotate a sealed copy of the last valid primary settings into `.bak`. Never
+    // overwrite a good backup with an unreadable or damaged primary file.
+    let backup = path.with_added_extension("bak");
+    if let Ok(existing) = super::chats::read_capped_bytes(path, MAX_SETTINGS_BYTES)
+        && let Some(previous) = try_decode_valid_settings(&existing)
+        && let Ok(sealed_prev) = encode_saved_settings(&previous)
+        && let Err(error) = super::chats::replace_file(&backup, &sealed_prev)
+    {
+        warn!(error = %error, "could not rotate previous settings backup");
+    }
     super::chats::replace_file(path, &sealed).map_err(|e| format!("failed saving settings: {e}"))
 }
 
@@ -842,6 +918,74 @@ mod tests {
 
         let damaged = decode_saved_settings(b"DPLOC1\0not-a-valid-blob");
         assert!(damaged.routes.iter().all(|route| !route.enabled));
+    }
+
+    #[test]
+    fn settings_save_loads_reseal_legacy_recover_backup_and_clamp_ranges() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcluely-settings-recovery-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy plain file is re-sealed immediately on load.
+        let plain_json = serde_json::to_string_pretty(&AppSettings {
+            coding_language: "rust".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        fs::write(&path, plain_json).unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(loaded.coding_language, "rust");
+        assert!(crate::config::at_rest::is_sealed(&fs::read(&path).unwrap()));
+
+        // Saving a newer version rotates a sealed `.bak` of the previous valid file.
+        let mut newer = loaded.clone();
+        newer.coding_language = "python".into();
+        save_settings_to_path(&path, &newer).unwrap();
+        let bak_raw = fs::read(path.with_added_extension("bak")).unwrap();
+        assert!(crate::config::at_rest::is_sealed(&bak_raw));
+        assert_eq!(
+            try_decode_valid_settings(&bak_raw).unwrap().coding_language,
+            "rust"
+        );
+
+        // Corrupt primary recovers `.bak` instead of resetting to disabled defaults.
+        fs::write(&path, b"{not json").unwrap();
+        let recovered = load_settings_from_path(&path);
+        assert_eq!(recovered.coding_language, "rust");
+        assert!(recovered.routes.iter().any(|r| r.enabled));
+
+        // Range sanitization clamps numbers without resetting click_through.
+        let mut extreme = AppSettings {
+            typer_wpm: 0,
+            live_watch_interval_ms: 1,
+            vad_silence_ms: 99_999,
+            window_gap_px: u32::MAX,
+            active_skill: "../../outside".into(),
+            ..Default::default()
+        };
+        extreme.stealth.click_through = true;
+        extreme.stealth.opacity = f32::NAN;
+        let clean = sanitize_settings_ranges(extreme);
+        assert_eq!(clean.typer_wpm, 30);
+        assert_eq!(clean.live_watch_interval_ms, 1200);
+        assert_eq!(clean.vad_silence_ms, 10_000);
+        assert_eq!(clean.window_gap_px, 400);
+        assert_eq!(clean.active_skill, "dsa");
+        assert!(clean.stealth.click_through);
+        assert!(clean.stealth.opacity.is_finite());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn now_nanos() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
     }
 
     #[test]

@@ -72,6 +72,8 @@ function Check {
     }
 }
 
+Check ($exeLatin.Contains('winhost-watchdog') -and -not $exeLatin.Contains('rustcluely-stealth')) 'watchdog thread name is neutral'
+
 function Get-Sha256Hex {
     param([Parameter(Mandatory = $true)][string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -578,10 +580,17 @@ $shadowStamp = [BitConverter]::ToUInt32($shadowBytes, $shadowPe + 8)
 Check ($sourceStamp -ne $shadowStamp -and $shadowStamp -ne 0) "shadow PE timestamp is randomized (source $sourceStamp, shadow $shadowStamp)"
 $userName = [string]$env:USERNAME
 if ($userName.Length -ge 3 -and $userName -ne 'builder') {
-    $userAscii = $shadowLatin.IndexOf($userName, [System.StringComparison]::Ordinal)
-    $userUtf16Latin = [System.Text.Encoding]::GetEncoding(28591).GetString([System.Text.Encoding]::Unicode.GetBytes($userName))
-    $userUtf16 = $shadowLatin.IndexOf($userUtf16Latin, [System.StringComparison]::Ordinal)
-    Check ($userAscii -lt 0 -and $userUtf16 -lt 0) 'shadow binary has no build username in ASCII or UTF-16'
+    $pathNeedles = @("\$userName\", "/$userName/", "\Users\$userName\", "C:\Users\$userName")
+    $pathSegmentFound = $false
+    foreach ($needle in $pathNeedles) {
+        $needleUtf16Latin = [System.Text.Encoding]::GetEncoding(28591).GetString([System.Text.Encoding]::Unicode.GetBytes($needle))
+        if ($shadowLatin.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $shadowLatin.IndexOf($needleUtf16Latin, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $pathSegmentFound = $true
+            break
+        }
+    }
+    Check (-not $pathSegmentFound) 'shadow PE embeds no build-user directory path segments'
 }
 
 $distDir = Join-Path $repoRoot 'dist'

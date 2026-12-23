@@ -33,21 +33,23 @@ pub fn models_url(provider: LlmProviderId, base_url: Option<&str>) -> Result<Str
         LlmProviderId::Openai => "https://api.openai.com/v1/models".to_string(),
         LlmProviderId::Anthropic => ANTHROPIC_MODELS_URL.to_string(),
         LlmProviderId::Ollama => {
-            let base = base
-                .unwrap_or("http://127.0.0.1:11434")
-                .trim_end_matches('/');
-            let base = base.strip_suffix("/v1").unwrap_or(base);
+            let raw = base.unwrap_or("http://127.0.0.1:11434");
+            let cleaned = crate::ai::providers::base_url_without_query_or_fragment(raw);
+            crate::ai::providers::sanitized_http_base(&cleaned)?;
+            let base = cleaned.strip_suffix("/v1").unwrap_or(&cleaned);
             format!("{base}/api/tags")
         }
         LlmProviderId::Custom => {
-            let base = crate::ai::providers::custom_base_url(base)
-                .ok_or_else(|| "Set the Custom Base URL first".to_string())?
-                .trim_end_matches('/');
-            let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+            let raw = crate::ai::providers::custom_base_url(base)
+                .ok_or_else(|| "Set the Custom Base URL first".to_string())?;
+            let base = crate::ai::providers::base_url_without_query_or_fragment(raw);
+            let base = base.strip_suffix("/chat/completions").unwrap_or(&base);
             format!("{base}/models")
         }
     })
 }
+
+const MAX_MODEL_LIST_BYTES: usize = 4 * 1024 * 1024;
 
 /// The model-list request and its response wait. Only the Custom route uses its Advanced
 /// settings: the key header, the extra headers and the wait for the whole request.
@@ -68,10 +70,17 @@ fn models_request(
     }
     if let Some(key) = key {
         req = match provider {
-            LlmProviderId::Gemini => req.header("x-goog-api-key", key),
-            LlmProviderId::Anthropic => req
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01"),
+            LlmProviderId::Gemini => {
+                let value = crate::config::secrets::sensitive_header_value(key)
+                    .ok_or_else(|| "API key contains invalid header characters".to_string())?;
+                req.header("x-goog-api-key", value)
+            }
+            LlmProviderId::Anthropic => {
+                let value = crate::config::secrets::sensitive_header_value(key)
+                    .ok_or_else(|| "API key contains invalid header characters".to_string())?;
+                req.header("x-api-key", value)
+                    .header("anthropic-version", "2023-06-01")
+            }
             LlmProviderId::Ollama => req,
             _ => req.bearer_auth(key),
         };
@@ -106,13 +115,16 @@ pub async fn list_provider_models(
         })
     })?;
     let status = res.status();
-    let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
+        let body = crate::ai::providers::read_error_body_capped(res, 65_536).await;
         let snippet: String = body.chars().take(160).collect();
         return Err(redact_sensitive_tokens(&format!(
             "HTTP {status}: {snippet}"
         )));
     }
+    let body = crate::ai::providers::read_success_body_capped(res, MAX_MODEL_LIST_BYTES)
+        .await
+        .map_err(|e| redact_sensitive_tokens(&e))?;
     parse_model_ids(provider, &body)
 }
 
@@ -239,6 +251,52 @@ mod tests {
         );
         assert!(models_url(LlmProviderId::Custom, Some("https://api.example.com/v1")).is_err());
         assert!(models_url(LlmProviderId::Custom, None).is_err());
+        // Query strings and fragments in pasted Base URLs never swallow appended paths.
+        assert_eq!(
+            models_url(
+                LlmProviderId::Custom,
+                Some("https://llm.example.org/v1/chat/completions?token=abc#frag")
+            )
+            .unwrap(),
+            "https://llm.example.org/v1/models"
+        );
+        assert_eq!(
+            crate::ai::providers::endpoint_for_provider(
+                LlmProviderId::Custom,
+                Some("https://llm.example.org/v1?token=abc"),
+                "m"
+            ),
+            "https://llm.example.org/v1/chat/completions"
+        );
+        assert_eq!(
+            crate::ai::providers::endpoint_for_provider(
+                LlmProviderId::Gemini,
+                None,
+                "gemini-2.5-flash"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            crate::ai::providers::endpoint_for_provider(LlmProviderId::Gemini, None, "a/b?c"),
+            "https://generativelanguage.googleapis.com/v1beta/models/a%2Fb%3Fc:streamGenerateContent?alt=sse"
+        );
+        // Link-local metadata hosts and URL userinfo are refused.
+        assert!(models_url(LlmProviderId::Ollama, Some("http://169.254.169.254")).is_err());
+        assert!(
+            crate::ai::providers::custom_base_url(Some("http://169.254.169.254/latest/meta-data"))
+                .is_none()
+        );
+        assert!(
+            crate::ai::providers::custom_base_url(Some(
+                "http://metadata.google.internal/computeMetadata/v1"
+            ))
+            .is_none()
+        );
+        assert!(
+            crate::ai::providers::custom_base_url(Some("https://user:pw@llm.example.org/v1"))
+                .is_none()
+        );
+        assert!(crate::ai::providers::custom_base_url(Some("http://192.168.1.50:11434")).is_some());
     }
 
     fn changed_advanced() -> CustomAdvanced {

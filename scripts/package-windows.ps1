@@ -56,6 +56,9 @@ try {
         $files += "$release\WebView2Loader.dll"
     }
     $unpacked = "$destination\portable"
+    if (Test-Path -LiteralPath $unpacked) {
+        Remove-Item -LiteralPath $unpacked -Recurse -Force
+    }
     New-Item -Path $unpacked -ItemType Directory -Force | Out-Null
     Copy-Item -LiteralPath $files -Destination $unpacked -Force
 
@@ -65,6 +68,10 @@ try {
     $neutralLauncher = "$unpacked\HostLauncher.exe"
     if (-not (Test-Path -LiteralPath $prebuiltLauncher)) {
         throw 'HostLauncher.exe is missing from the release folder. Run npm run desktop:build first.'
+    }
+    $launcherInfo = (Get-Item -LiteralPath $prebuiltLauncher).VersionInfo
+    if ($launcherInfo.ProductVersion -ne $version -or $launcherInfo.ProductName -ne 'UtilityApp') {
+        throw "HostLauncher.exe metadata mismatch (ProductName=$($launcherInfo.ProductName), ProductVersion=$($launcherInfo.ProductVersion), expected UtilityApp/$version). Run npm run desktop:build first."
     }
     if ($signing.Requested -and -not (Test-WindowsAuthenticodeSignature -Path $prebuiltLauncher)) {
         throw 'HostLauncher.exe is not signed. Set the signing variables for npm run desktop:build so the installer embeds a signed launcher.'

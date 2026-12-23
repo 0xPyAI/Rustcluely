@@ -171,22 +171,30 @@ pub async fn run_with_failover<F>(
     request_id: &str,
     req: &InferenceRequest,
     job: &crate::work::Job,
+    local_only: bool,
     mut emit: F,
 ) -> Result<(), String>
 where
     F: FnMut(StreamDelta),
 {
-    let candidates = select_candidate_routes_with(routes, |p| has_api_key(provider_name(p)));
+    // Filter by enabled/model/endpoint validity without credential-store reads;
+    // each candidate's key is loaded at most once inside the loop below. When
+    // `local_only` is on, stored keys are never read for provider fallback.
+    let candidates = select_candidate_routes_with(routes, |_| true);
     if candidates.is_empty() {
         return Err("No AI providers configured".to_string());
     }
 
     let mut errors = Vec::new();
+    let mut emitted_start = false;
 
     for route in candidates {
         job.check()?;
+        if local_only && !local_endpoint(route.provider, route.base_url.as_deref()) {
+            continue;
+        }
         let p_name = provider_name(route.provider);
-        let mut key = if route.provider == LlmProviderId::Ollama {
+        let mut key = if route.provider == LlmProviderId::Ollama || local_only {
             None
         } else {
             load_api_key(p_name)
@@ -204,15 +212,18 @@ where
         let mut emitted_any = false;
         let mut first_token_ms: Option<u64> = None;
 
-        emit(StreamDelta {
-            request_id: request_id.to_string(),
-            kind: "start",
-            provider: Some(p_name.to_string()),
-            model: Some(route.model.clone()),
-            text: None,
-            error: None,
-            latency_ms: None,
-        });
+        if !emitted_start {
+            emitted_start = true;
+            emit(StreamDelta {
+                request_id: request_id.to_string(),
+                kind: "start",
+                provider: Some(p_name.to_string()),
+                model: Some(route.model.clone()),
+                text: None,
+                error: None,
+                latency_ms: None,
+            });
+        }
 
         if let Err(err) = job.check() {
             if let Some(value) = key.as_mut() {
@@ -390,7 +401,7 @@ mod tests {
             let routes = [primary, fallback];
             let job = crate::work::Work::default().background().unwrap();
             let (result, one, two) = tokio::join!(
-                run_with_failover(&client, &routes, "id", &payload, &job, |_| {}),
+                run_with_failover(&client, &routes, "id", &payload, &job, false, |_| {}),
                 reply(&first, "503 Service Unavailable", "{}"),
                 reply(
                     &second,
@@ -428,7 +439,7 @@ mod tests {
         let mut answer = String::new();
         let routes = [primary, blocked, fallback];
         let payload = sample_request();
-        let run = run_with_failover(&client, &routes, "id", &payload, &job, |delta| {
+        let run = run_with_failover(&client, &routes, "id", &payload, &job, false, |delta| {
             if let Some(text) = delta.text {
                 answer.push_str(&text);
             }
@@ -470,6 +481,7 @@ mod tests {
             "delayed",
             &payload,
             &job,
+            false,
             |_| {},
         ));
         let (result, ()) = tokio::join!(run, async {

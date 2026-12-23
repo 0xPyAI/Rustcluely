@@ -18,10 +18,43 @@ const permissions = (capability: Capability): string[] =>
   (capability.permissions as Permission[]).map((p) => (typeof p === 'string' ? p : p.identifier));
 
 describe('window capabilities', () => {
-  it('gives each window only its own capability with the event bridge', () => {
+  it('gives each window only its exact minimal event and feature permissions', () => {
+    const expected: Record<string, string[]> = {
+      pill: [
+        'core:event:allow-listen',
+        'core:event:allow-unlisten',
+        'core:window:allow-start-dragging',
+      ],
+      answer: [
+        'core:event:allow-listen',
+        'core:event:allow-unlisten',
+        'core:window:allow-start-dragging',
+        'clipboard-manager:allow-write-text',
+      ],
+      settings: [
+        'core:event:allow-listen',
+        'core:event:allow-unlisten',
+        'core:window:allow-start-dragging',
+        'clipboard-manager:allow-write-text',
+      ],
+      onboarding: [
+        'core:event:allow-listen',
+        'core:event:allow-unlisten',
+        'core:window:allow-start-dragging',
+      ],
+      snipper: ['core:event:allow-listen', 'core:event:allow-unlisten'],
+    };
     for (const [label, capability] of Object.entries(capabilities)) {
       expect(capability.windows).toEqual([label]);
-      expect(permissions(capability)).toContain('core:default');
+      expect(permissions(capability).slice().sort()).toEqual(expected[label].slice().sort());
+      for (const permission of permissions(capability)) {
+        expect(permission).not.toBe('core:default');
+        expect(permission).not.toContain('allow-emit');
+        expect(permission).not.toContain('allow-internal-toggle-devtools');
+        for (const prefix of ['core:image:', 'core:menu:', 'core:tray:', 'core:webview:', 'global-shortcut:']) {
+          expect(permission.startsWith(prefix)).toBe(false);
+        }
+      }
     }
   });
 

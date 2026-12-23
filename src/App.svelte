@@ -140,8 +140,19 @@
     setProductMask(evasion);
   }
 
+  let highestSettingsRevision = -1;
+
   function applyBoot(boot: Awaited<ReturnType<typeof hud.bootstrap>>) {
-    settings = boot.settings;
+    if (
+      boot.settings.settingsRevision === undefined ||
+      settings.settingsRevision === undefined ||
+      boot.settings.settingsRevision >= settings.settingsRevision
+    ) {
+      settings = boot.settings;
+    }
+    if (boot.settings.settingsRevision !== undefined) {
+      highestSettingsRevision = Math.max(highestSettingsRevision, boot.settings.settingsRevision);
+    }
     setBrand(boot.brandName, boot.brandHandle);
     syncProductIdentity(boot.settings.stealth.evasionMode);
     stealth = boot.stealth;
@@ -201,7 +212,7 @@
   });
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (!desktop || e.isComposing) return;
+    if (!desktop || e.isComposing || e.repeat) return;
     if (e.defaultPrevented) return;
     if (surface === 'settings' && e.key === 'Escape' && !(e.target instanceof HTMLSelectElement)) {
       e.preventDefault();
@@ -295,22 +306,32 @@
     }
   }
 
+  let micActionSeq = 0;
+  let micPending = false;
+
   async function toggleMicListening() {
-    if (paused) return;
-    listening = !listening;
+    if (paused || micPending) return;
+    const seq = ++micActionSeq;
+    const next = !listening;
+    micPending = true;
+    listening = next;
     try {
-      if (listening) {
+      if (next) {
         await hud.startListening();
-        voiceRuntimeError = null;
+        if (seq === micActionSeq) voiceRuntimeError = null;
       } else {
         await hud.stopListening();
       }
     } catch (err) {
-      listening = false;
-      const msg = err instanceof Error ? err.message : String(err);
-      voiceRuntimeError = msg;
-      showDropFeedback(msg);
-      void hud.logFrontendEvent('ERROR', surface, `Audio listen error: ${msg}`);
+      if (seq === micActionSeq) {
+        if (next) listening = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        voiceRuntimeError = msg;
+        showDropFeedback(msg);
+        void hud.logFrontendEvent('ERROR', surface, `Audio listen error: ${msg}`);
+      }
+    } finally {
+      if (seq === micActionSeq) micPending = false;
     }
   }
 
@@ -352,12 +373,12 @@
   async function handleRegionSnip(rect: CaptureRect) {
     const chat = activeChatId;
     const epoch = pauseEpoch;
-    await hud.closeSnipper();
-    await new Promise((resolve) => setTimeout(resolve, 90));
     try {
       if (!paused && epoch === pauseEpoch) await hud.captureAndSolve(rect, undefined, false, chat);
     } catch (err) {
-      void hud.logFrontendEvent('ERROR', 'snipper', `Snip capture error: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      showDropFeedback(msg);
+      void hud.logFrontendEvent('ERROR', 'snipper', `Snip capture error: ${msg}`).catch(() => {});
     }
   }
 
@@ -389,36 +410,72 @@
 
   async function readDesktopState() {
     const request = ++desktopRead;
+    const wasBootLoaded = bootLoaded;
+    const prevWhisperModel = settings.whisperModel;
     const boot = await hud.bootstrap();
     if (request !== desktopRead) return;
     applyBoot(boot);
-    if (surface !== 'snipper') {
+    if (
+      surface !== 'snipper' &&
+      (!wasBootLoaded || prevWhisperModel !== settings.whisperModel)
+    ) {
       const check = ++modelRead;
       const models = await hud.listWhisperModels();
       if (check === modelRead) whisperModels = models;
     }
   }
 
-  async function refreshLiveReadiness() {
-    try {
-      await readDesktopState();
-    } catch {
-      // Keep the last usable state during a transient IPC failure.
+  let readinessInFlight: Promise<void> | null = null;
+  let readinessQueued = false;
+
+  function refreshLiveReadiness(): Promise<void> {
+    if (readinessInFlight) {
+      readinessQueued = true;
+      return readinessInFlight;
     }
+    const run = (async () => {
+      do {
+        readinessQueued = false;
+        try {
+          await readDesktopState();
+        } catch {
+          // Keep the last usable state during a transient IPC failure.
+        }
+      } while (readinessQueued);
+    })();
+    readinessInFlight = run;
+    void run.then(() => {
+      if (readinessInFlight === run) readinessInFlight = null;
+    });
+    return run;
   }
 
   onMount(() => {
     // Browser previews use the URL hash and defaults. There is no native event bridge there.
     if (!desktop) return dismissFeedback;
+    let disposed = false;
+    let unlisteners: Array<() => void> = [];
+    let lastHudVisible = true;
     let profileLoading = false;
+
+    function runUnlisten(unlisten: () => void) {
+      try {
+        void Promise.resolve(unlisten()).catch(() => {});
+      } catch {
+        // Never let one unlisten failure block the others.
+      }
+    }
+
     async function loadProfile() {
-      if (surface !== 'settings' || profileReady || profileLoading) return;
+      if (surface !== 'settings' || profileReady || profileLoading || disposed) return;
       profileLoading = true;
       try {
-        profile = await hud.getCandidateProfile();
+        const nextProfile = await hud.getCandidateProfile();
+        if (disposed) return;
+        profile = nextProfile;
         profileReady = true;
       } catch {
-        showDropFeedback('Could not load your profile. Reopen Preferences to retry.');
+        if (!disposed) showDropFeedback('Could not load your profile. Reopen Preferences to retry.');
       } finally {
         profileLoading = false;
       }
@@ -445,7 +502,7 @@
     window.addEventListener('error', onWindowError);
     window.addEventListener('unhandledrejection', onUnhandledRejection);
 
-    const unlistenPromise = Promise.all([
+    const listenerSetups = [
       hud.onPrivacyPaused((next) => {
         invalidateSnapshot();
         applyPause(next);
@@ -463,18 +520,51 @@
         if (surface === 'pill') showDropFeedback('Auto-Watch skipped an image. Use Snap to review it.');
       }),
       hud.onProfileChanged(() => {
-        if (surface === 'answer') void hud.getCandidateProfile().then((next) => profile = next);
+        if (surface === 'answer') {
+          void hud
+            .getCandidateProfile()
+            .then((next) => {
+              if (!disposed) profile = next;
+            })
+            .catch((err) => {
+              console.error('Could not refresh candidate profile', err);
+            });
+        }
       }),
       hud.onImageReview((review) => {
         if (!paused && surface === 'answer') reviews = [...reviews, review];
       }),
       hud.onReviewClosed((requestId) => reviews = reviews.filter(item => item.requestId !== requestId)),
       hud.onSettingsUpdated((next) => {
-        if (settings.sttEngine !== next.sttEngine || settings.localOnly !== next.localOnly
-          || settings.whisperModel !== next.whisperModel) liveTranscript = null;
-        settings = next;
-        syncProductIdentity(next.stealth.evasionMode);
-        void refreshLiveReadiness();
+        if (
+          next.settingsRevision !== undefined &&
+          settings.settingsRevision !== undefined &&
+          next.settingsRevision < settings.settingsRevision
+        ) {
+          return;
+        }
+        if (next.settingsRevision !== undefined && next.settingsRevision < highestSettingsRevision) {
+          return;
+        }
+        if (next.settingsRevision !== undefined) {
+          highestSettingsRevision = Math.max(highestSettingsRevision, next.settingsRevision);
+        }
+        const prev = settings;
+        if (prev.sttEngine !== next.sttEngine || prev.localOnly !== next.localOnly
+          || prev.whisperModel !== next.whisperModel) liveTranscript = null;
+        if (outstandingSettingsWrites === 0) {
+          deferredSettingsEvent = null;
+          settings = next;
+        } else {
+          deferredSettingsEvent = next;
+        }
+        syncProductIdentity(settings.stealth.evasionMode);
+        const readinessChanged =
+          prev.localOnly !== next.localOnly ||
+          prev.sttEngine !== next.sttEngine ||
+          prev.whisperModel !== next.whisperModel ||
+          JSON.stringify(prev.routes) !== JSON.stringify(next.routes);
+        if (readinessChanged) void refreshLiveReadiness();
       }),
       hud.onStealthChanged((next) => {
         stealth = next;
@@ -505,7 +595,9 @@
       }),
       hud.onVisibilityChanged((snap) => {
         answerOpen = snap.answerOpen;
-        if (snap.hudVisible || snap.answerOpen || snap.settingsOpen) {
+        const becameVisible = snap.hudVisible && !lastHudVisible;
+        lastHudVisible = snap.hudVisible;
+        if (becameVisible && !bootLoaded) {
           void refreshLiveReadiness();
         }
       }),
@@ -600,45 +692,78 @@
           };
         }
       }),
-      hud
-        .onDragDrop((payload) => {
-          if (payload.type === 'enter' || payload.type === 'over') {
-            fileDragActive = true;
-          } else if (payload.type === 'leave') {
-            fileDragActive = false;
-          } else if (payload.type === 'drop') {
-            fileDragActive = false;
-            void handleDroppedFiles(payload.paths);
-          }
-        })
-        .catch(() => () => {}),
-    ]);
+      hud.onDragDrop((payload) => {
+        if (payload.type === 'enter' || payload.type === 'over') {
+          fileDragActive = true;
+        } else if (payload.type === 'leave') {
+          fileDragActive = false;
+        } else if (payload.type === 'drop') {
+          fileDragActive = false;
+          void handleDroppedFiles(payload.paths);
+        }
+      }),
+    ];
 
     void (async () => {
       // Subscribe to Tauri events before snapshotting state so early startup answers cannot slip past.
-      await unlistenPromise.catch(() => []);
+      const settled = await Promise.allSettled(listenerSetups);
+      const collected: Array<() => void> = [];
+      const failures: unknown[] = [];
+      for (const result of settled) {
+        if (result.status === 'fulfilled') collected.push(result.value);
+        else failures.push(result.reason);
+      }
+      if (failures.length > 0) {
+        console.error('Some app event listeners failed to subscribe', failures);
+        void hud.logFrontendEvent(
+          'ERROR',
+          surface,
+          `Failed to subscribe to ${failures.length} app event listener(s)`
+        );
+      }
+      if (disposed) {
+        for (const unlisten of collected) runUnlisten(unlisten);
+        return;
+      }
+      unlisteners = collected;
+
       try {
         await readDesktopState();
-        if (surface === 'answer') profile = await hud.getCandidateProfile();
-        if (surface === 'settings') {
-          appLogs = await hud.getAppLogs();
+        if (disposed) return;
+        if (surface === 'answer') {
+          try {
+            const nextProfile = await hud.getCandidateProfile();
+            if (disposed) return;
+            profile = nextProfile;
+          } catch (err) {
+            console.error('Could not load candidate profile', err);
+          }
         }
+        if (disposed) return;
+        if (surface === 'settings') {
+          const nextLogs = await hud.getAppLogs();
+          if (disposed) return;
+          appLogs = nextLogs;
+        }
+        if (disposed) return;
         if (surface === 'settings' || surface === 'onboarding') {
           void hud.getGitHubStats().then((stats) => {
-            githubStats = stats;
+            if (!disposed) githubStats = stats;
           }).catch(() => {});
         }
         if (surface === 'pill' || surface === 'settings') {
           void hud.getUpdateState().then((st) => {
-            updateState = st;
+            if (!disposed) updateState = st;
           }).catch(() => {});
         }
       } catch (err) {
+        if (disposed) return;
         void hud.logFrontendEvent('ERROR', surface, 'Could not load app state: ' + String(err));
       }
     })();
 
     return () => {
+      disposed = true;
       desktopRead++;
       modelRead++;
       dismissFeedback();
@@ -646,7 +771,9 @@
       document.removeEventListener('visibilitychange', onDocumentVisibility);
       window.removeEventListener('error', onWindowError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
-      void unlistenPromise.then((fns) => fns.forEach((u) => u()));
+      const fns = unlisteners;
+      unlisteners = [];
+      for (const unlisten of fns) runUnlisten(unlisten);
     };
   });
 
@@ -659,23 +786,54 @@
     void hud.logFrontendEvent('ERROR', source, msg);
   }
 
+  let settingsWriteChain: Promise<unknown> = Promise.resolve();
+  let settingsWriteSeq = 0;
+  let outstandingSettingsWrites = 0;
+  let deferredSettingsEvent: AppSettings | null = null;
+
   async function saveSettings(next: AppSettings) {
-    settings = next;
+    const knownRevision = settings.settingsRevision;
+    settings =
+      next.settingsRevision === undefined && knownRevision !== undefined
+        ? { ...next, settingsRevision: knownRevision }
+        : next;
     if (!desktop) return;
-    try {
-      // The backend restarts a running listener when a voice setting changes, for every window.
-      stealth = await hud.updateSettings(next);
-    } catch (err) {
-      await refreshLiveReadiness();
-      showDropFeedback(err instanceof Error ? err.message : String(err));
-    }
+    const snapshot = clonePlain(next);
+    const writeId = ++settingsWriteSeq;
+    outstandingSettingsWrites += 1;
+    settingsWriteChain = settingsWriteChain.catch(() => {}).then(async () => {
+      try {
+        // The backend restarts a running listener when a voice setting changes, for every window.
+        const result = await hud.updateSettings(snapshot);
+        if (writeId === settingsWriteSeq) stealth = result;
+      } catch (err) {
+        if (writeId === settingsWriteSeq) void refreshLiveReadiness();
+        showDropFeedback(err instanceof Error ? err.message : String(err));
+      } finally {
+        outstandingSettingsWrites = Math.max(0, outstandingSettingsWrites - 1);
+        if (outstandingSettingsWrites === 0 && deferredSettingsEvent) {
+          const saved = deferredSettingsEvent;
+          deferredSettingsEvent = null;
+          settings = saved;
+          syncProductIdentity(saved.stealth.evasionMode);
+        }
+      }
+    });
+    await settingsWriteChain;
   }
 
-  async function handleCopy(text: string) {
+  async function handleCopy(text: string): Promise<boolean> {
     try {
       await writeText(text);
+      return true;
     } catch {
-      await navigator.clipboard?.writeText(text);
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        showDropFeedback('Could not copy to clipboard.');
+        return false;
+      }
     }
   }
 
@@ -760,7 +918,10 @@
       {finalTranscript}
       review={reviews.find(r => r.sessionId === activeChatId)}
       onStopAnswer={(id) => runDesktopAction(() => hud.stopAnswer(id))}
-      onDecideImage={(id, allow) => runDesktopAction(() => hud.reviewImage(id, allow))}
+      onDecideImage={(idOrToken, allow) => {
+        const token = reviews.find((r) => r.requestId === idOrToken)?.reviewToken ?? idOrToken;
+        runDesktopAction(() => hud.reviewImage(token, allow));
+      }}
       onPreviewChat={desktop ? hud.previewChat : undefined}
       onShareProfile={(id, fields) => runDesktopAction(() => hud.setChatProfile(id, fields))}
       {settings}
@@ -841,9 +1002,35 @@
     logs={appLogs}
     {profileReady}
     {dropFeedback}
-    onCheckForUpdate={() => void hud.checkForUpdate().then((st) => (updateState = st)).catch(() => {})}
-    onInstallUpdate={() => void hud.installAppUpdate().then((st) => (updateState = st)).catch(() => {})}
-    onCancelUpdate={() => void hud.cancelAppUpdate().then((st) => (updateState = st)).catch(() => {})}
+    onCheckForUpdate={() => {
+      if (!desktop) {
+        showDropFeedback(previewNotice);
+        return;
+      }
+      if (settings.localOnly) return;
+      void hud.checkForUpdate()
+        .then((st) => (updateState = st))
+        .catch((err) => showDropFeedback(err instanceof Error ? err.message : String(err)));
+    }}
+    onInstallUpdate={() => {
+      if (!desktop) {
+        showDropFeedback(previewNotice);
+        return;
+      }
+      if (settings.localOnly) return;
+      void hud.installAppUpdate()
+        .then((st) => (updateState = st))
+        .catch((err) => showDropFeedback(err instanceof Error ? err.message : String(err)));
+    }}
+    onCancelUpdate={() => {
+      if (!desktop) {
+        showDropFeedback(previewNotice);
+        return;
+      }
+      void hud.cancelAppUpdate()
+        .then((st) => (updateState = st))
+        .catch((err) => showDropFeedback(err instanceof Error ? err.message : String(err)));
+    }}
     onListModels={desktop ? hud.listProviderModels : undefined}
     onSave={saveSettings}
     onSaveKey={saveProviderKey}
@@ -852,7 +1039,12 @@
     onRefreshLogs={() => void refreshLogs()}
     onClearLogs={() => {
       appLogs = [];
-      void hud.clearAppLogs();
+      if (desktop) {
+        void hud.clearAppLogs().catch((err) => {
+          showDropFeedback(err instanceof Error ? err.message : String(err));
+          void refreshLogs();
+        });
+      }
     }}
     onCopyText={handleCopy}
     onOpenUrl={(url) => runDesktopAction(() => hud.openExternalUrl(url))}

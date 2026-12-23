@@ -50,6 +50,8 @@ pub fn init_log_file(path: PathBuf) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let existing_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    LOG_BYTES_WRITTEN.store(existing_len, Ordering::Relaxed);
     if let Ok(mut guard) = log_file_slot().lock() {
         *guard = Some(path);
     }
@@ -75,6 +77,33 @@ fn rotate_log_if_needed(path: &Path) {
     let _ = fs::rename(path, &rotated);
 }
 
+/// Single-pass ASCII case-insensitive replacement (linear time, no repeated full-string copies).
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || bytes.len() < needle_bytes.len() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + needle_bytes.len() <= bytes.len()
+            && bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            out.push_str(replacement);
+            i += needle_bytes.len();
+        } else {
+            let ch = haystack[i..]
+                .chars()
+                .next()
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Replaces product names with a neutral word for log output, ignoring ASCII case.
 fn neutralize_brand(text: &str) -> String {
     let mut out = text.to_string();
@@ -83,25 +112,29 @@ fn neutralize_brand(text: &str) -> String {
         ("0xpyai", "Vendor"),
         ("utilityapp", "HostApp"),
     ] {
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(position) = lower.find(needle) else {
-                break;
-            };
-            out.replace_range(position..position + needle.len(), replacement);
-        }
+        out = replace_ascii_case_insensitive(&out, needle, replacement);
     }
     out
 }
 
+fn cap_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+static LOG_BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
 /// Appends a sanitized log entry to the in-memory ring buffer and optional log file.
 pub fn record(level: &str, source: &str, message: &str) {
+    const MAX_SOURCE_CHARS: usize = 64;
+    const MAX_MESSAGE_CHARS: usize = 8_192;
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return;
     }
-    let safe_msg = neutralize_brand(&redact_sensitive_tokens(trimmed));
-    let source = neutralize_brand(source);
+    let source_capped = cap_chars(source.trim(), MAX_SOURCE_CHARS);
+    let msg_capped = cap_chars(trimmed, MAX_MESSAGE_CHARS);
+    let safe_msg = neutralize_brand(&redact_sensitive_tokens(&msg_capped));
+    let safe_source = neutralize_brand(&redact_sensitive_tokens(&source_capped));
     let normalized_level = match level.to_ascii_uppercase().as_str() {
         "ERROR" => "ERROR",
         "WARN" | "WARNING" => "WARN",
@@ -113,7 +146,7 @@ pub fn record(level: &str, source: &str, message: &str) {
         id: LOG_ID_SEQ.fetch_add(1, Ordering::Relaxed),
         timestamp_ms: now_ms(),
         level: normalized_level.to_string(),
-        source: source.to_string(),
+        source: safe_source,
         message: safe_msg.clone(),
     };
 
@@ -127,13 +160,21 @@ pub fn record(level: &str, source: &str, message: &str) {
     if let Ok(file_guard) = log_file_slot().lock()
         && let Some(path) = file_guard.as_ref()
     {
-        rotate_log_if_needed(path);
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(
-                f,
-                "[{}] [{}] [{}] {}",
-                entry.timestamp_ms, entry.level, entry.source, safe_msg
-            );
+        // Avoid an `fs::metadata` stat syscall on every log line; rotate from tracked byte count.
+        let projected = LOG_BYTES_WRITTEN.load(Ordering::Relaxed);
+        if projected > MAX_LOG_FILE_BYTES {
+            rotate_log_if_needed(path);
+            let after = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            LOG_BYTES_WRITTEN.store(after, Ordering::Relaxed);
+        }
+        let line = format!(
+            "[{}] [{}] [{}] {}\n",
+            entry.timestamp_ms, entry.level, entry.source, safe_msg
+        );
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+            && f.write_all(line.as_bytes()).is_ok()
+        {
+            LOG_BYTES_WRITTEN.fetch_add(line.len() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -153,6 +194,9 @@ pub fn clear_entries() {
         && let Some(path) = file_guard.as_ref()
     {
         let _ = fs::write(path, b"");
+        // Clear also removes the rotated log backup so old text is not left behind.
+        let _ = fs::remove_file(rotated_log_path(path));
+        LOG_BYTES_WRITTEN.store(0, Ordering::Relaxed);
     }
 }
 
@@ -249,6 +293,19 @@ mod tests {
             neutralize_brand("Rustcluely rustcluely_lib 0xPyAI"),
             "HostApp HostApp_lib Vendor"
         );
+    }
+
+    #[test]
+    fn brand_neutralizer_is_single_pass_and_case_insensitive() {
+        assert_eq!(
+            neutralize_brand("RUSTCLUELY RustCluely utilityapp 0XPYAI"),
+            "HostApp HostApp HostApp Vendor"
+        );
+        let repeated = "rustcluely ".repeat(20_000);
+        let cleaned = neutralize_brand(&repeated);
+        assert!(!cleaned.to_ascii_lowercase().contains("rustcluely"));
+        assert!(cleaned.starts_with("HostApp HostApp "));
+        assert_eq!(cap_chars("abcdef", 3), "abc");
     }
 
     #[test]

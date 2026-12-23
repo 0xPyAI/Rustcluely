@@ -8,6 +8,7 @@
   interface Props {
     updateState?: AppUpdateState | null;
     githubStats?: GitHubRepoStats | null;
+    localOnly?: boolean;
     onCheckForUpdate?: () => void;
     onInstallUpdate?: () => void;
     onCancelUpdate?: () => void;
@@ -17,11 +18,19 @@
   let {
     updateState = null,
     githubStats = null,
+    localOnly = false,
     onCheckForUpdate,
     onInstallUpdate,
     onCancelUpdate,
     onOpenUrl,
   }: Props = $props();
+
+  const localOnlyTooltip = 'Turn off Local only in AI Models to check for updates';
+  const updateBusy = $derived(
+    updateState?.status === 'checking' ||
+      updateState?.status === 'downloading' ||
+      updateState?.status === 'installing'
+  );
 </script>
 
         <div class="space-y-3.5">
@@ -105,8 +114,10 @@
                 {#if updateState?.status === 'available' && onInstallUpdate}
                   <button
                     type="button"
+                    disabled={localOnly || updateBusy}
                     onclick={() => onInstallUpdate?.()}
-                    class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-3 py-1.5 text-[11px] font-medium text-emerald-100 cursor-pointer"
+                    title={localOnly ? localOnlyTooltip : undefined}
+                    class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-3 py-1.5 text-[11px] font-medium text-emerald-100 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <Download class="w-3.5 h-3.5 text-emerald-300" />
                     Install v{updateState.availableVersion} & Restart
@@ -124,7 +135,8 @@
                 {#if onCheckForUpdate && updateState && updateState.status !== 'disabled'}
                   <button
                     type="button"
-                    disabled={updateState?.status === 'checking' || updateState?.status === 'downloading' || updateState?.status === 'installing'}
+                    disabled={localOnly || updateBusy}
+                    title={localOnly ? localOnlyTooltip : undefined}
                     onclick={() => onCheckForUpdate?.()}
                     class="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-50 px-3 py-1.5 text-[11px] font-medium text-slate-100 cursor-pointer disabled:cursor-not-allowed"
                   >

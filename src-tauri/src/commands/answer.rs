@@ -12,10 +12,12 @@ struct StreamDispatchRequest {
 
 #[tauri::command]
 pub fn preview_chat_context(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     session_id: String,
 ) -> Result<serde_json::Value, String> {
+    require_window(&window, &["answer", "pill"])?;
     let settings = state.effective()?;
     let (fields, history) = {
         let chats = state.chats.lock().map_err(|_| "Chat unavailable.")?;
@@ -62,9 +64,9 @@ async fn approve_image(
         ImagePolicy::Allow => return job.check(),
         ImagePolicy::Ask => {}
     }
-    let response = job.review()?;
+    let (response, review_token) = job.review()?;
     let payload = serde_json::json!({
-        "sessionId":req.session_id,"requestId":req.request_id,"profile":profile,"prompt":req.prompt,
+        "sessionId":req.session_id,"requestId":req.request_id,"reviewToken":review_token,"profile":profile,"prompt":req.prompt,
         "image":format!("data:image/jpeg;base64,{}",base64::engine::general_purpose::STANDARD.encode(jpeg)),
         "destinations":ai::router::destinations(&settings.routes),
     });
@@ -89,10 +91,9 @@ async fn dispatch_answer_prompt(
     job: &Job,
     req: StreamDispatchRequest,
 ) -> Result<(), String> {
-    let mut settings = state.effective()?;
-    settings.routes = ai::router::select_candidate_routes_with(&settings.routes, |p| {
-        secrets::has_api_key(ai::router::provider_name(p))
-    });
+    // Routes are already normalized and `local_only`-filtered by `effective()`; let the
+    // router filter enabled/usable routes and load each key once per attempt.
+    let settings = state.effective()?;
     let (history_for_session, fields) = {
         let mut chats = state.chats.lock().map_err(|_| "Chat unavailable.")?;
         let fields = chats
@@ -202,7 +203,7 @@ async fn dispatch_answer_prompt(
                                 &partial_answer,
                             )
                         {
-                            persist_chats(app, state, &chats, false);
+                            let _ = persist_chats(app, state, &chats, false);
                         }
                         last_checkpoint = std::time::Instant::now();
                         checkpointed_len = partial_answer.len();
@@ -244,7 +245,7 @@ async fn dispatch_answer_prompt(
             final_content,
             final_error,
         );
-        persist_chats(app, state, &chats, false);
+        let _ = persist_chats(app, state, &chats, false);
         sync_active_chat_history(state, &chats);
         let _ = app.emit("hud:chats-updated", &*chats);
     }
@@ -253,7 +254,9 @@ async fn dispatch_answer_prompt(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn capture_and_solve(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
@@ -262,30 +265,48 @@ pub async fn capture_and_solve(
     custom_prompt: Option<String>,
     skip_if_unchanged: bool,
 ) -> Result<CaptureSummary, String> {
-    let (job, target_session_id, settings) = state.begin_answer(&request_id, session_id)?;
-    if skip_if_unchanged && !settings.live_watch_enabled {
-        return Err("Auto-Watch is off.".into());
+    require_window(&window, &["pill", "answer", "snipper"])?;
+    if let Some(custom) = custom_prompt.as_deref()
+        && custom.chars().count() > 8_000
+    {
+        return Err("Custom instruction is too long (maximum 8,000 characters).".into());
     }
-    let (scale, origin_override) = if rect.is_some() {
-        app.get_webview_window("snipper")
-            .map(|w| {
+    // Serialize begin + snip geometry snapshot + hide with Panic Wipe. No `.await` while
+    // holding `lifecycle`; inner continuation runs after the guard is dropped.
+    let (job, target_session_id, settings, scale, origin_override) = {
+        let lifecycle = state
+            .lifecycle
+            .lock()
+            .map_err(|_| "Controls unavailable.")?;
+        let (job, target_session_id, settings) = state.begin_answer(&request_id, session_id)?;
+        if skip_if_unchanged && !settings.live_watch_enabled {
+            return Err("Auto-Watch is off.".into());
+        }
+        let (scale, origin_override) = if rect.is_some() {
+            let measured = app.get_webview_window("snipper").map(|w| {
                 let s = w.scale_factor().unwrap_or(1.0);
-                let pos = w.outer_position().ok().map(|p| (p.x, p.y));
+                let pos = w.inner_position().ok().map(|p| (p.x, p.y));
                 (s, pos)
-            })
-            .unwrap_or_else(|| {
+            });
+            // Hide synchronously on owning thread AFTER position snapshot, before BitBlt.
+            // No fixed 90 ms sleep and no post-hide stale position read.
+            let _ = state.coordinator.close_snipper(&app, &settings.stealth);
+            measured.unwrap_or_else(|| {
                 let s = app
                     .get_webview_window("pill")
                     .and_then(|w| w.scale_factor().ok())
                     .unwrap_or(1.0);
                 (s, None)
             })
-    } else {
-        let s = app
-            .get_webview_window("pill")
-            .and_then(|w| w.scale_factor().ok())
-            .unwrap_or(1.0);
-        (s, None)
+        } else {
+            let s = app
+                .get_webview_window("pill")
+                .and_then(|w| w.scale_factor().ok())
+                .unwrap_or(1.0);
+            (s, None)
+        };
+        drop(lifecycle);
+        (job, target_session_id, settings, scale, origin_override)
     };
 
     let source_kind = if rect.is_some() { "snip" } else { "screen" };
@@ -381,6 +402,7 @@ pub async fn capture_and_solve(
 
 #[tauri::command]
 pub async fn ask_ai_prompt(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
@@ -388,7 +410,16 @@ pub async fn ask_ai_prompt(
     prompt: String,
     source: Option<String>,
 ) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
+    if prompt.chars().count() > 32_000 {
+        return Err("Prompt is too long (maximum 32,000 characters).".into());
+    }
     let (job, target_session_id, _) = state.begin_answer(&request_id, session_id)?;
+    let source_label: String = source
+        .unwrap_or_else(|| "chat".to_string())
+        .chars()
+        .take(32)
+        .collect();
     dispatch_answer_prompt(
         &app,
         &state,
@@ -398,7 +429,7 @@ pub async fn ask_ai_prompt(
             request_id,
             preview_prompt: prompt.clone(),
             prompt,
-            source: source.unwrap_or_else(|| "chat".to_string()),
+            source: source_label,
             ocr_elapsed_ms: None,
             image_jpeg: None,
         },
@@ -408,12 +439,14 @@ pub async fn ask_ai_prompt(
 
 #[tauri::command]
 pub async fn solve_dropped_file(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
     session_id: Option<String>,
     path: String,
 ) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
     let (job, target_session_id, settings) = state.begin_answer(&request_id, session_id)?;
     emit_loading_answer_card(
         &app,

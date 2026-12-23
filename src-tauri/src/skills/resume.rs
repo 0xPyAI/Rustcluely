@@ -65,6 +65,82 @@ pub fn extract_base64(format: &str, content: &str) -> Result<String, &'static st
     extract(format, data)
 }
 
+const MAX_DOCX_XML_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DOCX_TOTAL_UNPACKED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DOCX_ENTRIES: usize = 512;
+
+fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Inspects the ZIP central directory before `undoc` unpacks XML so a compressed
+/// DOCX bomb cannot materialize hundreds of megabytes before `MAX_CHARS` is checked.
+fn check_docx_expansion(data: &[u8]) -> Result<(), &'static str> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const CDFH_SIG: u32 = 0x0201_4b50;
+    if data.len() < 22 {
+        return Err(BAD_WORD);
+    }
+    // EOCD is at least 22 bytes from the end, plus optional 64 KB comment.
+    let scan_start = data.len().saturating_sub(65_557);
+    let eocd = (scan_start..=data.len() - 22)
+        .rev()
+        .find(|&i| le_u32(data, i) == Some(EOCD_SIG))
+        .ok_or(BAD_WORD)?;
+    let entry_count = le_u16(data, eocd + 10).ok_or(BAD_WORD)? as usize;
+    if entry_count == 0xFFFF || entry_count > MAX_DOCX_ENTRIES {
+        return Err("Word document has too many parts or uses unsupported ZIP64.");
+    }
+    let cd_offset = le_u32(data, eocd + 16).ok_or(BAD_WORD)? as usize;
+    let cd_size = le_u32(data, eocd + 12).ok_or(BAD_WORD)? as usize;
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end > eocd || cd_offset > data.len())
+    {
+        return Err(BAD_WORD);
+    }
+
+    let mut pos = cd_offset;
+    let mut total_unpacked = 0u64;
+    for _ in 0..entry_count {
+        if le_u32(data, pos) != Some(CDFH_SIG) {
+            return Err(BAD_WORD);
+        }
+        let unpacked_size = le_u32(data, pos + 24).ok_or(BAD_WORD)?;
+        if unpacked_size == u32::MAX {
+            return Err(BAD_WORD);
+        }
+        let name_len = le_u16(data, pos + 28).ok_or(BAD_WORD)? as usize;
+        let extra_len = le_u16(data, pos + 30).ok_or(BAD_WORD)? as usize;
+        let comment_len = le_u16(data, pos + 32).ok_or(BAD_WORD)? as usize;
+        let next = pos
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .ok_or(BAD_WORD)?;
+        if next > data.len() {
+            return Err(BAD_WORD);
+        }
+        let name = data
+            .get(pos + 46..pos + 46 + name_len)
+            .map(|n| std::str::from_utf8(n).unwrap_or(""))
+            .unwrap_or("");
+        let unpacked = unpacked_size as u64;
+        total_unpacked = total_unpacked.saturating_add(unpacked);
+        if total_unpacked > MAX_DOCX_TOTAL_UNPACKED_BYTES
+            || (name == "word/document.xml" && unpacked > MAX_DOCX_XML_ENTRY_BYTES)
+        {
+            return Err("Word file is too large when unpacked. Save a shorter document as DOCX.");
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
 fn extract(format: &str, data: Vec<u8>) -> Result<String, &'static str> {
     if data.len() > MAX_BYTES {
         return Err(TOO_LARGE);
@@ -79,10 +155,13 @@ fn extract(format: &str, data: Vec<u8>) -> Result<String, &'static str> {
             .and_then(|mut parser| parser.parse())
             .map_err(|_| BAD_WORD)?
             .plain_text(),
-        "docx" => DocxParser::from_bytes(data)
-            .and_then(|mut parser| parser.parse())
-            .map_err(|_| BAD_WORD)?
-            .plain_text(),
+        "docx" => {
+            check_docx_expansion(&data)?;
+            DocxParser::from_bytes(data)
+                .and_then(|mut parser| parser.parse())
+                .map_err(|_| BAD_WORD)?
+                .plain_text()
+        }
         "txt" | "md" | "markdown" if !data.contains(&0) => {
             String::from_utf8(data).map_err(|_| "Save the text file in UTF-8 or paste the text.")?
         }

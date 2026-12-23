@@ -144,7 +144,92 @@ impl UpdaterRuntime {
             }
         };
 
-        self.apply_check_result(app, updater.check().await, silent)
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        if let Ok(mut slot) = self.cancel_tx.lock() {
+            *slot = Some(cancel_tx);
+        }
+        let checked = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => None,
+            res = updater.check() => Some(res),
+        };
+        if let Ok(mut slot) = self.cancel_tx.lock() {
+            *slot = None;
+        }
+        let Some(result) = checked else {
+            info!("update check cancelled");
+            return self.emit_cancelled_check(app);
+        };
+        self.apply_check_result(app, result, silent)
+    }
+
+    fn emit_cancelled_check(&self, app: &AppHandle) -> AppUpdateState {
+        let has_pending = self
+            .pending_update
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        self.update_and_emit(app, |s| apply_cancelled_check_state(s, has_pending))
+    }
+
+    /// Tauri's NSIS updater relaunches `$INSTDIR\rustcluely.exe` on `/R`, which a
+    /// Neutral install deliberately deletes. When a Neutral install marker file
+    /// exists, start a hidden helper that waits for NSIS POSTINSTALL's final
+    /// completion flag and launches `HostLauncher.exe` instead. Normal installs
+    /// have no marker file and keep Tauri's native relaunch.
+    fn schedule_neutral_relaunch_if_needed(&self) {
+        use std::os::windows::process::CommandExt;
+        let local_root = crate::config::paths::local_dir();
+        let marker = local_root.join("install-dir.txt");
+        let Ok(bytes) = std::fs::read(&marker) else {
+            return;
+        };
+        if bytes.len() > 4096 {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let install_dir = std::path::PathBuf::from(text.trim());
+        let Some(launcher) = neutral_relaunch_target(&local_root, &install_dir) else {
+            return;
+        };
+        let flag = local_root.join("update-ready.flag");
+        let _ = std::fs::remove_file(&flag);
+        let quote = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+        let pid = std::process::id();
+        let script = format!(
+            "$ErrorActionPreference='SilentlyContinue'; $flag='{}'; $launcher='{}'; Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue; Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; for ($i=0; $i -lt 900; $i++) {{ if (Test-Path -LiteralPath $flag) {{ break }}; Start-Sleep -Milliseconds 200 }}; if (Test-Path -LiteralPath $flag) {{ Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Start-Process -FilePath $launcher }}",
+            quote(&flag),
+            quote(&launcher),
+        );
+        let wide: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(wide);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => info!("scheduled neutral HostLauncher relaunch after update"),
+            Err(err) => warn!(error = %err, "could not schedule neutral launcher relaunch"),
+        }
     }
 
     fn apply_check_result(
@@ -236,6 +321,9 @@ impl UpdaterRuntime {
             if guard.status == "downloading" {
                 apply_cancelled_state(&mut guard, has_pending);
                 changed = true;
+            } else if guard.status == "checking" {
+                apply_cancelled_check_state(&mut guard, has_pending);
+                changed = true;
             }
             guard.clone()
         } else {
@@ -278,7 +366,22 @@ impl UpdaterRuntime {
             }
         };
 
-        let checked = self.apply_check_result(app, updater.check().await, false);
+        let (check_cancel_tx, mut check_cancel_rx) = oneshot::channel::<()>();
+        if let Ok(mut slot) = self.cancel_tx.lock() {
+            *slot = Some(check_cancel_tx);
+        }
+        let check_result = tokio::select! {
+            biased;
+            _ = &mut check_cancel_rx => None,
+            res = updater.check() => Some(res),
+        };
+        if let Ok(mut slot) = self.cancel_tx.lock() {
+            *slot = None;
+        }
+        let Some(raw_checked) = check_result else {
+            return Ok(self.emit_cancelled_check(app));
+        };
+        let checked = self.apply_check_result(app, raw_checked, false);
         if checked.status != "available" {
             return Ok(checked);
         }
@@ -396,6 +499,7 @@ impl UpdaterRuntime {
             return Ok(after);
         }
 
+        self.schedule_neutral_relaunch_if_needed();
         before_install();
 
         if let Err(err) = update.install(&bytes) {
@@ -410,6 +514,31 @@ impl UpdaterRuntime {
 
         Ok(self.snapshot())
     }
+}
+
+fn neutral_relaunch_target(
+    local_root: &std::path::Path,
+    install_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if install_dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(local_root).unwrap_or_else(|_| local_root.to_path_buf());
+    let canon_install =
+        std::fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+    let root_text = canon_root.to_string_lossy();
+    let parent_text = canon_install.parent()?.to_string_lossy();
+    if !parent_text.eq_ignore_ascii_case(&root_text) {
+        return None;
+    }
+    let leaf = install_dir.file_name()?.to_str()?;
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return None;
+    }
+    Some(install_dir.join("HostLauncher.exe"))
 }
 
 pub fn compute_download_percent(downloaded: u64, total: Option<u64>) -> u8 {
@@ -437,6 +566,22 @@ pub fn begin_install(state: &mut AppUpdateState, stopped: bool) -> bool {
 
 pub fn apply_cancelled_state(state: &mut AppUpdateState, has_pending_update: bool) {
     if state.status != "downloading" {
+        return;
+    }
+    state.status = if has_pending_update && state.available_version.is_some() {
+        "available"
+    } else {
+        "idle"
+    };
+    state.downloaded_bytes = 0;
+    state.total_bytes = None;
+    state.percent = 0;
+    state.error = None;
+    state.can_cancel = false;
+}
+
+pub fn apply_cancelled_check_state(state: &mut AppUpdateState, has_pending_update: bool) {
+    if state.status != "checking" {
         return;
     }
     state.status = if has_pending_update && state.available_version.is_some() {
@@ -550,6 +695,51 @@ mod tests {
         assert_eq!(s.status, "available");
         assert_eq!(s.available_version.as_deref(), Some("2.0.4"));
         assert!(!s.can_cancel);
+    }
+
+    #[test]
+    fn neutral_relaunch_target_validates_containment() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-neutral-relaunch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = dir.join("RuntimeHost");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("HostLauncher.exe"), b"exe").unwrap();
+        assert_eq!(
+            neutral_relaunch_target(&root, &app),
+            Some(app.join("HostLauncher.exe"))
+        );
+        // Root itself, outside paths, and traversal are rejected.
+        assert!(neutral_relaunch_target(&root, &root).is_none());
+        assert!(neutral_relaunch_target(&root, &dir).is_none());
+        assert!(neutral_relaunch_target(&root, &root.join("../escape")).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_during_check_restores_available_or_idle() {
+        let mut s = AppUpdateState::initial("2.0.3");
+        s.status = "checking";
+        s.available_version = Some("2.0.4".into());
+        apply_cancelled_check_state(&mut s, true);
+        assert_eq!(s.status, "available");
+        assert!(!s.can_cancel);
+
+        s.status = "checking";
+        apply_cancelled_check_state(&mut s, false);
+        assert_eq!(s.status, "idle");
+        assert_eq!(s.error, None);
+
+        // Installing state is never clobbered by a cancel or check cancel.
+        s.status = "installing";
+        apply_cancelled_check_state(&mut s, false);
+        assert_eq!(s.status, "installing");
     }
 
     #[test]

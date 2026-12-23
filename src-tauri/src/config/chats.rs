@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::AppHandle;
 
 pub const MAX_HISTORY_MESSAGES: usize = 30;
+/// Bounds on stored session and per-session entry counts keep disk and IPC payloads finite.
+pub const MAX_SESSIONS: usize = 100;
+pub const MAX_ENTRIES_PER_SESSION: usize = 1_000;
 /// Replay history stays inside this character budget, so small local models do not
 /// reject requests that carry fifteen long turns.
 pub const MAX_HISTORY_CHARS: usize = 24_000;
@@ -101,6 +104,9 @@ impl ChatStore {
         let session = new_blank_session(next_num, ts);
         self.active_session_id = session.id.clone();
         self.sessions.push(session);
+        if self.sessions.len() > MAX_SESSIONS {
+            self.sessions.remove(0);
+        }
         self.sessions.last().expect("just pushed session")
     }
 
@@ -158,6 +164,9 @@ impl ChatStore {
                 existing.error = None;
             } else {
                 session.entries.push(entry);
+                if session.entries.len() > MAX_ENTRIES_PER_SESSION {
+                    session.entries.remove(0);
+                }
             }
             true
         } else {
@@ -222,28 +231,37 @@ impl ChatStore {
         let Some(session) = self.sessions.iter().find(|s| s.id == session_id) else {
             return Vec::new();
         };
-        let mut msgs = Vec::new();
-        for entry in &session.entries {
-            // Old entries have no model_prompt; their preview is the best text left.
+        // `trim_history` only removes from the front and keeps at most
+        // `MAX_HISTORY_MESSAGES` messages, so only the newest `MAX_HISTORY_MESSAGES`
+        // valid messages can survive. Collect those zero-copy first, then clone at
+        // most 30 strings instead of cloning and shifting an unbounded history.
+        let mut refs: Vec<(&'static str, &str)> = Vec::with_capacity(MAX_HISTORY_MESSAGES);
+        for entry in session.entries.iter().rev() {
             let user_text = if entry.model_prompt.trim().is_empty() {
                 entry.prompt.trim()
             } else {
                 entry.model_prompt.trim()
             };
-            // Providers reject empty messages (Anthropic answers HTTP 400), so a turn without
-            // user text is skipped whole, which keeps the user/assistant order.
             if entry.error.is_some() || entry.content.trim().is_empty() || user_text.is_empty() {
                 continue;
             }
-            msgs.push(ChatMessage {
-                role: "user".to_string(),
-                text: user_text.to_string(),
-            });
-            msgs.push(ChatMessage {
-                role: "assistant".to_string(),
-                text: entry.content.clone(),
-            });
+            refs.push(("assistant", entry.content.as_str()));
+            refs.push(("user", user_text));
+            if refs.len() >= MAX_HISTORY_MESSAGES {
+                break;
+            }
         }
+        if refs.len() > MAX_HISTORY_MESSAGES {
+            refs.truncate(MAX_HISTORY_MESSAGES);
+        }
+        refs.reverse();
+        let mut msgs: Vec<ChatMessage> = refs
+            .into_iter()
+            .map(|(role, text)| ChatMessage {
+                role: role.to_string(),
+                text: text.to_string(),
+            })
+            .collect();
         trim_history(&mut msgs);
         msgs
     }
@@ -371,6 +389,23 @@ pub fn load_chats(app: &AppHandle) -> (ChatStore, Option<String>) {
     }
 }
 
+const MAX_CHATS_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn read_capped_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stored file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn decode(raw: &[u8]) -> Result<ChatStore, serde_json::Error> {
     let plain = crate::config::at_rest::decode_record(raw);
     let mut store: ChatStore = serde_json::from_slice(&plain)?;
@@ -389,13 +424,17 @@ fn decode(raw: &[u8]) -> Result<ChatStore, serde_json::Error> {
 
 fn load_from(path: &Path) -> (ChatStore, Option<String>) {
     let backup = path.with_added_extension("bak");
-    let primary = fs::read(path);
+    let primary = read_capped_bytes(path, MAX_CHATS_FILE_BYTES);
     if let Ok(bytes) = &primary
         && let Ok(store) = decode(bytes)
     {
+        if !crate::config::at_rest::is_sealed(bytes) {
+            // Legacy plain file: seal it on disk right away (and seal any rotated backup).
+            let _ = save_to(path, &store, false);
+        }
         return (store, None);
     }
-    let previous = fs::read(backup);
+    let previous = read_capped_bytes(&backup, MAX_CHATS_FILE_BYTES);
     if let Ok(bytes) = &previous
         && let Ok(store) = decode(bytes)
     {
@@ -422,8 +461,9 @@ fn discard(path: &Path) -> std::io::Result<()> {
     }
 }
 
-// Serialized by AppState.chats. Same-directory replacement keeps a complete version
-// visible if writing, flushing or renaming the new version fails.
+// Serialized by AppState.chats (or the settings writer lock for settings.json).
+// Same-directory replacement keeps a complete version visible if writing,
+// flushing or renaming the new version fails.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     replace_with(path, |file| file.write_all(bytes))
@@ -449,16 +489,15 @@ fn replace_with(
     result
 }
 
-fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
+fn seal_store(store: &ChatStore) -> std::io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(store)?;
-    let sealed = match crate::config::at_rest::seal(&bytes) {
-        Ok(sealed) => sealed,
-        Err(error) => {
-            crate::config::secrets::zeroize_bytes(&mut bytes);
-            return Err(std::io::Error::other(error));
-        }
-    };
+    let sealed = crate::config::at_rest::seal(&bytes);
     crate::config::secrets::zeroize_bytes(&mut bytes);
+    sealed.map_err(std::io::Error::other)
+}
+
+fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
+    let sealed = seal_store(store)?;
     let backup = path.with_added_extension("bak");
     let damaged = path.with_added_extension("damaged");
     if purge {
@@ -468,9 +507,19 @@ fn save_to(path: &Path, store: &ChatStore, purge: bool) -> std::io::Result<()> {
             discard(copy)?;
         }
     } else {
-        match fs::read(path) {
-            Ok(raw) if decode(&raw).is_ok() => replace_file(&backup, &raw)?,
-            Ok(raw) => replace_file(&damaged, &raw)?,
+        match read_capped_bytes(path, MAX_CHATS_FILE_BYTES) {
+            Ok(raw) => {
+                if let Ok(previous) = decode(&raw) {
+                    // Always seal rotated backups so plaintext never lands in `.bak`.
+                    let sealed_prev = seal_store(&previous)?;
+                    replace_file(&backup, &sealed_prev)?;
+                } else {
+                    // Keep a sealed copy of unreadable bytes for diagnostics, never plain text.
+                    if let Ok(sealed_raw) = crate::config::at_rest::seal(&raw) {
+                        let _ = replace_file(&damaged, &sealed_raw);
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !backup.try_exists()? {
                     replace_file(&backup, &sealed)?;
@@ -711,8 +760,10 @@ mod tests {
         assert!(notice.is_some());
         assert_eq!(restored.sessions[0].title, "Saved");
         save_to(&path, &restored, false).unwrap();
+        let damaged_bytes = fs::read(path.with_added_extension("damaged")).unwrap();
+        assert!(crate::config::at_rest::is_sealed(&damaged_bytes));
         assert_eq!(
-            fs::read(path.with_added_extension("damaged")).unwrap(),
+            crate::config::at_rest::decode_record(&damaged_bytes),
             b"{corrupt"
         );
         assert!(load_from(&path).1.is_none());
@@ -722,6 +773,29 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_ne!(load_from(&path).0.sessions[0].title, "Saved");
         fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn chat_store_caps_sessions_and_entries_per_session() {
+        let mut store = ChatStore::default();
+        for _ in 0..(MAX_SESSIONS + 5) {
+            store.create_session();
+        }
+        assert_eq!(store.sessions.len(), MAX_SESSIONS);
+        assert_eq!(store.active_session_id, store.sessions.last().unwrap().id);
+
+        let session_id = store.active_session_id.clone();
+        for idx in 0..(MAX_ENTRIES_PER_SESSION + 10) {
+            assert!(
+                store.upsert_entry_init(&session_id, answered(&format!("cap-{idx}"), "q", "q", ""))
+            );
+        }
+        let session = store.sessions.iter().find(|s| s.id == session_id).unwrap();
+        assert_eq!(session.entries.len(), MAX_ENTRIES_PER_SESSION);
+        assert_eq!(
+            session.entries.last().unwrap().id,
+            format!("cap-{}", MAX_ENTRIES_PER_SESSION + 9)
+        );
     }
 
     #[test]

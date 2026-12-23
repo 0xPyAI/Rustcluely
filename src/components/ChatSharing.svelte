@@ -83,7 +83,7 @@
 </button>
 
 {#if review}
-  <dialog use:modal aria-label="Review image" oncancel={(e) => { e.preventDefault(); onDecide?.(review!.requestId, false); }}
+  <dialog use:modal aria-label="Review image" oncancel={(e) => { e.preventDefault(); onDecide?.(review!.reviewToken ?? review!.requestId, false); }}
     class="absolute inset-0 m-auto w-[calc(100%-8px)] h-[calc(100%-8px)] max-w-none max-h-none z-40 bg-[#101217] flex flex-col gap-2.5 p-4 rounded-2xl text-xs text-slate-200">
     <div class="flex items-center justify-between gap-2">
       <h2 class="font-semibold text-sm text-white">Send this image?</h2>
@@ -105,9 +105,9 @@
     <div class="flex items-center gap-2">
       <span class="flex-1 text-[10px] text-slate-400">Expires after 90 seconds. The image stays out of history.</span>
       <button type="button" class="rounded-lg bg-white/10 px-3 py-2 hover:bg-white/20 cursor-pointer"
-        onclick={() => onDecide?.(review!.requestId, false)}>Cancel</button>
+        onclick={() => onDecide?.(review!.reviewToken ?? review!.requestId, false)}>Cancel</button>
       <button type="button" class="rounded-lg bg-orange-300 text-slate-950 px-3 py-2 font-semibold cursor-pointer hover:bg-orange-200"
-        onclick={() => onDecide?.(review!.requestId, true)}>Send once</button>
+        onclick={() => onDecide?.(review!.reviewToken ?? review!.requestId, true)}>Send once</button>
     </div>
   </dialog>
 {:else if open}

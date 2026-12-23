@@ -139,6 +139,7 @@
               </div>
               <input
                 type="checkbox"
+                aria-label="Live Captions"
                 checked={draft.liveCaptions}
                 onchange={(e) => {
                   const next = clonePlain(draft);
@@ -174,6 +175,9 @@
                 step="100"
                 value={draft.vadSilenceMs}
                 oninput={(e) => {
+                  draft.vadSilenceMs = Number(e.currentTarget.value);
+                }}
+                onchange={(e) => {
                   const next = clonePlain(draft);
                   next.vadSilenceMs = Number(e.currentTarget.value);
                   commit(next);
@@ -225,6 +229,7 @@
                     value={keyInputs.deepgram ?? ''}
                     oninput={(e) => (keyInputs.deepgram = e.currentTarget.value)}
                     placeholder="Paste Deepgram API Key"
+                    aria-label="Deepgram API Key"
                     class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-400/50"
                   />
                   <button
@@ -243,6 +248,7 @@
                       value={keyInputs.azure_speech ?? ''}
                       oninput={(e) => (keyInputs.azure_speech = e.currentTarget.value)}
                       placeholder="Azure Speech Key"
+                      aria-label="Azure Speech Key"
                       class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-400/50"
                     />
                     <button
@@ -259,6 +265,7 @@
                       value={keyInputs.azure_region ?? ''}
                       oninput={(e) => (keyInputs.azure_region = e.currentTarget.value)}
                       placeholder="Region (e.g. eastus)"
+                      aria-label="Azure Speech Region"
                       class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-400/50"
                     />
                     <button

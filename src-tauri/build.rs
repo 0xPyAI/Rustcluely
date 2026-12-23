@@ -39,6 +39,10 @@ fn main() {
             let path = libs.join("rustcluely.specs");
             fs::write(&path, format!("*endfile:\n{rule}\n\n")).unwrap();
             println!("cargo:rustc-link-arg=-specs={}", path.display());
+        } else {
+            println!(
+                "cargo:warning=MinGW gcc specs did not match expected endfile manifest rule; leaving specs unchanged"
+            );
         }
     }
     println!("cargo:rerun-if-changed=icons/icon.ico");

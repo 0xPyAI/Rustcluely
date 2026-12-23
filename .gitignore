@@ -3,6 +3,7 @@ node_modules/
 dist/
 dist-ssr/
 src-tauri/target/
+spikes/**/target/
 src-tauri/gen/schemas/
 
 # Environment & local secrets

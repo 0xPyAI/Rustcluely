@@ -1,26 +1,30 @@
 use crate::platform::audio_queue::AudioSender;
 use crate::platform::traits::{AudioCapture, AudioChunk, AudioSourceKind};
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 use wasapi::{
     DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, deinitialize, initialize_mta,
 };
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::core::PCWSTR;
 
 const TARGET_SAMPLE_RATE: usize = 16_000;
 
-/// Converts interleaved Float32 or Int16 audio frames from arbitrary channels/rates into 16kHz mono f32.
-pub fn normalize_pcm_to_16khz_mono(
+/// Extracts mono `f32` frames from interleaved PCM bytes without resampling.
+fn pcm_to_mono_f32(
     raw_bytes: &[u8],
     channels: usize,
     bits_per_sample: usize,
     is_float: bool,
-    src_sample_rate: usize,
 ) -> Vec<f32> {
-    if channels == 0 || src_sample_rate == 0 || raw_bytes.is_empty() {
+    if channels == 0 || raw_bytes.is_empty() {
         return Vec::new();
     }
 
@@ -47,6 +51,14 @@ pub fn normalize_pcm_to_16khz_mono(
                     let s = i16::from_le_bytes([frame[start], frame[start + 1]]);
                     f32::from(s) / 32768.0
                 }
+                (false, 24) => {
+                    // Packed 24-bit little-endian signed integer, sign-extended from bit 23.
+                    let v = (i32::from(frame[start]))
+                        | (i32::from(frame[start + 1]) << 8)
+                        | (i32::from(frame[start + 2]) << 16);
+                    let signed = (v << 8) >> 8;
+                    signed as f32 / 8_388_608.0
+                }
                 (false, 32) => {
                     let s = i32::from_le_bytes([
                         frame[start],
@@ -62,8 +74,22 @@ pub fn normalize_pcm_to_16khz_mono(
         }
         mono.push((sum / channels as f32).clamp(-1.0, 1.0));
     }
+    mono
+}
 
-    if src_sample_rate == TARGET_SAMPLE_RATE {
+/// Converts interleaved Float32 or Int16/Int24/Int32 audio frames from arbitrary channels/rates into 16kHz mono f32.
+pub fn normalize_pcm_to_16khz_mono(
+    raw_bytes: &[u8],
+    channels: usize,
+    bits_per_sample: usize,
+    is_float: bool,
+    src_sample_rate: usize,
+) -> Vec<f32> {
+    if src_sample_rate == 0 {
+        return Vec::new();
+    }
+    let mono = pcm_to_mono_f32(raw_bytes, channels, bits_per_sample, is_float);
+    if mono.is_empty() || src_sample_rate == TARGET_SAMPLE_RATE {
         return mono;
     }
 
@@ -85,8 +111,118 @@ pub fn normalize_pcm_to_16khz_mono(
     resampled
 }
 
+/// Stateful streaming linear resampler that keeps fractional phase across packet boundaries.
+/// Packets are resampled at exact `k * src_rate / 16000` positions with no boundary phase reset
+/// and no duplicated tail samples between packets.
+struct StreamingResampler {
+    src_rate: usize,
+    ratio: f64,
+    /// Next output position measured in frames relative to the start of `carry`.
+    pos: f64,
+    /// Unconsumed tail samples from the previous packet needed for interpolation.
+    carry: Vec<f32>,
+}
+
+impl StreamingResampler {
+    fn new(src_rate: usize) -> Self {
+        let ratio = if src_rate == 0 {
+            1.0
+        } else {
+            src_rate as f64 / TARGET_SAMPLE_RATE as f64
+        };
+        Self {
+            src_rate,
+            ratio,
+            pos: 0.0,
+            carry: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        if self.src_rate == 0 {
+            return Vec::new();
+        }
+        if self.src_rate == TARGET_SAMPLE_RATE {
+            return input.to_vec();
+        }
+
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(input);
+        if buf.len() < 2 {
+            self.carry = buf;
+            return Vec::new();
+        }
+
+        let mut out =
+            Vec::with_capacity(((buf.len() as f64 - self.pos) / self.ratio).max(0.0) as usize + 1);
+        while self.pos + 1.0 < buf.len() as f64 {
+            let idx0 = (self.pos.floor() as usize).min(buf.len() - 2);
+            let idx1 = idx0 + 1;
+            let frac = (self.pos - idx0 as f64) as f32;
+            out.push(buf[idx0] + (buf[idx1] - buf[idx0]) * frac);
+            self.pos += self.ratio;
+        }
+
+        let consumed = (self.pos.floor() as usize).min(buf.len());
+        if consumed > 0 {
+            buf.drain(..consumed);
+            self.pos -= consumed as f64;
+        }
+        self.carry = buf;
+        out
+    }
+}
+
+/// Manual-reset shutdown event shared with each capture worker so `stop()` wakes waits immediately.
+struct StopSignal {
+    flag: AtomicBool,
+    event: HANDLE,
+}
+
+// SAFETY: the event handle stays open until StopSignal drops after all workers joined.
+unsafe impl Send for StopSignal {}
+// SAFETY: StopSignal fields are atomic or thread-safe kernel handles.
+unsafe impl Sync for StopSignal {}
+
+impl StopSignal {
+    fn new() -> Arc<Self> {
+        // SAFETY: creates an unnamed manual-reset event handle owned by this struct.
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .unwrap_or(HANDLE(std::ptr::null_mut()));
+        Arc::new(Self {
+            flag: AtomicBool::new(false),
+            event,
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn signal(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if !self.event.is_invalid() {
+            // SAFETY: `self.event` is a valid manual-reset event handle kept alive by Arc.
+            unsafe {
+                let _ = SetEvent(self.event);
+            }
+        }
+    }
+}
+
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            // SAFETY: `self.event` was created by this struct and is closed exactly once here.
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+}
+
 struct RunningWorkers {
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -119,7 +255,7 @@ impl WindowsAudioCapture {
 
     fn spawn_stream(
         source: AudioSourceKind,
-        stop: Arc<AtomicBool>,
+        stop: Arc<StopSignal>,
         tx: AudioSender,
         err_tx: Option<UnboundedSender<(AudioSourceKind, String)>>,
     ) -> JoinHandle<()> {
@@ -142,7 +278,7 @@ fn wave_format_is_float(fmt: &WaveFormat) -> bool {
 
 fn run_wasapi_loop(
     source: AudioSourceKind,
-    stop: &AtomicBool,
+    stop: &StopSignal,
     tx: &AudioSender,
 ) -> Result<(), String> {
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
@@ -212,11 +348,25 @@ fn run_wasapi_loop(
         "WASAPI stream started"
     );
 
+    let mut resampler = StreamingResampler::new(active_rate);
     let mut queue = VecDeque::<u8>::with_capacity(16_384);
-    while !stop.load(Ordering::Acquire) {
+    while !stop.is_stopped() {
+        // Wait on both the WASAPI packet event and our stop event so stop() wakes the worker at once.
+        if !stop.event.is_invalid() {
+            let handles = [event_handle.as_handle(), stop.event];
+            // SAFETY: `event_handle` and `stop` outlive this wait; neither handle is closed by it.
+            unsafe {
+                let _ = WaitForMultipleObjects(&handles, false, 250);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if stop.is_stopped() {
+            break;
+        }
+
         // A timeout is normal (loopback sends no events while nothing plays), but a lost device
         // also sends none, so check the stream after every wake-up, timeout or not.
-        let _ = event_handle.wait_for_event(250);
         if let Err(err) = read_waiting_packets(
             || {
                 capture_client
@@ -236,13 +386,8 @@ fn run_wasapi_loop(
         }
         if !queue.is_empty() {
             let raw: Vec<u8> = queue.drain(..).collect();
-            let samples = normalize_pcm_to_16khz_mono(
-                &raw,
-                active_channels,
-                active_bits,
-                active_is_float,
-                active_rate,
-            );
+            let mono = pcm_to_mono_f32(&raw, active_channels, active_bits, active_is_float);
+            let samples = resampler.push(&mono);
             if !samples.is_empty() {
                 let _ = tx.send(AudioChunk {
                     source,
@@ -278,7 +423,7 @@ impl AudioCapture for WindowsAudioCapture {
             return Ok(());
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = StopSignal::new();
         let mut handles = Vec::new();
         if enable_mic {
             handles.push(Self::spawn_stream(
@@ -312,7 +457,7 @@ impl AudioCapture for WindowsAudioCapture {
             .map_err(|_| "audio workers lock poisoned".to_string())?
             .take();
         if let Some(workers) = taken {
-            workers.stop.store(true, Ordering::SeqCst);
+            workers.stop.signal();
             for handle in workers.handles {
                 let _ = handle.join();
             }
@@ -406,6 +551,98 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 0.001);
         assert!((out[1] + 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn normalize_pcm_converts_packed_24bit_int() {
+        let mut raw = Vec::new();
+        // +0.5 (0x400000), -0.5 (0xC00000), max positive (0x7FFFFF), min negative (0x800000), zero.
+        for v in [0x400000i32, -0x400000, 0x7FFFFF, -0x800000, 0] {
+            raw.push((v & 0xFF) as u8);
+            raw.push(((v >> 8) & 0xFF) as u8);
+            raw.push(((v >> 16) & 0xFF) as u8);
+        }
+        let out = normalize_pcm_to_16khz_mono(&raw, 1, 24, false, 16_000);
+        assert_eq!(out.len(), 5);
+        assert!((out[0] - 0.5).abs() < 0.0001);
+        assert!((out[1] + 0.5).abs() < 0.0001);
+        assert!((out[2] - 1.0).abs() < 0.0001);
+        assert!((out[3] + 1.0).abs() < 0.0001);
+        assert!(out[4].abs() < 0.0001);
+
+        // Stereo 24-bit downmix at native rate.
+        let mut stereo = Vec::new();
+        for (l, r) in [(0x400000i32, -0x400000i32), (0x200000, 0x200000)] {
+            for v in [l, r] {
+                stereo.push((v & 0xFF) as u8);
+                stereo.push(((v >> 8) & 0xFF) as u8);
+                stereo.push(((v >> 16) & 0xFF) as u8);
+            }
+        }
+        let downmixed = normalize_pcm_to_16khz_mono(&stereo, 2, 24, false, 16_000);
+        assert_eq!(downmixed.len(), 2);
+        assert!(downmixed[0].abs() < 0.0001);
+        assert!((downmixed[1] - 0.25).abs() < 0.0001);
+    }
+
+    #[test]
+    fn streaming_resampler_keeps_phase_across_irregular_packets() {
+        let src_rate = 44_100usize;
+        let total_in = src_rate; // 1 second of signal
+        let freq = 1000.0f64;
+        let signal: Vec<f32> = (0..total_in)
+            .map(|n| {
+                let t = n as f64 / src_rate as f64;
+                (0.5 * (2.0 * std::f64::consts::PI * freq * t).sin()) as f32
+            })
+            .collect();
+
+        let mut resampler = StreamingResampler::new(src_rate);
+        let packet_sizes = [37usize, 512, 3, 1024, 129, 2048, 11, 777, 64, 4093];
+        let mut offset = 0usize;
+        let mut step = 0usize;
+        let mut out = Vec::new();
+        while offset < signal.len() {
+            let size = packet_sizes[step % packet_sizes.len()].min(signal.len() - offset);
+            out.extend(resampler.push(&signal[offset..offset + size]));
+            offset += size;
+            step += 1;
+        }
+
+        // Expected output count is ~16kHz * 1s, with no lost or duplicated packet phases.
+        assert!(
+            (out.len() as isize - 16_000isize).abs() <= 2,
+            "unexpected resampled length {}",
+            out.len()
+        );
+        // Adjacent-sample step for a 1 kHz sine of amplitude 0.5 at 16 kHz is bounded by ~0.197;
+        // phase resets or duplicate-tail glitches produce much larger jumps.
+        let max_step = out
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.25,
+            "boundary discontinuity detected: {max_step}"
+        );
+
+        // 16 kHz input passes straight through unchanged.
+        let mut native = StreamingResampler::new(TARGET_SAMPLE_RATE);
+        assert_eq!(native.push(&[0.1, -0.2, 0.3]), vec![0.1, -0.2, 0.3]);
+    }
+
+    #[test]
+    fn stop_signal_wakes_event_and_closes_handle() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let stop = StopSignal::new();
+        assert!(!stop.is_stopped());
+        stop.signal();
+        assert!(stop.is_stopped());
+        // SAFETY: `stop.event` is a valid handle and is waited on with zero timeout.
+        let status = unsafe { WaitForSingleObject(stop.event, 0) };
+        assert_eq!(status, WAIT_OBJECT_0);
+        // Drop closes the event handle cleanly.
     }
 
     #[test]

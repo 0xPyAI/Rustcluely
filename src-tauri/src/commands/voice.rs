@@ -2,9 +2,11 @@ use crate::*;
 
 #[tauri::command]
 pub async fn benchmark_voice_model(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     model_id: WhisperModelId,
 ) -> Result<stt::benchmark::Measurement, String> {
+    require_window(&window, &["settings", "onboarding"])?;
     let job = state.work.background()?;
     let live = {
         let _guard = state
@@ -20,6 +22,10 @@ pub async fn benchmark_voice_model(
         if state.active_benchmark.swap(true, Ordering::AcqRel) {
             return Err("A voice sample is already running.".into());
         }
+        // Unload warm pipeline models BEFORE benchmarking so benchmark does not
+        // load a second full copy of model weights on top of cached RAM usage.
+        state.pipeline.whisper.unload();
+        state.pipeline.nemotron.unload();
         live
     };
     let _flag = ActiveFlagGuard(&state.active_benchmark);
@@ -31,8 +37,10 @@ pub async fn benchmark_voice_model(
 
 #[tauri::command]
 pub async fn list_whisper_models(
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Vec<WhisperModelSpec>, String> {
+    require_window(&window, &["pill", "answer", "settings", "onboarding"])?;
     let engine = state.pipeline.whisper.clone();
     tokio::task::spawn_blocking(move || engine.list_models())
         .await
@@ -41,10 +49,12 @@ pub async fn list_whisper_models(
 
 #[tauri::command]
 pub async fn download_whisper_model(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     model_id: WhisperModelId,
 ) -> Result<String, String> {
+    require_window(&window, &["settings", "onboarding"])?;
     let job = state.network()?;
     if state
         .active_download
@@ -79,21 +89,44 @@ pub async fn download_whisper_model(
             },
         ))
         .await;
+    let emit_cancelled = |last: Option<ModelDownloadProgress>| {
+        let mut progress = last.unwrap_or_else(|| ModelDownloadProgress {
+            model_id,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: 0,
+            done: false,
+            status: "downloading".to_string(),
+            error: None,
+        });
+        progress.done = true;
+        progress.status = "cancelled".to_string();
+        progress.error = None;
+        for window in ["settings", "onboarding"] {
+            let _ = app.emit_to(window, "hud:voice-model-progress", &progress);
+        }
+    };
     // A privacy cancellation drops the download future before its own final
     // event. Clear progress in both windows, including the one that did not
-    // invoke this command.
+    // invoke this command, and refresh installed model flags on failure too.
     if matches!(&path, Err(err) if err == work::STOPPED) {
         state.download_control.cancel();
-        if let Some(mut progress) = last_progress {
-            progress.done = true;
-            progress.status = "cancelled".into();
-            progress.error = None;
-            for window in ["settings", "onboarding"] {
-                let _ = app.emit_to(window, "hud:voice-model-progress", &progress);
-            }
-        }
+        emit_cancelled(last_progress);
+        let _ = app.emit(
+            "hud:whisper-models-updated",
+            state.pipeline.whisper.list_models(),
+        );
     }
-    let path = path?;
+    let path = match path {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = app.emit(
+                "hud:whisper-models-updated",
+                state.pipeline.whisper.list_models(),
+            );
+            return Err(err);
+        }
+    };
     info!(?model_id, path = %path.display(), "offline voice model download complete");
     let _ = app.emit(
         "hud:whisper-models-updated",
@@ -103,19 +136,31 @@ pub async fn download_whisper_model(
 }
 
 #[tauri::command]
-pub fn pause_whisper_download(state: State<AppState>) {
+pub fn pause_whisper_download(window: WebviewWindow, state: State<AppState>) -> Result<(), String> {
+    require_window(&window, &["settings", "onboarding"])?;
     state.download_control.pause();
     info!("offline voice model download paused");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn resume_whisper_download(state: State<AppState>) {
+pub fn resume_whisper_download(
+    window: WebviewWindow,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["settings", "onboarding"])?;
     state.download_control.resume();
     info!("offline voice model download resumed");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn cancel_whisper_download(state: State<AppState>) {
+pub fn cancel_whisper_download(
+    window: WebviewWindow,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["settings", "onboarding"])?;
     state.download_control.cancel();
     info!("offline voice model download cancelled");
+    Ok(())
 }

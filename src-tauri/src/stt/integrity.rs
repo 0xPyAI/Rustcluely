@@ -44,12 +44,13 @@ impl Pin {
     }
 
     pub fn matches(&self, path: &Path) -> bool {
-        let check = CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(path.to_owned())
-            .or_default()
-            .clone();
+        let check = {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 256 && !cache.contains_key(path) {
+                cache.clear();
+            }
+            cache.entry(path.to_owned()).or_default().clone()
+        };
         let mut cached = check.lock().unwrap_or_else(|e| e.into_inner());
         let Some(before) = self.stamp(path) else {
             *cached = None;

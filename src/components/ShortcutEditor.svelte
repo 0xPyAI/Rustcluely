@@ -15,6 +15,19 @@
     editing = '';
     onChange(next);
   }
+
+  function autofocusInput(node: HTMLInputElement) {
+    node.focus();
+    node.select();
+  }
+
+  function handleEditKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && !e.isComposing && !e.repeat) {
+      e.preventDefault();
+      e.stopPropagation();
+      editing = '';
+    }
+  }
 </script>
 
 <section class="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-2">
@@ -43,7 +56,8 @@
           <label class="flex-1 flex items-center gap-2 text-slate-400">
             Type the key names
             <input class="flex-1 min-w-0 rounded-lg bg-black/40 border border-white/15 px-2 py-1.5 text-slate-100 outline-none focus:border-orange-300"
-              bind:value placeholder="Ctrl+Shift+K" maxlength="45" />
+              use:autofocusInput bind:value placeholder="Ctrl+Shift+K" maxlength="45"
+              onkeydown={handleEditKeyDown} />
           </label>
           <button type="submit" class="font-medium bg-orange-300 text-slate-950 rounded-md px-2.5 py-1.5 cursor-pointer">Apply</button>
           <button type="button" class="text-rose-200 cursor-pointer" onclick={() => change(row.id, '')}>Unassign</button>

@@ -67,6 +67,20 @@ describe('chat sharing and privacy', () => {
     expect(onDecide).toHaveBeenCalledWith('req-a', allow);
   });
 
+  it('passes the review token instead of the request id when present on image review', () => {
+    const onDecide = vi.fn();
+    app = mount(ChatSharing, { target, props: {
+      controls: defaultControls, chat, profile, settings: defaultSettings, keys: { gemini: true }, draft: '',
+      review: { sessionId: 'a', requestId: 'req-a', reviewToken: 'secret-review-token', image: 'data:image/jpeg;base64,AA==', destinations: ['One'], profile, prompt: 'Image prompt' },
+      onDecide,
+    }});
+    flushSync();
+    button('Send once').click();
+    expect(onDecide).toHaveBeenCalledWith('secret-review-token', true);
+    button('Cancel').click();
+    expect(onDecide).toHaveBeenLastCalledWith('secret-review-token', false);
+  });
+
   it('confirms removal for the chosen provider and preserves saved status when Windows refuses', async () => {
     const onRemove = vi.fn().mockRejectedValue(new Error('Access denied'));
     const onChange = vi.fn();

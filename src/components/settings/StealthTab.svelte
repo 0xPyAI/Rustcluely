@@ -32,6 +32,7 @@
                 </div>
                 <input
                   type="checkbox"
+                  aria-label="Hide from Screen Share & Recording"
                   checked={draft.stealth.excludeFromCapture}
                   onchange={(e) => {
                     const next = clonePlain(draft);
@@ -61,6 +62,7 @@
                 </div>
                 <input
                   type="checkbox"
+                  aria-label="Stealth Evasion"
                   checked={draft.stealth.evasionMode}
                   onchange={(e) => {
                     const next = clonePlain(draft);
@@ -90,6 +92,7 @@
                 </div>
                 <input
                   type="checkbox"
+                  aria-label="Solid Background (Higher Privacy)"
                   checked={draft.stealth.opaqueMode}
                   onchange={(e) => {
                     const next = clonePlain(draft);
@@ -119,6 +122,7 @@
                 </div>
                 <input
                   type="checkbox"
+                  aria-label="Keep Keyboard Focus"
                   checked={draft.stealth.nonActivating}
                   onchange={(e) => {
                     const next = clonePlain(draft);
@@ -148,6 +152,7 @@
                 </div>
                 <input
                   type="checkbox"
+                  aria-label="Click Through Overlay"
                   checked={draft.stealth.clickThrough}
                   onchange={(e) => {
                     const next = clonePlain(draft);
@@ -175,11 +180,15 @@
                 </div>
                 <input
                   type="range"
+                  aria-label="Window Visibility / Transparency"
                   min="0.35"
                   max="0.98"
                   step="0.03"
                   value={draft.stealth.opacity}
                   oninput={(e) => {
+                    draft.stealth.opacity = Number(e.currentTarget.value);
+                  }}
+                  onchange={(e) => {
                     const next = clonePlain(draft);
                     next.stealth.opacity = Number(e.currentTarget.value);
                     commit(next);

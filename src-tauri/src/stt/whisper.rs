@@ -199,7 +199,7 @@ impl WhisperEngine {
             let (filename, url, approx_mb) = model_metadata(id);
             let path = self.model_path(id);
             let installed = self.is_installed(id);
-            let repair_files = if installed || !path.exists() {
+            let mut repair_files: Vec<&'static str> = if !path.exists() {
                 Vec::new()
             } else if id.is_nemotron() {
                 nemotron::MODEL_FILES
@@ -207,9 +207,16 @@ impl WhisperEngine {
                     .filter(|file| !file.matches(&path.join(file.name)))
                     .map(|file| file.name)
                     .collect()
-            } else {
+            } else if !installed {
                 vec![filename]
+            } else {
+                Vec::new()
             };
+            // Report a damaged on-disk Silero VAD so Repair can re-fetch it too.
+            let vad_path = self.models_dir.join(SILERO.name);
+            if vad_path.exists() && !SILERO.matches(&vad_path) {
+                repair_files.push(SILERO.name);
+            }
             WhisperModelSpec {
                 id,
                 filename,
@@ -355,9 +362,9 @@ impl WhisperEngine {
             error: None,
         };
         on_progress(initial("downloading"));
-        let vad = self.models_dir.join("ggml-silero-v5.1.2.bin");
-        if !SILERO.matches(&vad) {
-            let _ = download_file_resumable(
+        let vad = self.models_dir.join(SILERO.name);
+        if !SILERO.matches(&vad)
+            && let Err(err) = download_file_resumable(
                 client,
                 SILERO_VAD_MODEL_URL,
                 &vad,
@@ -367,7 +374,12 @@ impl WhisperEngine {
                     on_progress(initial(status));
                 },
             )
-            .await;
+            .await
+            && !control.is_cancelled()
+        {
+            // Non-cancel VAD failure must not abort model download (RMS fallback exists),
+            // but never fail silently either.
+            tracing::warn!(error = %err, "Silero VAD download failed; RMS voice detection fallback will be used");
         }
         if model_id.is_nemotron() {
             return self

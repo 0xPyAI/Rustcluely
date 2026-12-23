@@ -57,13 +57,24 @@ const isCurrent = ([name, hash]) => {
   return existsSync(path) && sha256(readFileSync(path)) === hash;
 };
 
-async function download(url) {
+const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const MAX_LICENSE_BYTES = 16 * 1024 * 1024;
+
+async function download(url, maxBytes) {
   console.log(`Downloading ${url}`);
-  const response = await fetch(url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) {
     throw new Error(`download of ${url} failed: HTTP ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(`download of ${url} exceeds the ${maxBytes} byte limit (content-length ${contentLength})`);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length > maxBytes) {
+    throw new Error(`download of ${url} exceeds the ${maxBytes} byte limit (${bytes.length} bytes)`);
+  }
+  return bytes;
 }
 
 // Writes a file that must match its SHA-256. Write, then rename, so that a stopped run never
@@ -73,13 +84,18 @@ function writeChecked(name, bytes, hash) {
   if (actual !== hash) {
     throw new Error(`${name} SHA-256 is ${actual}, expected ${hash}`);
   }
-  const partial = join(outDir, `${name}.partial`);
-  writeFileSync(partial, bytes);
-  renameSync(partial, join(outDir, name));
+  const partial = join(outDir, `${name}.${process.pid}.partial`);
+  try {
+    writeFileSync(partial, bytes);
+    renameSync(partial, join(outDir, name));
+  } catch (error) {
+    rmSync(partial, { force: true });
+    throw error;
+  }
 }
 
 async function fetchDlls() {
-  const archive = await download(ARCHIVE_URL);
+  const archive = await download(ARCHIVE_URL, MAX_ARCHIVE_BYTES);
   const archiveHash = sha256(archive);
   if (archiveHash !== ARCHIVE_SHA256) {
     throw new Error(`archive SHA-256 is ${archiveHash}, expected ${ARCHIVE_SHA256}`);
@@ -120,7 +136,7 @@ async function main() {
     await fetchDlls();
   }
   for (const [name, [url, hash]] of missingLicenses) {
-    writeChecked(name, await download(url), hash);
+    writeChecked(name, await download(url, MAX_LICENSE_BYTES), hash);
   }
   console.log(`sherpa-onnx ${VERSION}: the 2 DLLs and their license texts are in ${outDir}`);
 }

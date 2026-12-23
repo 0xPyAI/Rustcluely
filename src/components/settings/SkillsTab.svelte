@@ -96,6 +96,7 @@
               </div>
               <input
                 type="checkbox"
+                aria-label="Fast Local Screen Reader"
                 disabled={draft.imagePolicy === 'text_only'}
                 checked={draft.imagePolicy === 'text_only' || draft.ocrPreferTextFastPath}
                 onchange={(e) => {
@@ -129,6 +130,7 @@
               </div>
               <input
                 type="checkbox"
+                aria-label="Auto-Watch Screen Changes"
                 disabled={controls.paused}
                 checked={draft.liveWatchEnabled}
                 onchange={(e) => {
@@ -159,11 +161,15 @@
               </div>
               <input
                 type="range"
+                aria-label="Auto-Type Speed"
                 min="40"
                 max="180"
                 step="4"
                 value={draft.typerWpm}
                 oninput={(e) => {
+                  draft.typerWpm = Number(e.currentTarget.value);
+                }}
+                onchange={(e) => {
                   const next = clonePlain(draft);
                   next.typerWpm = Number(e.currentTarget.value);
                   commit(next);
@@ -191,11 +197,15 @@
               </div>
               <input
                 type="range"
+                aria-label="Auto-Type Countdown"
                 min="0"
                 max="15"
                 step="1"
                 value={draft.typerDelaySecs}
                 oninput={(e) => {
+                  draft.typerDelaySecs = Number(e.currentTarget.value);
+                }}
+                onchange={(e) => {
                   const next = clonePlain(draft);
                   next.typerDelaySecs = Number(e.currentTarget.value);
                   commit(next);
@@ -223,6 +233,7 @@
               </div>
               <input
                 type="checkbox"
+                aria-label="Match Code Editor Auto-Indent"
                 checked={draft.typerTrimIndent}
                 onchange={(e) => {
                   const next = clonePlain(draft);
@@ -255,6 +266,7 @@
               </div>
               <input
                 type="checkbox"
+                aria-label="Tap-to-Type Mode"
                 checked={draft.typerTapEnabled}
                 onchange={(e) => {
                   const next = clonePlain(draft);

@@ -1,8 +1,14 @@
+use crate::config::settings::save_settings;
 use crate::*;
 
 #[tauri::command]
-pub fn get_app_state(_app: AppHandle, state: State<AppState>) -> AppBootstrapPayload {
-    build_bootstrap_payload(&state)
+pub fn get_app_state(
+    window: WebviewWindow,
+    _app: AppHandle,
+    state: State<AppState>,
+) -> Result<AppBootstrapPayload, String> {
+    require_window(&window, ALL_WINDOWS)?;
+    Ok(build_bootstrap_payload(&state))
 }
 
 const GITHUB_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -10,8 +16,10 @@ const GITHUB_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(300
 /// Only release builds opt into GitHub metadata. A local build has no remote repository.
 #[tauri::command]
 pub async fn get_github_repo_stats(
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Option<GitHubRepoStats>, String> {
+    require_window(&window, &["settings", "onboarding"])?;
     let Some(repository) = option_env!("RUSTCLUELY_REPOSITORY").filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -85,48 +93,98 @@ pub async fn get_github_repo_stats(
 
 #[tauri::command(async)]
 pub fn reset_settings_to_defaults(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
 ) -> Result<AppBootstrapPayload, String> {
+    require_window(&window, &["settings"])?;
     let next = AppSettings {
         onboarding_completed: true,
         ..Default::default()
     };
-    replace_settings(&app, &state, &next)?;
-    let _ = state
-        .coordinator
-        .apply_stealth_to_all(&app, &next.stealth)?;
-    let _ = app.emit("hud:settings-updated", &next);
+    let saved = replace_settings(&app, &state, &next)?;
+    let _ = state.coordinator.apply_stealth_to_all(&app, &saved.stealth);
+    let _ = app.emit("hud:settings-updated", &saved);
     info!("all settings restored to defaults");
     Ok(build_bootstrap_payload(&state))
 }
 
 #[tauri::command(async)]
-pub fn restart_onboarding(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let next = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.onboarding_completed = false;
-        guard.clone()
-    };
-    save_settings(&app, &next)?;
-    let _ = app.emit("hud:settings-updated", &next);
+pub fn restart_onboarding(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["settings"])?;
+    let saved = mutate_settings_locked(&app, &state, |s| {
+        s.onboarding_completed = false;
+    })?;
     let _ = state
         .coordinator
-        .set_window_visible(&app, "settings", false, false, &next.stealth);
+        .set_window_visible(&app, "settings", false, false, &saved.stealth);
     if let Some(onboarding) = app.get_webview_window("onboarding") {
         let _ = onboarding.center();
     }
     state
         .coordinator
-        .set_window_visible(&app, "onboarding", true, true, &next.stealth)?;
+        .set_window_visible(&app, "onboarding", true, true, &saved.stealth)?;
     let _ = app.emit_to("onboarding", "hud:onboarding-reset", ());
     info!("onboarding wizard restarted from preferences");
     Ok(())
 }
 
+fn next_settings_revision(state: &AppState) -> u64 {
+    state
+        .settings_revision
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+
+fn sanitize_and_validate(next: &AppSettings) -> Result<AppSettings, String> {
+    if !skills::loader::is_valid_skill_id(&next.active_skill) {
+        return Err("Invalid skill selection.".into());
+    }
+    let clean = config::settings::sanitize_settings_ranges(next.clone());
+    ai::custom_request::check_routes(&clean.routes)?;
+    Ok(clean)
+}
+
+/// Runs a settings mutation assuming `lifecycle` is ALREADY held by the caller.
+/// Never lock `lifecycle` again inside (std::sync::Mutex is not reentrant).
+/// Saves to disk first under the settings lock, then updates memory atomically.
+pub(crate) fn mutate_settings_under_lifecycle(
+    app: &AppHandle,
+    state: &AppState,
+    mutate: impl FnOnce(&mut AppSettings),
+) -> Result<AppSettings, String> {
+    let mut guard = state.settings.lock().map_err(|_| "Settings unavailable.")?;
+    let mut next = guard.clone();
+    mutate(&mut next);
+    let next = sanitize_and_validate(&next)?;
+    let mut next = next;
+    next.settings_revision = next_settings_revision(state);
+    save_settings(app, &next)?;
+    *guard = next.clone();
+    drop(guard);
+    let _ = app.emit("hud:settings-updated", &next);
+    Ok(next)
+}
+
+/// Locks `lifecycle` and applies a settings mutation atomically (memory + disk + revision).
+pub(crate) fn mutate_settings_locked(
+    app: &AppHandle,
+    state: &AppState,
+    mutate: impl FnOnce(&mut AppSettings),
+) -> Result<AppSettings, String> {
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
+    mutate_settings_under_lifecycle(app, state, mutate)
+}
+
+/// Full settings replacement under `lifecycle`. Returns the SAVED settings (normalized,
+/// with monotonic revision) so callers broadcast memory/disk-identical state.
 fn replace_settings(
     app: &AppHandle,
     state: &AppState,
@@ -139,55 +197,75 @@ fn replace_settings(
     if next.live_watch_enabled {
         state.work.ready()?;
     }
-    ai::custom_request::check_routes(&next.routes)?;
-    let prev = {
+    let mut next = sanitize_and_validate(next)?;
+    next.settings_revision = next_settings_revision(state);
+
+    let (prev, shortcuts_changed, listener_differs, restores_cloud, routes_changed, local_changed) = {
         let mut guard = state.settings.lock().map_err(|_| "Settings unavailable.")?;
-        save_settings(app, next)?;
-        if guard.local_only != next.local_only
-            || guard.image_policy != next.image_policy
-            || guard.routes != next.routes
-        {
-            if next.local_only && !guard.local_only {
-                state.work.cancel_all();
-            } else {
-                state.work.cancel_answers();
-            }
-        }
-        if next.local_only && !guard.local_only {
-            state.download_control.cancel();
-            let _ = state.updater.cancel_download(app);
-        }
-        std::mem::replace(&mut *guard, next.clone())
+        save_settings(app, &next)?;
+        let local_changed = guard.local_only != next.local_only;
+        let routes_changed = guard.image_policy != next.image_policy || guard.routes != next.routes;
+        let shortcuts_changed = guard.shortcuts != next.shortcuts;
+        let listener_differs = guard.listener_settings_differ(&next);
+        let restores_cloud = guard.restores_cloud_voice(&next);
+        let prev = std::mem::replace(&mut *guard, next.clone());
+        (
+            prev,
+            shortcuts_changed,
+            listener_differs,
+            restores_cloud,
+            routes_changed || local_changed,
+            local_changed,
+        )
     };
-    if prev.shortcuts != next.shortcuts {
+
+    if local_changed && next.local_only {
+        state.work.cancel_all();
+    } else if routes_changed {
+        state.work.cancel_answers();
+    }
+    if local_changed && next.local_only {
+        state.download_control.cancel();
+        let _ = state.updater.cancel_download(app);
+    }
+    if shortcuts_changed {
         register_global_shortcuts(app);
     }
-    if prev.restores_cloud_voice(next) {
+    if restores_cloud {
         // Lifting a network restriction is not consent to upload a running
         // microphone. Require a fresh start with the restored cloud engine.
         let _ = state.pipeline.abort_listening();
         let _ = app.emit("hud:listening-changed", false);
-    } else if prev.listener_settings_differ(next) {
+    } else if listener_differs {
         restart_listener_with(app, state, &next.effective());
     }
-    Ok(prev)
+    let _ = prev;
+    Ok(next)
 }
 
 #[tauri::command(async)]
 pub fn update_settings(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     next: AppSettings,
 ) -> Result<StealthStatus, String> {
-    let prev = replace_settings(&app, &state, &next)?;
-    let stealth = if stealth_hw_changed(&prev.stealth, &next.stealth) {
+    // `pill` changes audio source, skill and language from its dropdowns.
+    require_window(&window, &["settings", "pill"])?;
+    let before_stealth = state
+        .settings
+        .lock()
+        .map(|s| s.stealth.clone())
+        .unwrap_or_default();
+    let saved = replace_settings(&app, &state, &next)?;
+    let stealth = if stealth_hw_changed(&before_stealth, &saved.stealth) {
         state
             .coordinator
-            .apply_stealth_to_all(&app, &next.stealth)?
+            .apply_stealth_to_all(&app, &saved.stealth)?
     } else {
-        state.coordinator.current_stealth_status(&next.stealth)
+        state.coordinator.current_stealth_status(&saved.stealth)
     };
-    let _ = app.emit("hud:settings-updated", &next);
+    let _ = app.emit("hud:settings-updated", &saved);
     Ok(stealth)
 }
 
@@ -214,14 +292,20 @@ fn restart_listener_with(app: &AppHandle, state: &AppState, next: &AppSettings) 
 
 #[tauri::command(async)]
 pub fn set_provider_api_key(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     provider: String,
     mut api_key: String,
 ) -> Result<HashMap<String, bool>, String> {
+    require_window(&window, &["settings", "onboarding"])?;
     if api_key.trim().is_empty() || !is_known_key_provider(&provider) {
         secrets::zeroize_string(&mut api_key);
         return Err("Enter a key for a known provider. Use Remove saved key to delete one.".into());
+    }
+    if provider == "azure_region" && !stt::cloud_stt::is_valid_azure_region(api_key.trim()) {
+        secrets::zeroize_string(&mut api_key);
+        return Err("Invalid Azure region. Use a lowercase region name such as eastus.".into());
     }
     let local_only = state
         .settings
@@ -242,10 +326,12 @@ pub fn set_provider_api_key(
 
 #[tauri::command(async)]
 pub fn remove_provider_api_key(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     provider: String,
 ) -> Result<HashMap<String, bool>, String> {
+    require_window(&window, &["settings", "onboarding"])?;
     if !is_known_key_provider(&provider) {
         return Err("Unknown provider.".into());
     }
@@ -284,9 +370,11 @@ pub fn remove_provider_api_key(
 
 #[tauri::command]
 pub fn toggle_hud_visibility(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
 ) -> Result<HudVisibilitySnapshot, String> {
+    require_window(&window, &["pill", "answer", "onboarding"])?;
     let stealth = state
         .settings
         .lock()
@@ -295,17 +383,19 @@ pub fn toggle_hud_visibility(
     state.coordinator.toggle_all_visibility(&app, &stealth)
 }
 
-/// Panic turns Auto-Watch off, so the next tick does not capture the screen and show the deck.
+/// Called with `lifecycle` held. Turns Auto-Watch off through the locked settings
+/// helper without re-locking `lifecycle`.
 fn stop_auto_watch(app: &AppHandle, state: &AppState) {
-    let updated = match state.settings.lock() {
-        Ok(mut settings) if settings.live_watch_enabled => {
-            settings.live_watch_enabled = false;
-            settings.clone()
-        }
-        _ => return,
-    };
-    let _ = save_settings(app, &updated);
-    let _ = app.emit("hud:settings-updated", &updated);
+    let enabled = state
+        .settings
+        .lock()
+        .map(|s| s.live_watch_enabled)
+        .unwrap_or(false);
+    if enabled {
+        let _ = mutate_settings_under_lifecycle(app, state, |s| {
+            s.live_watch_enabled = false;
+        });
+    }
 }
 
 /// Serialize start and pause so that an in-progress start cannot re-arm capture
@@ -333,10 +423,12 @@ pub(crate) fn privacy_pause(app: &AppHandle, state: &AppState, paused: bool) -> 
 
 #[tauri::command(async)]
 pub fn set_privacy_pause(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     paused: bool,
 ) -> Result<(), String> {
+    require_window(&window, &["pill", "answer", "settings"])?;
     privacy_pause(&app, &state, paused)
 }
 
@@ -344,15 +436,28 @@ pub(crate) fn execute_panic_wipe(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<HudVisibilitySnapshot, String> {
+    // Serialize with start_listening / open_snipper so an in-flight window open
+    // cannot re-show overlays after panic finishes hiding them.
+    let _guard = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Controls unavailable.")?;
     state.work.cancel_all();
     // Drop queued audio instead of the graceful drain, which can send speech to a cloud STT.
     let _ = state.pipeline.abort_listening();
     stop_auto_watch(app, state);
     state.pipeline.clear_history();
-    if let Ok(mut chats) = state.chats.lock() {
+    let chats_snapshot = if let Ok(mut chats) = state.chats.lock() {
         chats.reset_all_sessions();
-        persist_chats(app, state, &chats, true);
-        let _ = app.emit("hud:chats-updated", &*chats);
+        let snapshot = chats.clone();
+        drop(chats);
+        Some(snapshot)
+    } else {
+        None
+    };
+    if let Some(snapshot) = chats_snapshot {
+        let _ = persist_chats(app, state, &snapshot, true);
+        let _ = app.emit("hud:chats-updated", &snapshot);
     }
     state.typer.cancel();
     // Panic also stops an update: a finished install would restart the app and show it again.
@@ -369,60 +474,84 @@ pub(crate) fn execute_panic_wipe(
 
 #[tauri::command(async)]
 pub fn panic_wipe_hud(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
 ) -> Result<HudVisibilitySnapshot, String> {
+    require_window(&window, &["pill", "answer", "settings"])?;
     execute_panic_wipe(&app, &state)
 }
 
 #[tauri::command(async)]
 pub fn toggle_click_through(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
 ) -> Result<StealthStatus, String> {
-    let updated = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.stealth.click_through = !guard.stealth.click_through;
-        guard.clone()
-    };
-    save_settings(&app, &updated)?;
-    let status = state
-        .coordinator
-        .apply_stealth_to_all(&app, &updated.stealth)?;
-    let _ = app.emit("hud:settings-updated", &updated);
-    Ok(status)
+    require_window(&window, &["pill", "answer", "onboarding"])?;
+    let saved = mutate_settings_locked(&app, &state, |s| {
+        s.stealth.click_through = !s.stealth.click_through;
+    })?;
+    state.coordinator.apply_stealth_to_all(&app, &saved.stealth)
 }
 
 #[tauri::command]
 pub fn set_pill_popover(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     expanded: bool,
 ) -> Result<(), String> {
+    require_window(&window, &["pill"])?;
     state.coordinator.set_pill_popover(&app, expanded)
 }
 
 #[tauri::command]
-pub fn set_pill_banner(app: AppHandle, state: State<AppState>, open: bool) -> Result<(), String> {
+pub fn set_pill_banner(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+    open: bool,
+) -> Result<(), String> {
+    require_window(&window, &["pill"])?;
     state.coordinator.set_pill_banner(&app, open)
 }
 
 #[tauri::command]
-pub fn open_answer_deck(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+pub fn open_answer_deck(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
+    if state.work.paused() {
+        return Err("Processing is paused. Resume before opening answers.".into());
+    }
     let gap = state.settings.lock().map(|s| s.window_gap_px).unwrap_or(10);
+    // Explicit user click on pill/answer opens the deck (and re-shows master HUD if needed).
+    if !state.coordinator.snapshot().hud_visible {
+        let stealth = state
+            .settings
+            .lock()
+            .map(|s| s.stealth.clone())
+            .unwrap_or_default();
+        state.coordinator.toggle_all_visibility(&app, &stealth)?;
+    }
     state.coordinator.open_answer_deck(&app, gap)
 }
 
 #[tauri::command]
-pub fn close_answer_deck(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+pub fn close_answer_deck(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
     state.coordinator.close_answer_deck(&app)
 }
 
-#[tauri::command]
-pub fn open_snipper(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+/// Shared implementation used by both IPC and the global Snip hotkey.
+pub(crate) fn open_snipper_inner(app: AppHandle, state: &AppState) -> Result<(), String> {
     let _guard = state
         .lifecycle
         .lock()
@@ -438,7 +567,22 @@ pub fn open_snipper(app: AppHandle, state: State<AppState>) -> Result<(), String
 }
 
 #[tauri::command]
-pub fn close_snipper(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+pub fn open_snipper(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
+    open_snipper_inner(app, &state)
+}
+
+#[tauri::command]
+pub fn close_snipper(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer", "snipper"])?;
     let stealth = state
         .settings
         .lock()
@@ -477,11 +621,16 @@ pub(crate) fn toggle_settings_surface(
 
 #[tauri::command]
 pub fn toggle_settings_window(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     open: Option<bool>,
     tab: Option<String>,
 ) -> Result<(), String> {
+    require_window(&window, &["pill", "answer", "settings", "onboarding"])?;
+    if open == Some(true) && state.work.paused() {
+        return Err("Processing is paused. Resume before opening Preferences.".into());
+    }
     if let Some(target_tab) = tab.filter(|t| !t.trim().is_empty()) {
         let _ = app.emit_to("settings", "hud:settings-tab", target_tab);
     }
@@ -489,17 +638,23 @@ pub fn toggle_settings_window(
 }
 
 #[tauri::command]
-pub fn is_settings_shortcut_registered() -> bool {
-    SETTINGS_HOTKEY_REGISTERED.load(Ordering::Acquire)
+pub fn is_settings_shortcut_registered(window: WebviewWindow) -> Result<bool, String> {
+    require_window(&window, ALL_WINDOWS)?;
+    Ok(SETTINGS_HOTKEY_REGISTERED.load(Ordering::Acquire))
 }
 
 #[tauri::command]
 pub fn set_input_focus_unlock(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     window_label: String,
     unlocked: bool,
 ) -> Result<StealthStatus, String> {
+    require_window(&window, &["pill", "answer"])?;
+    if window_label != window.label() {
+        return Err("A window can only change focus unlock for itself.".into());
+    }
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     state
         .coordinator
@@ -508,35 +663,36 @@ pub fn set_input_focus_unlock(
 
 #[tauri::command]
 pub fn begin_window_drag(window: WebviewWindow, state: State<AppState>) -> Result<(), String> {
+    require_window(&window, &["pill", "answer", "settings", "onboarding"])?;
     state.coordinator.begin_window_drag(&window)
 }
 
 #[tauri::command(async)]
 pub fn complete_onboarding(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<AppState>,
     next: AppSettings,
 ) -> Result<(), String> {
-    ai::custom_request::check_routes(&next.routes)?;
+    require_window(&window, &["onboarding"])?;
     let mut final_settings = next;
     final_settings.onboarding_completed = true;
-    replace_settings(&app, &state, &final_settings)?;
-    state.coordinator.set_window_visible(
-        &app,
-        "onboarding",
-        false,
-        false,
-        &final_settings.stealth,
-    )?;
-    let _ = state
+    let saved = replace_settings(&app, &state, &final_settings)?;
+    state
         .coordinator
-        .apply_stealth_to_all(&app, &final_settings.stealth);
-    let _ = app.emit("hud:settings-updated", &final_settings);
+        .set_window_visible(&app, "onboarding", false, false, &saved.stealth)?;
+    let _ = state.coordinator.apply_stealth_to_all(&app, &saved.stealth);
+    let _ = app.emit("hud:settings-updated", &saved);
     Ok(())
 }
 
 #[tauri::command]
-pub fn start_listening(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+pub fn start_listening(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
     let _guard = state
         .lifecycle
         .lock()
@@ -561,7 +717,12 @@ pub fn start_listening(app: AppHandle, state: State<AppState>) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn stop_listening(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+pub fn stop_listening(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["pill", "answer"])?;
     let _guard = state
         .lifecycle
         .lock()

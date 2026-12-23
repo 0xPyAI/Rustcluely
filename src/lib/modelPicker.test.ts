@@ -242,4 +242,68 @@ describe('Model picker of an AI route', () => {
     unmount(drawer);
     settingsTarget.remove();
   });
+
+  it('restores the saved model on outside pointerdown so blur change never saves filter text', async () => {
+    const ui = mountPicker('openai/gpt-oss-120b', async () => GROQ_MODELS);
+    ui.openButton.click();
+    await vi.waitFor(() => expect(ui.options()).toEqual(GROQ_MODELS));
+
+    ui.input.focus();
+    ui.input.value = 'kimi';
+    ui.input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(ui.options()).toEqual(['moonshotai/kimi-k2-instruct']);
+
+    // Click outside: pointerdown closes the list and restores the field, then blur fires change.
+    document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    flushSync();
+    expect(ui.target.querySelector('[role="listbox"]')).toBeNull();
+    expect(ui.input.value).toBe('openai/gpt-oss-120b');
+
+    ui.input.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(ui.onChange).not.toHaveBeenCalled();
+    expect(ui.input.value).toBe('openai/gpt-oss-120b');
+
+    // A later deliberate custom model edit still commits once closedByOutside was consumed.
+    ui.input.value = 'custom-model-1';
+    ui.input.dispatchEvent(new Event('input', { bubbles: true }));
+    ui.input.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(ui.onChange).toHaveBeenCalledTimes(1);
+    expect(ui.onChange).toHaveBeenCalledWith('custom-model-1');
+    ui.done();
+  });
+
+  it('navigates the open list with arrow keys and commits typed text on Enter otherwise', async () => {
+    const ui = mountPicker('openai/gpt-oss-120b', async () => GROQ_MODELS);
+    ui.input.focus();
+    ui.input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+    );
+    flushSync();
+    await vi.waitFor(() => expect(ui.options()).toHaveLength(3));
+
+    ui.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    flushSync();
+    expect(ui.input.getAttribute('aria-activedescendant')).not.toBeNull();
+    const activeId = ui.input.getAttribute('aria-activedescendant');
+    expect(document.getElementById(activeId!)?.textContent?.trim()).toBe(GROQ_MODELS[0]);
+
+    ui.input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    );
+    flushSync();
+    expect(ui.onChange).toHaveBeenCalledWith(GROQ_MODELS[0]);
+    expect(ui.target.querySelector('[role="listbox"]')).toBeNull();
+
+    ui.input.value = '  typed-by-enter  ';
+    ui.input.dispatchEvent(new Event('input', { bubbles: true }));
+    ui.input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    );
+    flushSync();
+    expect(ui.onChange).toHaveBeenLastCalledWith('typed-by-enter');
+    ui.done();
+  });
 });

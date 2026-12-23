@@ -267,6 +267,145 @@ describe('pill voice listener', () => {
     expect(count('start_listening')).toBe(1);
     expect(target.textContent).toContain('LIVE');
   });
+
+  it('serializes update_settings writes and ignores older settings-updated revisions', async () => {
+    const pending: Array<{ args?: Record<string, unknown>; resolve: (v: unknown) => void }> = [];
+    const baseRespond = tauri.respond;
+    tauri.respond = (cmd, args) => {
+      if (cmd === 'update_settings') {
+        return new Promise((resolve) => pending.push({ args, resolve }));
+      }
+      return baseRespond(cmd, args);
+    };
+    const modeBtn = () =>
+      target.querySelector('button[title="Audio channel mode: Dual / Loopback / Mic"]') as HTMLButtonElement;
+    const emitSettings = (audioSourceMode: AppSettings['audioSourceMode'], revision: number, typerWpm = 88) => {
+      emit('hud:settings-updated', {
+        ...structuredClone(backendSettings),
+        audioSourceMode,
+        typerWpm,
+        settingsRevision: revision,
+      });
+      flushSync();
+    };
+
+    modeBtn().click();
+    await settle();
+    expect(pending).toHaveLength(1);
+    modeBtn().click();
+    await settle();
+    // Second write is queued behind the first write's IPC.
+    expect(pending).toHaveLength(1);
+
+    // Write 1 saved event arrives while write 2 is queued: must not clobber optimistic write 2.
+    backendSettings.audioSourceMode = 'loopback';
+    emitSettings('loopback', 2);
+    expect(modeBtn().textContent?.trim()).toBe('MIC');
+    pending[0].resolve(STEALTH);
+    await settle();
+    expect(pending).toHaveLength(2);
+    expect((pending[1].args?.next as AppSettings).audioSourceMode).toBe('mic');
+
+    backendSettings.audioSourceMode = 'mic';
+    emitSettings('mic', 3);
+    pending[1].resolve(STEALTH);
+    await settle();
+    expect(modeBtn().textContent?.trim()).toBe('MIC');
+
+    // Stale event with lower revision is ignored.
+    emitSettings('loopback', 2);
+    await settle();
+    expect(modeBtn().textContent?.trim()).toBe('MIC');
+
+    // Non-readiness settings fields do not trigger a full bootstrap refresh.
+    const stateReadsBefore = count('get_app_state');
+    emitSettings('mic', 4, 120);
+    await settle();
+    expect(count('get_app_state')).toBe(stateReadsBefore);
+
+    // Routine visibility events do not trigger a readiness refresh either.
+    emit('hud:visibility-changed', {
+      hudVisible: true,
+      answerOpen: true,
+      settingsOpen: true,
+      snipperOpen: false,
+      onboardingOpen: false,
+      focusUnlocked: false,
+    });
+    await settle();
+    expect(count('get_app_state')).toBe(stateReadsBefore);
+
+    // Changing a readiness field (sttEngine) does trigger a refresh.
+    emit('hud:settings-updated', {
+      ...structuredClone(backendSettings),
+      audioSourceMode: 'mic',
+      sttEngine: 'groq_whisper',
+      settingsRevision: 5,
+    });
+    await settle();
+    expect(count('get_app_state')).toBeGreaterThan(stateReadsBefore);
+  });
+
+  it('coalesces overlapping readiness refreshes into one run plus one follow-up', async () => {
+    const stateCalls: Array<(v: unknown) => void> = [];
+    const baseRespond = tauri.respond;
+    tauri.respond = (cmd, args) => {
+      if (cmd === 'get_app_state') {
+        return new Promise((resolve) => stateCalls.push(resolve));
+      }
+      return baseRespond(cmd, args);
+    };
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await settle();
+    expect(stateCalls).toHaveLength(1);
+
+    const bootPayload = () => ({
+      os: 'windows',
+      voiceShortcut: 'Alt+R',
+      settings: structuredClone(backendSettings),
+      stealth: STEALTH,
+      visibility: { hudVisible: true, answerOpen: false, settingsOpen: false },
+      apiKeysConfigured: { gemini: true },
+    });
+    stateCalls[0](bootPayload());
+    await settle();
+    expect(stateCalls).toHaveLength(2);
+    stateCalls[1](bootPayload());
+    await settle();
+    expect(stateCalls).toHaveLength(2);
+  });
+
+  it('ignores mic double-clicks while a toggle IPC is in flight', async () => {
+    let releaseStart!: () => void;
+    tauri.respond = (cmd) => {
+      if (cmd === 'start_listening') return new Promise<void>((resolve) => { releaseStart = () => resolve(); });
+      return undefined;
+    };
+    const mic = () => target.querySelector(`button[title="${MIC_TITLE}"]`) as HTMLButtonElement;
+    mic().click();
+    mic().click();
+    await settle();
+    expect(count('start_listening')).toBe(1);
+    releaseStart();
+    await settle();
+    expect(target.textContent).toContain('LIVE');
+
+    let releaseStop!: () => void;
+    tauri.respond = (cmd) => {
+      if (cmd === 'stop_listening') return new Promise<void>((resolve) => { releaseStop = () => resolve(); });
+      return undefined;
+    };
+    mic().click();
+    mic().click();
+    await settle();
+    expect(count('stop_listening')).toBe(1);
+    expect(count('start_listening')).toBe(1);
+    releaseStop();
+    await settle();
+    expect(target.textContent).not.toContain('LIVE');
+  });
 });
 
 describe('offline voice setup', () => {

@@ -115,10 +115,13 @@ fn understands_language(language: &str) -> bool {
     whisper_language(language).is_none_or(|lang| lang == "en" || lang == "english")
 }
 
-/// A turn that got a caption and can still grow.
+/// A turn that got a caption and can still grow. Keyed by channel and turn
+/// sequence from `SpeechQueue` instead of guessing from identical silence prefixes.
 struct OpenTurn<S> {
-    /// All audio that went into `stream`.
-    fed: Vec<f32>,
+    source: crate::platform::traits::AudioSourceKind,
+    sequence: u64,
+    /// Number of samples already fed into `stream` (avoids storing a second copy of all PCM).
+    fed_len: usize,
     stream: S,
 }
 
@@ -134,12 +137,19 @@ impl<S> Default for OpenTurns<S> {
 }
 
 impl<S> OpenTurns<S> {
-    /// Removes and returns the open turn whose audio is the start of `samples`.
-    fn take(&mut self, samples: &[f32]) -> Option<OpenTurn<S>> {
+    /// Removes and returns the open turn for this channel and turn sequence when the
+    /// new sample count extends what was already fed.
+    fn take(
+        &mut self,
+        source: crate::platform::traits::AudioSourceKind,
+        sequence: u64,
+        samples_len: usize,
+    ) -> Option<OpenTurn<S>> {
         let index = self.turns.iter().position(|turn| {
-            !turn.fed.is_empty()
-                && turn.fed.len() <= samples.len()
-                && turn.fed[..] == samples[..turn.fed.len()]
+            turn.source == source
+                && turn.sequence == sequence
+                && turn.fed_len > 0
+                && turn.fed_len <= samples_len
         })?;
         Some(self.turns.remove(index))
     }
@@ -218,7 +228,25 @@ impl NemotronEngine {
     }
 
     /// Returns the text of a turn so far (`Caption`) or of the complete turn (`Final`).
+    /// Benchmark/one-shot entry point without channel turn identity.
     pub fn transcribe(&self, samples_16khz: &[f32], part: TurnPart) -> Result<String, String> {
+        self.transcribe_for_source(
+            crate::platform::traits::AudioSourceKind::Microphone,
+            0,
+            samples_16khz,
+            part,
+        )
+    }
+
+    /// Transcribes with explicit audio channel and turn sequence so mic and loopback
+    /// open turns never cross-match on identical silence prefixes.
+    pub fn transcribe_for_source(
+        &self,
+        source: crate::platform::traits::AudioSourceKind,
+        sequence: u64,
+        samples_16khz: &[f32],
+        part: TurnPart,
+    ) -> Result<String, String> {
         if samples_16khz.is_empty() {
             return Ok(String::new());
         }
@@ -253,11 +281,14 @@ impl NemotronEngine {
             .as_mut()
             .ok_or_else(|| "nemotron recognizer missing".to_string())?;
 
-        let (stream, fed) = match loaded.open_turns.take(samples_16khz) {
-            Some(turn) => (turn.stream, turn.fed.len()),
+        let (stream, fed_len) = match loaded
+            .open_turns
+            .take(source, sequence, samples_16khz.len())
+        {
+            Some(turn) => (turn.stream, turn.fed_len),
             None => (loaded.recognizer.create_stream()?, 0),
         };
-        stream.accept(&samples_16khz[fed..]);
+        stream.accept(&samples_16khz[fed_len..]);
         if part == TurnPart::Final {
             stream.accept(&TAIL_PADDING);
             stream.finish();
@@ -267,7 +298,9 @@ impl NemotronEngine {
         loaded.last_used = Instant::now();
         if part == TurnPart::Caption {
             loaded.open_turns.put(OpenTurn {
-                fed: samples_16khz.to_vec(),
+                source,
+                sequence,
+                fed_len: samples_16khz.len(),
                 stream,
             });
         }
@@ -279,11 +312,27 @@ impl NemotronEngine {
 mod tests {
     use super::*;
 
-    fn open(fed: &[f32], id: u32) -> OpenTurn<u32> {
+    fn open_for(
+        source: crate::platform::traits::AudioSourceKind,
+        sequence: u64,
+        fed: &[f32],
+        id: u32,
+    ) -> OpenTurn<u32> {
         OpenTurn {
-            fed: fed.to_vec(),
+            source,
+            sequence,
+            fed_len: fed.len(),
             stream: id,
         }
+    }
+
+    fn open(fed: &[f32], id: u32) -> OpenTurn<u32> {
+        open_for(
+            crate::platform::traits::AudioSourceKind::Microphone,
+            0,
+            fed,
+            id,
+        )
     }
 
     #[test]
@@ -420,36 +469,54 @@ mod tests {
     }
 
     #[test]
-    fn open_turn_continues_only_when_its_audio_starts_the_new_samples() {
+    fn open_turn_continues_only_for_matching_channel_sequence_and_length() {
+        use crate::platform::traits::AudioSourceKind::{Loopback, Microphone};
         let mut turns = OpenTurns::default();
-        turns.put(open(&[0.1, 0.2], 1));
-        assert!(turns.take(&[0.1, 0.3, 0.4]).is_none(), "different audio");
-        assert!(turns.take(&[0.1]).is_none(), "shorter than the fed audio");
-        let turn = turns.take(&[0.1, 0.2, 0.5]).expect("same start");
+        turns.put(open_for(Microphone, 7, &[0.1, 0.2], 1));
+        assert!(
+            turns.take(Loopback, 7, 3).is_none(),
+            "other channel never matches"
+        );
+        assert!(
+            turns.take(Microphone, 8, 3).is_none(),
+            "other turn sequence never matches"
+        );
+        assert!(
+            turns.take(Microphone, 7, 1).is_none(),
+            "shorter than the fed audio"
+        );
+        let turn = turns.take(Microphone, 7, 3).expect("same channel turn");
         assert_eq!(turn.stream, 1);
-        assert_eq!(turn.fed.len(), 2);
+        assert_eq!(turn.fed_len, 2);
         assert!(turns.turns.is_empty(), "a taken turn leaves the list");
     }
 
     #[test]
     fn open_turn_with_no_audio_never_matches() {
+        use crate::platform::traits::AudioSourceKind::Microphone;
         let mut turns = OpenTurns::default();
         turns.put(open(&[], 1));
-        assert!(turns.take(&[0.1]).is_none());
+        assert!(turns.take(Microphone, 0, 1).is_none());
     }
 
     #[test]
     fn open_turns_keep_one_turn_per_channel_and_drop_the_least_recently_used() {
+        use crate::platform::traits::AudioSourceKind::{Loopback, Microphone};
         let mut turns = OpenTurns::default();
-        turns.put(open(&[0.1], 1));
-        turns.put(open(&[0.2], 2));
-        // Channel 1 gets a new caption, so channel 2 is now the least recently used.
-        let one = turns.take(&[0.1, 0.11]).unwrap();
-        turns.put(open(&[0.1, 0.11], one.stream));
-        turns.put(open(&[0.3], 3));
-        assert!(turns.take(&[0.2, 0.21]).is_none(), "turn 2 was dropped");
-        assert_eq!(turns.take(&[0.1, 0.11, 0.12]).unwrap().stream, 1);
-        assert_eq!(turns.take(&[0.3, 0.31]).unwrap().stream, 3);
+        turns.put(open_for(Microphone, 0, &[0.0, 0.0], 1));
+        turns.put(open_for(Loopback, 0, &[0.0, 0.0], 2));
+        // Identical silence prefixes never cross channels; loopback keeps its own stream id 2.
+        let loop_turn = turns.take(Loopback, 0, 3).expect("loopback turn");
+        assert_eq!(loop_turn.stream, 2);
+        turns.put(open_for(Loopback, 0, &[0.0, 0.0, 0.1], loop_turn.stream));
+        // Mic sequence advances after final: old sequence 0 is gone and sequence 1 is distinct.
+        turns.put(open_for(Microphone, 1, &[0.0, 0.0], 3));
+        assert!(
+            turns.take(Microphone, 0, 3).is_none(),
+            "sequence 0 already replaced"
+        );
+        assert_eq!(turns.take(Loopback, 0, 4).unwrap().stream, 2);
+        assert_eq!(turns.take(Microphone, 1, 3).unwrap().stream, 3);
     }
 
     /// Reads the PCM data of a 16-bit mono WAV file.

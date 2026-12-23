@@ -57,6 +57,8 @@ namespace CaptureGuard
 }
 
 $script:CaptureGuardRoot = $PSScriptRoot
+$script:CaptureGuardHashCache = @{}
+$script:CaptureGuardKnownBadCache = @{}
 
 $script:WdaNone = [uint32]0
 $script:WdaMonitor = [uint32]1
@@ -80,10 +82,21 @@ function Get-CaptureGuardKnownBad {
 
     if (-not $Path) { $Path = Join-Path $script:CaptureGuardRoot 'known-bad.json' }
 
+    $fileItem = $null
+    try { $fileItem = Get-Item -LiteralPath $Path -ErrorAction Stop } catch { $fileItem = $null }
+    $cacheKey = if ($null -ne $fileItem) {
+        '{0}|{1}|{2}' -f $fileItem.FullName.ToLowerInvariant(), $fileItem.LastWriteTimeUtc.Ticks, $fileItem.Length
+    } else {
+        '{0}|0|0' -f $Path.ToLowerInvariant()
+    }
+    if ($script:CaptureGuardKnownBadCache.ContainsKey($cacheKey)) {
+        return $script:CaptureGuardKnownBadCache[$cacheKey]
+    }
+
     $names = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $hashes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-    if (Test-Path -LiteralPath $Path) {
+    if ($null -ne $fileItem -and (Test-Path -LiteralPath $Path)) {
         $json = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
         if ($json.PSObject.Properties.Name -contains 'names') {
             foreach ($name in $json.names) { [void]$names.Add([string]$name) }
@@ -93,11 +106,40 @@ function Get-CaptureGuardKnownBad {
         }
     }
 
-    [pscustomobject]@{
+    $blockList = [pscustomobject]@{
         Path   = $Path
         Names  = $names
         Sha256 = $hashes
     }
+    $script:CaptureGuardKnownBadCache[$cacheKey] = $blockList
+    return $blockList
+}
+
+function Select-CaptureGuardVictims {
+    <#
+    .SYNOPSIS
+    Select unique victim processes eligible for Watch -Kill.
+    .DESCRIPTION
+    By default only known hashes or known names qualify. Pass -AllowAnyHidden to
+    also stop any capture-excluded (HiddenFromCapture) window above the score
+    threshold. ExcludeProcessId (the guard process itself) is never selected.
+    #>
+    [CmdletBinding()]
+    param(
+        [object[]]$Report,
+        [int]$MinimumScore = 40,
+        [uint32]$ExcludeProcessId = 0,
+        [switch]$AllowAnyHidden
+    )
+
+    if ($null -eq $Report) { return @() }
+    $filtered = @($Report | Where-Object {
+        $null -ne $_ -and
+        [uint32]$_.ProcessId -ne $ExcludeProcessId -and
+        [int]$_.Score -ge $MinimumScore -and
+        ($_.KnownHash -or $_.KnownName -or ($AllowAnyHidden -and $_.HiddenFromCapture))
+    } | Sort-Object -Property ProcessId -Unique)
+    return $filtered
 }
 
 function Get-CaptureGuardWindowReport {
@@ -114,8 +156,10 @@ function Get-CaptureGuardWindowReport {
         $KnownBad = Get-CaptureGuardKnownBad
     }
 
+    if ($script:CaptureGuardHashCache.Count -gt 2000) {
+        $script:CaptureGuardHashCache.Clear()
+    }
     $pathCache = @{}
-    $hashCache = @{}
     $results = New-Object System.Collections.Generic.List[object]
 
     foreach ($hWnd in [CaptureGuard.Native]::TopLevelWindows()) {
@@ -155,10 +199,26 @@ function Get-CaptureGuardWindowReport {
         if ($null -ne $processPath -and $processPath.Length -gt 0) {
             $key = $processPath.ToLowerInvariant()
             if (-not $pathCache.ContainsKey($key)) {
-                $pathCache[$key] = $true
-                try { $hashCache[$key] = (Get-FileHash -LiteralPath $processPath -Algorithm SHA256).Hash } catch { $hashCache[$key] = $null }
+                $resolvedHash = $null
+                $fileInfo = $null
+                try { $fileInfo = Get-Item -LiteralPath $processPath -ErrorAction Stop } catch { $fileInfo = $null }
+                if ($null -ne $fileInfo) {
+                    $cached = $null
+                    if ($script:CaptureGuardHashCache.ContainsKey($key)) { $cached = $script:CaptureGuardHashCache[$key] }
+                    if ($null -ne $cached -and $cached.Size -eq $fileInfo.Length -and $cached.MTime -eq $fileInfo.LastWriteTimeUtc.Ticks) {
+                        $resolvedHash = $cached.Hash
+                    } else {
+                        try { $resolvedHash = (Get-FileHash -LiteralPath $processPath -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $resolvedHash = $null }
+                        $script:CaptureGuardHashCache[$key] = @{
+                            Size  = $fileInfo.Length
+                            MTime = $fileInfo.LastWriteTimeUtc.Ticks
+                            Hash  = $resolvedHash
+                        }
+                    }
+                }
+                $pathCache[$key] = $resolvedHash
             }
-            $hash = $hashCache[$key]
+            $hash = $pathCache[$key]
         }
 
         $hidden = $affinity -eq $script:WdaExcludeFromCapture

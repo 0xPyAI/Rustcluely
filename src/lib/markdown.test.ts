@@ -68,6 +68,23 @@ describe('renderAssistantMarkdown', () => {
     expect(res.html).toContain('Before');
     expect(res.html).toContain('After');
     expect(res.html).not.toContain('APP_MATH_TOKEN_');
+    expect(res.html).not.toContain('MATH_');
     expect(res.html.match(/Before/g)?.length).toBe(1);
+  });
+
+  it('keeps dollar currency ranges literal while rendering LaTeX math', () => {
+    const res = renderAssistantMarkdown('Costs $10-$20 or $50-$100, and complexity is $O(n \\log n)$.');
+    expect(res.html).toContain('$10-$20');
+    expect(res.html).toContain('$50-$100');
+    expect(res.html).toContain('katex');
+    expect(res.html).not.toContain('MATH_');
+  });
+
+  it('does not substitute math-looking token text already present in user content', () => {
+    const literal = 'APP_MATH_TOKEN_0_END and MATH_deadbeef_0_END';
+    const res = renderAssistantMarkdown(`${literal}\n\nMath: $x^2$`);
+    expect(res.html).toContain('APP_MATH_TOKEN_0_END');
+    expect(res.html).toContain('MATH_deadbeef_0_END');
+    expect(res.html).toContain('katex');
   });
 });

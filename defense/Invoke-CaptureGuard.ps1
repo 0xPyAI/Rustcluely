@@ -5,8 +5,10 @@ Find or stop windows that hide from screen capture.
 
 .DESCRIPTION
 Scan mode prints every visible top-level window whose suspicion score reaches
--MinimumScore. Watch mode repeats the scan. -Kill stops a matching process when
-the window hides from capture or the binary matches known-bad.json.
+-MinimumScore. Watch mode repeats the scan. -Kill (Watch mode only) stops a
+process when its window reaches the threshold and matches known-bad.json by
+hash or name. Pass -AllowAnyHiddenKill to also stop any capture-excluded window
+above the threshold.
 
 .EXAMPLE
 .\Invoke-CaptureGuard.ps1
@@ -22,13 +24,17 @@ param(
     [ValidateSet('Scan', 'Watch')]
     [string]$Mode = 'Scan',
 
+    [ValidateRange(1, 86400)]
     [int]$IntervalSeconds = 2,
 
+    [ValidateRange(0, 86400)]
     [int]$DurationSeconds = 0,
 
     [int]$MinimumScore = 40,
 
     [switch]$Kill,
+
+    [switch]$AllowAnyHiddenKill,
 
     [switch]$Yes,
 
@@ -43,6 +49,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($Mode -eq 'Scan' -and $Kill) { throw '-Kill is only allowed with -Mode Watch.' }
+if ($Mode -eq 'Watch' -and $AsJson) { throw '-AsJson is only supported with -Mode Scan.' }
 
 . (Join-Path $PSScriptRoot 'CaptureGuard.ps1')
 
@@ -81,11 +90,7 @@ function Invoke-CaptureGuardCycle {
     }
 
     if ($Kill) {
-        $victims = @($selected | Where-Object {
-            $_.ProcessId -ne $PID -and
-            ($_.HiddenFromCapture -or $_.KnownHash -or $_.KnownName) -and
-            $_.Score -ge $MinimumScore
-        } | Sort-Object -Property ProcessId -Unique)
+        $victims = @(Select-CaptureGuardVictims -Report $selected -MinimumScore $MinimumScore -ExcludeProcessId ([uint32]$PID) -AllowAnyHidden:$AllowAnyHiddenKill)
 
         foreach ($victim in $victims) {
             $label = '{0} (pid {1})' -f $victim.ProcessName, $victim.ProcessId

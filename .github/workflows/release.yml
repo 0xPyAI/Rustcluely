@@ -1,14 +1,12 @@
 name: Release Rustcluely for Windows
 
+# Tag pushes matching v* build, verify, attest and publish a GitHub release.
+# Manual workflow_dispatch builds and uploads workflow artifacts without publishing.
+
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: Build packages without publishing a GitHub release
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -22,9 +20,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -59,6 +55,10 @@ jobs:
           workspaces: src-tauri
           shared-key: rustcluely-release-packages-windows-x64
 
+      - name: Verify local vendor patches
+        shell: pwsh
+        run: .\scripts\verify-vendor-patches.ps1
+
       - run: npm ci
       - run: npm audit --audit-level=high
       - run: npm run check
@@ -89,6 +89,9 @@ jobs:
           RUSTCLUELY_SIGN_PFX_PASSWORD: ${{ secrets.RUSTCLUELY_SIGN_PFX_PASSWORD }}
           RUSTCLUELY_SIGN_THUMBPRINT: ${{ vars.RUSTCLUELY_SIGN_THUMBPRINT }}
         run: .\scripts\verify-package.ps1
+      - name: Verify normal and neutral install modes
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-install-modes.ps1
 
       - name: Prepare signed update manifest
         if: github.ref_type == 'tag' && vars.TAURI_SIGNING_PUBLIC_KEY != ''
@@ -113,14 +116,6 @@ jobs:
           } | ConvertTo-Json -Depth 4
           $manifest | Set-Content -LiteralPath release-artifacts/latest.json -Encoding utf8NoBOM
 
-      - name: Attest build provenance
-        if: github.ref_type == 'tag' && !inputs.dry_run
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
-        with:
-          subject-path: |
-            release-artifacts/Rustcluely_*_x64-setup.exe
-            release-artifacts/Rustcluely_*_x64-portable.zip
-
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rustcluely-windows-x64
@@ -128,8 +123,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  publish-release:
+    needs: build-windows
+    runs-on: windows-latest
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rustcluely-windows-x64
+          path: release-artifacts
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            release-artifacts/Rustcluely_*_x64-setup.exe
+            release-artifacts/Rustcluely_*_x64-portable.zip
+
       - name: Publish GitHub release
-        if: github.ref_type == 'tag' && !inputs.dry_run
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}

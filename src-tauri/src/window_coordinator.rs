@@ -102,28 +102,42 @@ fn per_window_stealth_config(label: &str, config: &StealthConfig) -> StealthConf
 #[derive(Default)]
 pub struct WindowCoordinator {
     state: Mutex<CoordinatorState>,
-    stealth_status: Mutex<Option<StealthStatus>>,
+    /// Last OS-verified stealth status per window label. Only windows that applied
+    /// cleanly are recorded, so failed windows are never reported as protected.
+    verified_stealth: Mutex<std::collections::BTreeMap<String, StealthStatus>>,
 }
 
 impl WindowCoordinator {
-    fn remember_stealth_status(&self, status: &StealthStatus) {
-        if let Ok(mut guard) = self.stealth_status.lock() {
-            *guard = Some(status.clone());
+    fn record_verified_stealth(&self, label: &str, status: Option<StealthStatus>) {
+        if let Ok(mut guard) = self.verified_stealth.lock() {
+            match status {
+                Some(st) => {
+                    guard.insert(label.to_string(), st);
+                }
+                None => {
+                    guard.remove(label);
+                }
+            }
         }
     }
 
-    /// Returns the last OS-verified stealth status. Before the first apply,
-    /// falls back to the configured capability details.
+    fn verified_for(&self, label: &str) -> Option<StealthStatus> {
+        self.verified_stealth
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(label).cloned())
+    }
+
+    /// Returns the last OS-verified pill stealth status. Before a verified apply,
+    /// reports `capture_excluded: false` rather than echoing requested settings.
     pub fn current_stealth_status(&self, config: &StealthConfig) -> StealthStatus {
-        if let Ok(guard) = self.stealth_status.lock()
-            && let Some(status) = guard.as_ref()
-        {
-            return status.clone();
+        if let Some(status) = self.verified_for("pill") {
+            return status;
         }
         let mut status = platform::current_stealth_status();
+        status.capture_excluded = false;
         status.non_activating = config.non_activating;
-        status.capture_excluded = config.exclude_from_capture;
-        status.layered_stripped = config.opaque_mode || !config.click_through;
+        status.summary = "Capture protection not verified yet".to_string();
         status
     }
 
@@ -168,15 +182,20 @@ impl WindowCoordinator {
         app: &AppHandle,
         settings: &AppSettings,
     ) -> Result<StealthStatus, String> {
-        let mut pill_status: Option<StealthStatus> = None;
-
+        // Apply stealth to EVERY window independently. Never abort the loop with `?`
+        // on one window's error, which would leave later windows unprotected.
+        let mut failed_labels: Vec<&'static str> = Vec::new();
         for label in ALL_OVERLAY_LABELS {
             if let Some(win) = app.get_webview_window(label) {
                 let allow_focus = label == "settings" || label == "onboarding";
                 let per_win = per_window_stealth_config(label, &settings.stealth);
-                let st = apply_window_stealth_state(&win, &per_win, allow_focus)?;
-                if label == "pill" {
-                    pill_status = Some(st);
+                match apply_window_stealth_state(&win, &per_win, allow_focus) {
+                    Ok(st) => self.record_verified_stealth(label, Some(st)),
+                    Err(err) => {
+                        warn!(window = label, error = %err, "stealth apply failed for window");
+                        self.record_verified_stealth(label, None);
+                        failed_labels.push(label);
+                    }
                 }
             }
         }
@@ -203,8 +222,13 @@ impl WindowCoordinator {
             show_focused_window(&onboarding, &settings.stealth)?;
         }
 
-        let latest = pill_status.unwrap_or_else(platform::current_stealth_status);
-        self.remember_stealth_status(&latest);
+        let mut latest = self.current_stealth_status(&settings.stealth);
+        if !failed_labels.is_empty() {
+            latest.summary = format!(
+                "Screen-share hiding unconfirmed on: {}",
+                failed_labels.join(", ")
+            );
+        }
         Ok(latest)
     }
 
@@ -225,7 +249,7 @@ impl WindowCoordinator {
         config: &StealthConfig,
     ) -> Result<StealthStatus, String> {
         let snap = self.snapshot();
-        let mut pill_status: Option<StealthStatus> = None;
+        let mut failed_labels: Vec<&'static str> = Vec::new();
         for label in ALL_OVERLAY_LABELS {
             if let Some(win) = app.get_webview_window(label) {
                 let window_focus_allowed = label == "settings"
@@ -233,14 +257,25 @@ impl WindowCoordinator {
                     || (label == "snipper" && snap.snipper_open)
                     || (snap.focus_unlocked && label == "answer");
                 let per_win = per_window_stealth_config(label, config);
-                let st = apply_window_stealth_state(&win, &per_win, window_focus_allowed)?;
-                if label == "pill" {
-                    pill_status = Some(st);
+                match apply_window_stealth_state(&win, &per_win, window_focus_allowed) {
+                    Ok(st) => self.record_verified_stealth(label, Some(st)),
+                    Err(err) => {
+                        warn!(window = label, error = %err, "stealth apply failed for window");
+                        self.record_verified_stealth(label, None);
+                        failed_labels.push(label);
+                    }
                 }
             }
         }
-        let latest = pill_status.unwrap_or_else(platform::current_stealth_status);
-        self.remember_stealth_status(&latest);
+        let mut latest = self.current_stealth_status(config);
+        if !failed_labels.is_empty() {
+            let failed_text = failed_labels.join(", ");
+            latest.summary = format!("Screen-share hiding unconfirmed on: {failed_text}");
+            let message = format!(
+                "Screen-share hiding could not be confirmed on: {failed_text}. Do not share your screen until fixed."
+            );
+            let _ = app.emit("hud:feature-error", &message);
+        }
         let _ = app.emit("hud:stealth-changed", &latest);
         Ok(latest)
     }
@@ -527,11 +562,13 @@ impl WindowCoordinator {
             width_physical,
             answer_h_physical,
         )?;
-        show_no_activate(&answer, true)?;
+        let master_visible = self.state.lock().map(|g| g.hud_visible).unwrap_or(false);
+        if master_visible {
+            show_no_activate(&answer, true)?;
+        }
 
         if let Ok(mut guard) = self.state.lock() {
             guard.answer_open = true;
-            guard.hud_visible = true;
         }
         self.emit_visibility(app);
         Ok(())
@@ -621,10 +658,21 @@ impl WindowCoordinator {
         focus: bool,
         stealth: &StealthConfig,
     ) -> Result<(), String> {
+        if !ALL_OVERLAY_LABELS.contains(&label) {
+            return Err(format!("window `{label}` not found"));
+        }
         let win = app
             .get_webview_window(label)
             .ok_or_else(|| format!("window `{label}` not found"))?;
         if visible {
+            // Keep `hud_visible` meaningful: when master HUD is re-opened by showing a
+            // child window, show the pill together so visible state matches snapshot.
+            if label != "pill"
+                && !self.snapshot().hud_visible
+                && let Some(pill) = app.get_webview_window("pill")
+            {
+                let _ = show_no_activate(&pill, true);
+            }
             if label == "onboarding" {
                 let _ = win.center();
             } else if label == "settings" {
@@ -649,7 +697,7 @@ impl WindowCoordinator {
                 show_no_activate(&win, true)?;
             }
         } else {
-            if matches!(label, "snipper" | "answer") {
+            if matches!(label, "snipper" | "answer" | "pill") {
                 set_focusable_flag(&win, false);
             }
             hide_instant(&win)?;
@@ -660,6 +708,7 @@ impl WindowCoordinator {
                 "settings" => guard.settings_open = visible,
                 "snipper" => guard.snipper_open = visible,
                 "onboarding" => guard.onboarding_open = visible,
+                "pill" => guard.hud_visible = visible,
                 _ => {}
             }
             if visible {
@@ -682,15 +731,22 @@ impl WindowCoordinator {
         settings: &AppSettings,
         unlocked: bool,
     ) -> Result<StealthStatus, String> {
-        set_focus_unlock_flag(unlocked);
-        if let Ok(mut guard) = self.state.lock() {
-            guard.focus_unlocked = unlocked;
+        if !ALL_OVERLAY_LABELS.contains(&label) {
+            return Err(format!("window `{label}` not found"));
         }
         let win = app
             .get_webview_window(label)
             .ok_or_else(|| format!("window `{label}` not found"))?;
         let per_win = per_window_stealth_config(label, &settings.stealth);
+        // Apply OS styles first, then update tracked flags only on success.
         let status = apply_window_stealth_state(&win, &per_win, unlocked)?;
+        set_focus_unlock_flag(unlocked);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.focus_unlocked =
+                unlocked || guard.settings_open || guard.onboarding_open || guard.snipper_open;
+            set_focus_unlock_flag(guard.focus_unlocked);
+        }
+        self.record_verified_stealth(label, Some(status.clone()));
         if unlocked {
             let _ = focus_window_synced(&win);
         }
@@ -821,17 +877,15 @@ async fn watch_popover_outside_interaction(
                 return;
             }
             if let Some(pill_win) = app_clone.get_webview_window("pill") {
-                let scale = pill_win.scale_factor().unwrap_or(1.0);
-                let w = (f64::from(PILL_WIDTH_LOGICAL) * scale).round() as i32;
-                let logical_h = if PILL_BANNER_OPEN.load(Ordering::Acquire) {
-                    PILL_HEIGHT_BANNER
-                } else {
-                    PILL_HEIGHT_COLLAPSED
-                };
-                let h = (f64::from(logical_h) * scale).round() as i32;
-                if let Ok(pos) = pill_win.outer_position() {
-                    let _ = set_rect_no_activate(&pill_win, pos.x, pos.y, w, h);
+                // Clear tracked popover state too, so later `sync_pill_height` calls
+                // do not re-expand a popover that already collapsed.
+                let managed = app_clone.state::<crate::AppState>();
+                {
+                    if let Ok(mut guard) = managed.coordinator.state.lock() {
+                        guard.pill_popover_open = false;
+                    }
                 }
+                let _ = managed.coordinator.sync_pill_height(&pill_win);
             }
         });
     }
@@ -942,18 +996,29 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_remembers_verified_stealth_status() {
+    fn coordinator_remembers_verified_stealth_status_and_stays_honest_before_apply() {
         let coordinator = WindowCoordinator::default();
+        let before = coordinator.current_stealth_status(&StealthConfig::default());
+        assert!(
+            !before.capture_excluded,
+            "unverified default must not claim capture exclusion"
+        );
         let status = StealthStatus {
             capture_excluded: false,
             non_activating: true,
             layered_stripped: true,
             summary: "compatibility test".to_string(),
         };
-        coordinator.remember_stealth_status(&status);
+        coordinator.record_verified_stealth("pill", Some(status.clone()));
         assert_eq!(
             coordinator.current_stealth_status(&StealthConfig::default()),
             status
+        );
+        coordinator.record_verified_stealth("pill", None);
+        assert!(
+            !coordinator
+                .current_stealth_status(&StealthConfig::default())
+                .capture_excluded
         );
     }
 }

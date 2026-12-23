@@ -47,6 +47,7 @@
       advanced?: CustomAdvanced
     ) => Promise<string[]>;
     onTestRoute?: (route: ProviderRoute, key?: string) => Promise<RouteTestReport>;
+    onKeyStatus?: (message: string | null, error?: boolean, autoClearMs?: number) => void;
     commit: (next: AppSettings) => void;
   }
 
@@ -62,11 +63,29 @@
     onVerifyKey,
     onListModels,
     onTestRoute,
+    onKeyStatus,
     commit,
   }: Props = $props();
 
   let verifyingProvider = $state<string | null>(null);
   let routeTests = $state<Record<string, { ok: boolean; text: string }>>({});
+  let keyEditSeq = $state(0);
+  let testSeq = 0;
+
+  function reportKeyStatus(message: string | null, error = false, autoClearMs?: number) {
+    if (onKeyStatus) {
+      onKeyStatus(message, error, autoClearMs);
+    } else {
+      keyStatusError = error;
+      keyStatus = message;
+    }
+  }
+
+  function clearMatchingKeyInputs(raw: string) {
+    for (const key of Object.keys(keyInputs)) {
+      if ((keyInputs[key] ?? '').trim() === raw) keyInputs[key] = '';
+    }
+  }
 
   // Advanced values of the Custom route as the form shows them. Only values without errors go
   // into `draft` and settings.json, because the app refuses to save the others.
@@ -125,7 +144,10 @@
   }
 
   // A valid edit that did not get its change event (the drawer closed first) is still saved.
-  onDestroy(() => commitAdvanced());
+  onDestroy(() => {
+    testSeq += 1;
+    commitAdvanced();
+  });
 
   $effect(() => {
     const saved = normalizeCustomAdvanced(
@@ -139,10 +161,10 @@
   });
 
   async function testKeyInput(provider: LlmProviderId, label: string, baseUrl?: string) {
-    if (!onVerifyKey) return;
+    if (!onVerifyKey || verifyingProvider !== null) return;
+    const runId = ++testSeq;
     verifyingProvider = provider;
-    keyStatusError = false;
-    keyStatus = `Testing ${label}...`;
+    reportKeyStatus(`Testing ${label}...`, false);
     let typed: string | undefined = (keyInputs[provider] ?? '').trim() || undefined;
     let verified = false;
     try {
@@ -150,31 +172,35 @@
         provider === 'custom'
           ? await onVerifyKey(provider, typed, baseUrl, draftAdvanced())
           : await onVerifyKey(provider, typed, baseUrl);
+      if (runId !== testSeq) return;
       verified = true;
       if (typed) {
-        await onSaveKey(provider, typed);
-        if (keyInputs[provider]?.trim() === typed) keyInputs[provider] = '';
+        const savedKey = typed;
+        await onSaveKey(provider, savedKey);
+        if (runId !== testSeq) return;
+        if (keyInputs[provider]?.trim() === savedKey) clearMatchingKeyInputs(savedKey);
       }
-      keyStatusError = false;
-      keyStatus = okMsg;
+      reportKeyStatus(okMsg, false);
     } catch (err) {
-      keyStatusError = true;
-      keyStatus = `${label}: ${err instanceof Error ? err.message : String(err)}`;
+      if (runId !== testSeq) return;
+      reportKeyStatus(`${label}: ${err instanceof Error ? err.message : String(err)}`, true);
     }
     try {
       const routeOk = await testRoute(provider, typed);
+      if (runId !== testSeq) return;
       if (!verified && routeOk && typed) {
-        await onSaveKey(provider, typed);
-        if (keyInputs[provider]?.trim() === typed) keyInputs[provider] = '';
-        keyStatusError = false;
-        keyStatus = `${label} chat verified and key saved`;
+        const savedKey = typed;
+        await onSaveKey(provider, savedKey);
+        if (runId !== testSeq) return;
+        if (keyInputs[provider]?.trim() === savedKey) clearMatchingKeyInputs(savedKey);
+        reportKeyStatus(`${label} chat verified and key saved`, false);
       }
     } catch (err) {
-      keyStatusError = true;
-      keyStatus = err instanceof Error ? err.message : String(err);
+      if (runId !== testSeq) return;
+      reportKeyStatus(err instanceof Error ? err.message : String(err), true);
     } finally {
       typed = undefined;
-      verifyingProvider = null;
+      if (runId === testSeq) verifyingProvider = null;
     }
   }
 
@@ -212,7 +238,7 @@
             await onRemoveKey?.(id);
             keyInputs[id] = '';
             delete routeTests[id];
-            keyStatus = null;
+            reportKeyStatus(null);
           } : undefined}
         />
         <div class="space-y-2.5">
@@ -259,7 +285,7 @@
                 <ModelPicker
                   value={route.model}
                   providerName={preset?.name ?? route.provider}
-                  listSource={`${route.baseUrl ?? ''}|${hasStoredKey}${route.provider === 'custom' ? `|${JSON.stringify(formAdvanced())}` : ''}`}
+                  listSource={`${route.baseUrl ?? ''}|${hasStoredKey}|${keyEditSeq}${route.provider === 'custom' ? `|${JSON.stringify(formAdvanced())}` : ''}`}
                   loadModels={onListModels
                     ? async () =>
                         route.provider === 'custom'
@@ -292,12 +318,13 @@
                         commit(next);
                       }}
                       placeholder="Base URL"
+                      aria-label="{preset?.name ?? route.provider} Base URL"
                       class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-emerald-400/50"
                     />
                     {#if route.provider === 'ollama' && onVerifyKey}
                       <button
                         type="button"
-                        disabled={verifyingProvider === route.provider}
+                        disabled={verifyingProvider !== null}
                         onclick={() => void testKeyInput(route.provider, preset?.name ?? route.provider, route.baseUrl)}
                         title="Checks the key, then sends one short prompt with this route's model"
                         class="rounded-lg bg-white/10 hover:bg-cyan-500/25 disabled:opacity-40 px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
@@ -325,11 +352,15 @@
                       type="password"
                       value={keyInputs[route.provider] ?? ''}
                       disabled={draft.localOnly}
-                      oninput={(e) => (keyInputs[route.provider] = e.currentTarget.value)}
+                      oninput={(e) => {
+                        keyInputs[route.provider] = e.currentTarget.value;
+                        keyEditSeq += 1;
+                      }}
                       onkeydown={(e) => {
                         if (e.key === 'Enter') saveKeyInput(route.provider, preset?.name ?? route.provider);
                       }}
                       placeholder={hasStoredKey ? '•••••••••••• (enter new to replace)' : 'Paste API Key'}
+                      aria-label="{preset?.name ?? route.provider} API Key"
                       class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-400/50"
                     />
                     <button
@@ -343,7 +374,7 @@
                     {#if onVerifyKey}
                       <button
                         type="button"
-                        disabled={verifyingProvider === route.provider}
+                        disabled={verifyingProvider !== null}
                         onclick={() => void testKeyInput(route.provider, preset?.name ?? route.provider, route.baseUrl)}
                         title="Checks the key, then sends one short prompt with this route's model"
                         class="rounded-lg bg-white/10 hover:bg-cyan-500/25 disabled:opacity-40 px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
@@ -360,11 +391,15 @@
                     type="password"
                     value={keyInputs.custom ?? ''}
                     disabled={draft.localOnly}
-                    oninput={(e) => (keyInputs.custom = e.currentTarget.value)}
+                    oninput={(e) => {
+                      keyInputs.custom = e.currentTarget.value;
+                      keyEditSeq += 1;
+                    }}
                     onkeydown={(e) => {
                       if (e.key === 'Enter') saveKeyInput('custom', 'OpenAI-Compatible');
                     }}
                     placeholder={hasStoredKey ? '•••••••••••• (enter new to replace)' : customKeyPlaceholder()}
+                    aria-label="Custom API Key"
                     class="flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-400/50"
                   />
                   <button
@@ -378,7 +413,7 @@
                   {#if onVerifyKey}
                     <button
                       type="button"
-                      disabled={verifyingProvider === 'custom'}
+                      disabled={verifyingProvider !== null}
                       onclick={() => void testKeyInput('custom', 'OpenAI-Compatible', route.baseUrl)}
                       title="Checks the key, then sends one short prompt with this route's model"
                       class="rounded-lg bg-white/10 hover:bg-cyan-500/25 disabled:opacity-40 px-2 py-1.5 text-[11px] text-slate-200 cursor-pointer"
@@ -496,7 +531,7 @@
                       <p class="text-[10px] leading-snug text-rose-300">{advancedErrors.headerList}</p>
                     {/if}
                     <p class="text-[10px] text-slate-400">
-                      Saved as plain text in settings.json. Put secrets in the API key field.
+                      Saved in settings protected for this Windows user. Put account secrets in the API key field.
                     </p>
 
                     <span class="text-[11px] text-slate-300">Extra body JSON</span>

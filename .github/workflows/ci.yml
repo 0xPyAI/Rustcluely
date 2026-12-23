@@ -49,12 +49,18 @@ jobs:
       - name: Check formatting
         working-directory: src-tauri
         run: cargo fmt --all --check
+      - name: Verify local vendor patches
+        shell: pwsh
+        run: .\scripts\verify-vendor-patches.ps1
       - name: Clippy
         working-directory: src-tauri
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
+        run: cargo clippy --locked --all-targets --features stealth-test-hook -- -D warnings
+      - name: Test (with stealth-test-hook)
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked --features stealth-test-hook
+      - name: Run disposable credential store test
+        working-directory: src-tauri
+        run: cargo test --locked windows_disposable_credential_round_trip -- --ignored
 
   package:
     runs-on: windows-latest

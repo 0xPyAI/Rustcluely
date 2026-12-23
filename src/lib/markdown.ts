@@ -10,7 +10,21 @@ export interface MarkdownRenderOptions {
   stripCodeBlocksToSidebar?: boolean;
 }
 
-const MATH_TOKEN_PREFIX = 'APP_MATH_TOKEN_';
+let mathTokenFallbackCounter = 0;
+
+function randomSuffix(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(12);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    // Fall back to Math.random when crypto is unavailable.
+  }
+  mathTokenFallbackCounter += 1;
+  return `${Math.random().toString(36).slice(2)}${mathTokenFallbackCounter.toString(36)}`;
+}
 
 function escapeHtml(raw: string): string {
   return raw
@@ -45,7 +59,10 @@ function renderLatexExpression(expr: string, displayMode: boolean): string {
 /**
  * Extracts LaTeX spans outside fenced and inline code so Marked never mangles underscores or asterisks.
  */
-function protectMathSegments(markdown: string): {
+function protectMathSegments(
+  markdown: string,
+  tokenPrefix: string
+): {
   text: string;
   placeholders: string[];
 } {
@@ -53,7 +70,7 @@ function protectMathSegments(markdown: string): {
   const stash = (expr: string, displayMode: boolean) => {
     const idx = placeholders.length;
     placeholders.push(renderLatexExpression(expr, displayMode));
-    return `${MATH_TOKEN_PREFIX}${idx}_END`;
+    return `${tokenPrefix}${idx}_END`;
   };
 
   // Split by fenced code blocks and inline code spans first so `$HOME` / `$1` stay literal.
@@ -67,7 +84,7 @@ function protectMathSegments(markdown: string): {
       let out = segment.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr: string) => stash(expr, true));
       out = out.replace(/\\\[([\s\S]+?)\\\]/g, (_, expr: string) => stash(expr, true));
       out = out.replace(/\\\((.+?)\\\)/g, (_, expr: string) => stash(expr, false));
-      out = out.replace(/(?<!\\)\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g, (_, expr: string) =>
+      out = out.replace(/(?<!\\)\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$(?!\d)/g, (_, expr: string) =>
         stash(expr, false)
       );
       return out;
@@ -89,7 +106,8 @@ export function renderAssistantMarkdown(
   }
 
   const codeBlocks: Array<{ language: string; code: string }> = [];
-  const { text, placeholders } = protectMathSegments(source);
+  const tokenPrefix = `MATH_${randomSuffix()}_`;
+  const { text, placeholders } = protectMathSegments(source, tokenPrefix);
 
   const renderer = new Renderer();
   renderer.html = ({ text: rawHtml }) => escapeHtml(rawHtml);
@@ -134,7 +152,7 @@ export function renderAssistantMarkdown(
 
   let html = parser.parse(text) as string;
   placeholders.forEach((renderedMath, idx) => {
-    html = html.replaceAll(`${MATH_TOKEN_PREFIX}${idx}_END`, () => renderedMath);
+    html = html.replaceAll(`${tokenPrefix}${idx}_END`, () => renderedMath);
   });
 
   return { html, codeBlocks };

@@ -92,6 +92,7 @@ function Test-InstallCleanBefore {
 
 $script:normalRan = $false
 $script:neutralRan = $false
+$script:neutralUpdateRan = $false
 try {
     Test-InstallCleanBefore
 
@@ -107,6 +108,11 @@ try {
         (Get-LnkTarget (Join-Path $startMenuPrograms $productShortcut))
     )
     Check (@($normalShortcutTargets | Where-Object { Test-PathEquals $_ $normalLauncher }).Count -eq 2) 'normal shortcuts point to HostLauncher.exe'
+    $normalMarker = Get-ItemProperty -LiteralPath 'HKCU:\Software\RuntimeHost' -ErrorAction SilentlyContinue
+    $normalMarkerOk = $null -ne $normalMarker -and
+        ($null -ne $normalMarker.PSObject.Properties['Neutral']) -and $normalMarker.Neutral -eq 0 -and
+        ($null -ne $normalMarker.PSObject.Properties['AppDir']) -and (Test-PathEquals ([string]$normalMarker.AppDir) $normalDir)
+    Check $normalMarkerOk 'normal install writes marker Neutral=0 and AppDir'
     $normalUninstall = Join-Path $normalDir 'uninstall.exe'
     if (Test-Path -LiteralPath $normalUninstall) {
         $uninstallNormal = Start-Process -FilePath $normalUninstall -ArgumentList @('/S') -Wait -PassThru
@@ -119,6 +125,7 @@ try {
         (-not (Test-Path -LiteralPath (Join-Path $startMenuPrograms $productShortcut))) -and
         (-not (Test-Path -LiteralPath $normalUninstallKey))
     ) 'normal uninstall removes shortcuts and uninstall key'
+    Check ((Get-ItemProperty -LiteralPath 'HKCU:\Software\RuntimeHost' -Name AppDir -ErrorAction SilentlyContinue) -eq $null) 'normal uninstall removes marker AppDir value'
 
     Write-Host '--- Neutral silent install (/NEUTRAL) ---'
     $neutralProc = Start-Process -FilePath $InstallerPath -ArgumentList @('/S', '/NEUTRAL') -Wait -PassThru
@@ -141,6 +148,8 @@ try {
         $neutralKeyInfo.DisplayName -eq 'UtilityApp' -and
         ([string]$neutralKeyInfo.UninstallString -like '*/NEUTRAL*')
     ) 'neutral uninstall registry entry is UtilityApp and passes /NEUTRAL'
+    $neutralEstimatedSize = if ($null -ne $neutralKeyInfo -and $null -ne $neutralKeyInfo.PSObject.Properties['EstimatedSize']) { [int64]$neutralKeyInfo.EstimatedSize } else { 0 }
+    Check ($neutralEstimatedSize -gt 0) 'neutral uninstall registry entry has EstimatedSize'
 
     $runtimeRootExistedBefore = Test-Path -LiteralPath $runtimeRoot
     $neutralUninstall = Join-Path $neutralDir 'uninstall.exe'
@@ -158,10 +167,42 @@ try {
         (-not (Test-Path -LiteralPath $normalUninstallKey))
     ) 'neutral uninstall removes Utility shortcuts and neutral registry entries'
     Check ((Test-Path -LiteralPath $runtimeRoot) -eq $runtimeRootExistedBefore) 'neutral uninstall preserves the RuntimeHost data folder'
+    $script:neutralRan = $false
+
+    Write-Host '--- Neutral updater-mode (/UPDATE) install ---'
+    $phase3Proc = Start-Process -FilePath $InstallerPath -ArgumentList @('/S', '/NEUTRAL') -Wait -PassThru
+    $script:neutralUpdateRan = $true
+    Check ($phase3Proc.ExitCode -eq 0) "phase 3 neutral installer exits 0 (exit $($phase3Proc.ExitCode))"
+    # Updater flags without /R so nothing is launched. /NEUTRAL is intentionally omitted.
+    $updateProc = Start-Process -FilePath $InstallerPath -ArgumentList @('/S', '/UPDATE', '/P') -Wait -PassThru
+    Check ($updateProc.ExitCode -eq 0) "updater flags /S /UPDATE /P exit 0 (exit $($updateProc.ExitCode))"
+    $updateLauncher = Join-Path $neutralDir 'HostLauncher.exe'
+    Check (Test-Path -LiteralPath $updateLauncher) 'after /UPDATE HostLauncher.exe exists under RuntimeHost\app'
+    Check (-not (Test-Path -LiteralPath (Join-Path $neutralDir 'rustcluely.exe'))) 'after /UPDATE RuntimeHost\app has no rustcluely.exe'
+    Check (-not (Test-Path -LiteralPath $normalDir)) 'after /UPDATE default branded %LOCALAPPDATA%\Rustcluely folder was not created'
+    Check (-not (Test-Path -LiteralPath $normalUninstallKey)) 'after /UPDATE Rustcluely uninstall key does not exist'
+    Check (Test-PathEquals (Get-LnkTarget (Join-Path $desktop $neutralShortcut)) $updateLauncher) 'after /UPDATE desktop Utility.lnk still points to HostLauncher.exe'
+    $updateUninstall = Join-Path $neutralDir 'uninstall.exe'
+    if (Test-Path -LiteralPath $updateUninstall) {
+        # Omit /NEUTRAL to test auto-detect after an update pass.
+        $uninstallUpdate = Start-Process -FilePath $updateUninstall -ArgumentList @('/S') -Wait -PassThru
+        Check ($uninstallUpdate.ExitCode -eq 0 -and (Wait-ForRemoval $neutralDir)) 'post-/UPDATE uninstall without flag exits 0 and removes RuntimeHost\app'
+    } else {
+        Check $false 'post-/UPDATE uninstall.exe exists'
+    }
+    Check (
+        (-not (Test-Path -LiteralPath (Join-Path $desktop $neutralShortcut))) -and
+        (-not (Test-Path -LiteralPath (Join-Path $startMenuPrograms $neutralShortcut))) -and
+        (-not (Test-Path -LiteralPath $neutralUninstallKey)) -and
+        (-not (Test-Path -LiteralPath $normalUninstallKey))
+    ) 'post-/UPDATE uninstall removes shortcuts and uninstall keys'
+    Check ((Get-ItemProperty -LiteralPath 'HKCU:\Software\RuntimeHost' -Name AppDir -ErrorAction SilentlyContinue) -eq $null) 'post-/UPDATE uninstall removes neutral marker AppDir'
+    Check ((Test-Path -LiteralPath $runtimeRoot) -eq $runtimeRootExistedBefore) 'post-/UPDATE uninstall still preserves the RuntimeHost data folder'
 } finally {
     foreach ($entry in @(
         @{ Flag = $script:normalRan; Dir = $normalDir },
-        @{ Flag = $script:neutralRan; Dir = $neutralDir }
+        @{ Flag = $script:neutralRan; Dir = $neutralDir },
+        @{ Flag = $script:neutralUpdateRan; Dir = $neutralDir }
     )) {
         $uninstaller = Join-Path $entry.Dir 'uninstall.exe'
         if ($entry.Flag -and (Test-Path -LiteralPath $uninstaller)) {

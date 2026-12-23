@@ -51,9 +51,11 @@ namespace CaptureGuardTest
 }
 
 $failures = New-Object System.Collections.Generic.List[string]
+$script:checkCount = 0
 
 function Assert-CaptureGuard {
     param([bool]$Condition, [string]$Message)
+    $script:checkCount++
     if ($Condition) {
         Write-Host ('PASS ' + $Message)
     } else {
@@ -102,6 +104,26 @@ try {
 
     Assert-CaptureGuard ($blockList.Sha256.Contains($hash)) 'hash block list loads'
     Assert-CaptureGuard ($blockList.Names.Contains('RUSTCLUELY.EXE')) 'name block list ignores case'
+
+    $synthetic = @(
+        [pscustomobject]@{ ProcessId = 111; Score = 60; HiddenFromCapture = $true;  KnownHash = $false; KnownName = $false }
+        [pscustomobject]@{ ProcessId = 222; Score = 40; HiddenFromCapture = $false; KnownHash = $true;  KnownName = $false }
+        [pscustomobject]@{ ProcessId = 222; Score = 40; HiddenFromCapture = $false; KnownHash = $true;  KnownName = $false }
+    )
+    $defaultVictims = @(Select-CaptureGuardVictims -Report $synthetic -MinimumScore 40)
+    Assert-CaptureGuard ($defaultVictims.Count -eq 1 -and $defaultVictims[0].ProcessId -eq 222) 'default kill selection picks only known hash victims, deduplicated'
+    Assert-CaptureGuard (@($defaultVictims | Where-Object { $_.ProcessId -eq 111 }).Count -eq 0) 'default kill selection leaves non-known capture-hidden windows alone'
+
+    $allowVictims = @(Select-CaptureGuardVictims -Report $synthetic -MinimumScore 40 -AllowAnyHidden)
+    Assert-CaptureGuard ($allowVictims.Count -eq 2 -and @($allowVictims | Where-Object { $_.ProcessId -eq 111 }).Count -eq 1) 'AllowAnyHidden includes non-known capture-hidden windows'
+
+    $excludedVictims = @(Select-CaptureGuardVictims -Report $synthetic -MinimumScore 40 -ExcludeProcessId 222 -AllowAnyHidden)
+    Assert-CaptureGuard ($excludedVictims.Count -eq 1 -and $excludedVictims[0].ProcessId -eq 111) 'ExcludeProcessId removes selected PIDs from victims'
+
+    $belowThreshold = @(Select-CaptureGuardVictims -Report @(
+        [pscustomobject]@{ ProcessId = 333; Score = 20; HiddenFromCapture = $false; KnownHash = $true; KnownName = $true }
+    ) -MinimumScore 40)
+    Assert-CaptureGuard ($belowThreshold.Count -eq 0) 'kill selection respects MinimumScore even for known hashes'
 } finally {
     if ($hidden -ne [IntPtr]::Zero) { [void][CaptureGuardTest.Windows]::DestroyWindow($hidden) }
     if ($normal -ne [IntPtr]::Zero) { [void][CaptureGuardTest.Windows]::DestroyWindow($normal) }
@@ -110,9 +132,9 @@ try {
 }
 
 if ($failures.Count -gt 0) {
-    Write-Host ('{0} check(s) failed.' -f $failures.Count)
+    Write-Host ('{0} of {1} check(s) failed.' -f $failures.Count, $script:checkCount)
     exit 1
 }
 
-Write-Host 'All CaptureGuard checks passed.'
+Write-Host ('All CaptureGuard checks passed ({0} of {0}).' -f $script:checkCount)
 exit 0

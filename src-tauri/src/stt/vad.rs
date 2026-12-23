@@ -79,6 +79,18 @@ impl VadScorer for AdaptiveRmsVad {
 pub struct SileroVadGgml {
     ctx: WhisperVadContext,
     context: [f32; 512],
+    window: Vec<f32>,
+    error_count: u32,
+}
+
+/// Fallback speech probability when Silero inference fails, on `AdaptiveRmsVad`'s scale.
+fn rms_fallback_probability(window: &[f32]) -> f32 {
+    if window.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = window.iter().map(|&s| s * s).sum();
+    let rms = (sum_sq / window.len() as f32).sqrt();
+    ((rms - 0.01) * 25.0).clamp(0.0, 1.0)
 }
 
 impl SileroVadGgml {
@@ -98,6 +110,8 @@ impl SileroVadGgml {
         Ok(Self {
             ctx,
             context: [0.0f32; 512],
+            window: Vec::with_capacity(512 + 1024),
+            error_count: 0,
         })
     }
 }
@@ -108,10 +122,10 @@ impl VadScorer for SileroVadGgml {
             return 0.0;
         }
 
-        // Feed overlapping 1024-sample window (64ms) for stable Silero neural state detection.
-        let mut window = Vec::with_capacity(self.context.len() + frame_16khz.len());
-        window.extend_from_slice(&self.context);
-        window.extend_from_slice(frame_16khz);
+        // Feed overlapping context + frame window for stable Silero neural state detection.
+        self.window.clear();
+        self.window.extend_from_slice(&self.context);
+        self.window.extend_from_slice(frame_16khz);
 
         let tail_start = frame_16khz.len().saturating_sub(self.context.len());
         let copy_len = frame_16khz.len().min(self.context.len());
@@ -120,9 +134,17 @@ impl VadScorer for SileroVadGgml {
             self.context[512 - copy_len..].copy_from_slice(&frame_16khz[tail_start..]);
         }
 
-        if self.ctx.detect_speech(&window).is_err() {
-            return 0.0;
+        if self.ctx.detect_speech(&self.window).is_err() {
+            self.error_count = self.error_count.saturating_add(1);
+            if self.error_count == 1 || self.error_count.is_multiple_of(50) {
+                tracing::warn!(
+                    count = self.error_count,
+                    "Silero VAD inference failed; using RMS fallback for this frame"
+                );
+            }
+            return rms_fallback_probability(&self.window);
         }
+        self.error_count = 0;
         self.ctx
             .probabilities()
             .iter()
@@ -133,6 +155,8 @@ impl VadScorer for SileroVadGgml {
 
     fn reset(&mut self) {
         self.context.fill(0.0);
+        self.window.clear();
+        self.error_count = 0;
     }
 }
 
@@ -413,5 +437,20 @@ mod tests {
         assert!(!is_whisper_hallucination(
             "How does a B-tree handle page splits?"
         ));
+    }
+
+    #[test]
+    fn rms_fallback_scales_with_adaptive_rms_thresholds() {
+        assert_eq!(rms_fallback_probability(&[]), 0.0);
+        assert_eq!(rms_fallback_probability(&[0.0; 1024]), 0.0);
+        // Noise floor (~0.008 RMS) stays below the turn detector's speech threshold.
+        assert!(rms_fallback_probability(&frame(1024, 0.005)) < 0.48);
+        // Clear speech level (~0.03 RMS) crosses the turn detector's speech threshold.
+        let voiced = rms_fallback_probability(&frame(1024, 0.05));
+        assert!(
+            (0.48..=1.0).contains(&voiced),
+            "unexpected fallback {voiced}"
+        );
+        assert_eq!(rms_fallback_probability(&frame(1024, 1.0)), 1.0);
     }
 }

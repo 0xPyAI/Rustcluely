@@ -4,7 +4,8 @@
   "description": "Setup wizard: event bridge and drag fallback",
   "windows": ["onboarding"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging"
   ]
 }

@@ -109,7 +109,10 @@ pub fn summarize_reply(reply: &str, elapsed_ms: u64) -> Result<RouteTestReport, 
 pub fn failure_text(err: &str, endpoint: Option<&str>) -> String {
     let safe_err = redact_sensitive_tokens(err.trim());
     match endpoint {
-        Some(url) => format!("{safe_err} (address: {url})"),
+        Some(url) => format!(
+            "{safe_err} (address: {})",
+            crate::ai::providers::url_without_secrets(url)
+        ),
         None => safe_err,
     }
 }
@@ -150,6 +153,18 @@ mod tests {
             failure_text("Custom route has no Base URL.", None),
             "Custom route has no Base URL."
         );
+    }
+
+    #[test]
+    fn failure_text_strips_query_tokens_and_userinfo_from_endpoint() {
+        let text = failure_text(
+            "failed",
+            Some("https://user:pw@example.com/chat?token=secret123#frag"),
+        );
+        assert!(!text.contains("secret123"), "{text}");
+        assert!(!text.contains("token="), "{text}");
+        assert!(!text.contains("pw@"), "{text}");
+        assert!(text.contains("https://example.com/chat"), "{text}");
     }
 
     #[test]

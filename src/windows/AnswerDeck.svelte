@@ -7,7 +7,7 @@
   import 'katex/dist/katex.min.css';
   import logo from '../assets/app-logo.svg';
   import ProjectByline from '../components/ProjectByline.svelte';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import {
     AlertCircle,
     ChevronLeft,
@@ -31,7 +31,7 @@
     X,
   } from 'lucide-svelte';
   import { handleDragRegionMouseDown } from '../lib/drag';
-  import { renderAssistantMarkdown } from '../lib/markdown';
+  import { renderAssistantMarkdown, type RenderedMarkdown } from '../lib/markdown';
   import { errorNeedsSettingsAction } from '../lib/readiness';
   import { stripReasoningTags } from '../lib/sanitizer';
   import type { AnswerEntry, AppSettings, ChatSession, TranscriptLine, TyperStatusPayload } from '../lib/types';
@@ -71,7 +71,7 @@
     onToggleMic?: () => void;
     onOpenSettings?: () => void;
     onOpenUrl?: (url: string) => void;
-    onCopyText: (text: string) => void;
+    onCopyText: (text: string) => Promise<boolean> | boolean | void;
     onAutoTypeText: (text: string) => void;
     onStartTapType?: (text: string) => void;
     onPauseAutoType?: () => void;
@@ -97,7 +97,6 @@
     sessions = [],
     activeSessionId = '',
     entries,
-    activeIndex,
     liveTranscript,
     listening = false,
     voiceBlockedReason = null,
@@ -140,6 +139,7 @@
   let lastSnippetCount = 0;
   let lastFocusTick = 0;
   let lastPanicTick = 0;
+  let stickToBottom = true;
 
   const effectiveSessions = $derived(
     sessions.length > 0
@@ -161,26 +161,47 @@
       if (draftId) drafts.set(draftId, untrack(() => followUp));
       draftId = id;
       followUp = drafts.get(id) ?? '';
+      stickToBottom = true;
     }
     for (const saved of drafts.keys()) {
       if (!effectiveSessions.some(chat => chat.id === saved)) drafts.delete(saved);
     }
   });
 
-  const latestEntry = $derived(entries[activeIndex] ?? entries[entries.length - 1] ?? null);
-  const renderedEntries = $derived(
-    entries.map((entry) => {
+  const lastEntry = $derived(entries[entries.length - 1] ?? null);
+  const renderCache = new Map<string, { text: string; strip: boolean; result: RenderedMarkdown }>();
+  const renderedEntries = $derived.by(() => {
+    const strip = showCodeSidebar;
+    const activeIds = new Set<string>();
+    const out = entries.map((entry) => {
+      activeIds.add(entry.id);
       const cleanedText = stripReasoningTags(entry.content);
+      const cached = renderCache.get(entry.id);
+      const rendered =
+        cached && cached.text === cleanedText && cached.strip === strip
+          ? cached.result
+          : renderAssistantMarkdown(cleanedText, {
+              stripCodeBlocksToSidebar: strip,
+            });
+      renderCache.set(entry.id, { text: cleanedText, strip, result: rendered });
       return {
         entry,
         cleanedText,
-        rendered: renderAssistantMarkdown(cleanedText, {
-          stripCodeBlocksToSidebar: showCodeSidebar,
-        }),
+        rendered,
       };
-    })
+    });
+    for (const key of renderCache.keys()) {
+      if (!activeIds.has(key)) renderCache.delete(key);
+    }
+    return out;
+  });
+  const latestRendered = $derived(
+    lastEntry
+      ? (renderedEntries.find((item) => item.entry.id === lastEntry.id) ??
+          renderedEntries[renderedEntries.length - 1] ??
+          null)
+      : null
   );
-  const latestRendered = $derived(renderedEntries[renderedEntries.length - 1] ?? null);
 
   const allCodeSnippets = $derived.by(() => {
     const out: { key: string; index: number; language: string; code: string; source: AnswerEntry['source'] }[] = [];
@@ -261,17 +282,42 @@
     followUp = followUp.trim() ? `${followUp.trim()} ${spoken}` : spoken;
   });
 
-  // Auto-scroll conversation thread as answers arrive or stream.
+  // Auto-scroll conversation thread as answers arrive, unless the user scrolled up to read.
+  let copyLatestTimer: ReturnType<typeof setTimeout> | null = null;
+  let sidebarCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  const codeCopyTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>();
+
+  onDestroy(() => {
+    if (copyLatestTimer) clearTimeout(copyLatestTimer);
+    if (sidebarCopyTimer) clearTimeout(sidebarCopyTimer);
+    for (const timer of codeCopyTimers.values()) clearTimeout(timer);
+    codeCopyTimers.clear();
+    renderCache.clear();
+  });
+
+  function handleThreadScroll() {
+    if (!scrollContainer) return;
+    stickToBottom = scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight < 80;
+  }
+
   $effect(() => {
     void entries.length;
-    void latestEntry?.content.length;
-    if (scrollContainer) {
+    void lastEntry?.content.length;
+    if (scrollContainer && stickToBottom) {
       scrollContainer.scrollTop = scrollContainer.scrollHeight;
     }
   });
 
   function handleBodyClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
+    const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+    if (anchor && !anchor.closest('button')) {
+      event.preventDefault();
+      const href = anchor.getAttribute('href');
+      if (href && onOpenUrl) onOpenUrl(href);
+      return;
+    }
+
     const btn = target?.closest('button[data-action]') as HTMLButtonElement | null;
     if (!btn) return;
 
@@ -284,42 +330,58 @@
     if (!block) return;
 
     if (action === 'copy-code') {
-      onCopyText(block.code);
-      btn.textContent = 'Copied';
-      setTimeout(() => {
-        btn.textContent = 'Copy';
-      }, 1200);
+      void copyCodeBlock(btn, block.code);
     } else if (action === 'type-code') {
       onAutoTypeText(block.code);
     }
   }
 
-  function handleCopyLatest() {
+  async function copyCodeBlock(btn: HTMLButtonElement, code: string) {
+    const ok = await onCopyText(code);
+    if (ok === false || !btn.isConnected) return;
+    const previous = codeCopyTimers.get(btn);
+    if (previous) clearTimeout(previous);
+    btn.textContent = 'Copied';
+    const timer = setTimeout(() => {
+      codeCopyTimers.delete(btn);
+      if (btn.isConnected) btn.textContent = 'Copy';
+    }, 1200);
+    codeCopyTimers.set(btn, timer);
+  }
+
+  async function handleCopyLatest() {
     const text = latestRendered?.cleanedText;
     if (!text) return;
-    onCopyText(text);
+    const ok = await onCopyText(text);
+    if (ok === false) return;
     copiedFeedback = true;
-    setTimeout(() => {
+    if (copyLatestTimer) clearTimeout(copyLatestTimer);
+    copyLatestTimer = setTimeout(() => {
       copiedFeedback = false;
+      copyLatestTimer = null;
     }, 1200);
   }
 
-  function handleCopySidebarSnippet() {
+  async function handleCopySidebarSnippet() {
     if (!activeSnippet) return;
-    onCopyText(activeSnippet.code);
+    const ok = await onCopyText(activeSnippet.code);
+    if (ok === false) return;
     sidebarCopied = true;
-    setTimeout(() => {
+    if (sidebarCopyTimer) clearTimeout(sidebarCopyTimer);
+    sidebarCopyTimer = setTimeout(() => {
       sidebarCopied = false;
+      sidebarCopyTimer = null;
     }, 1200);
   }
 
   function submitFollowUp() {
     const text = followUp.trim();
-    if (!text || controls.paused) return;
+    if (!text || text.length > 32000 || controls.paused) return;
     if (aiBlockedReason) {
       onSubmitFollowUp(text);
       return;
     }
+    stickToBottom = true;
     followUp = '';
     onSubmitFollowUp(text);
   }
@@ -404,13 +466,13 @@
         </div>
 
         <span class="text-[11px] font-medium truncate text-slate-400 pointer-events-none hidden sm:inline">
-          {#if latestEntry}
-            {latestEntry.model ?? latestEntry.provider ?? 'Working...'}
-            {#if latestEntry.latencyMs}
-              <span class="font-mono"> · {latestEntry.latencyMs}ms</span>
+          {#if lastEntry}
+            {lastEntry.model ?? lastEntry.provider ?? 'Working...'}
+            {#if lastEntry.latencyMs}
+              <span class="font-mono"> · {lastEntry.latencyMs}ms</span>
             {/if}
-            {#if latestEntry.ocrElapsedMs}
-              <span class="text-emerald-300/80 font-mono"> · {latestEntry.ocrElapsedMs}ms read</span>
+            {#if lastEntry.ocrElapsedMs}
+              <span class="text-emerald-300/80 font-mono"> · {lastEntry.ocrElapsedMs}ms read</span>
             {/if}
           {/if}
         </span>
@@ -652,6 +714,7 @@
       <div
         bind:this={scrollContainer}
         onclick={handleBodyClick}
+        onscroll={handleThreadScroll}
         class="flex-1 min-w-0 overflow-y-auto hud-scroll px-4 py-3 text-[13px] leading-relaxed select-text space-y-4"
       >
         {#if renderedEntries.length === 0}
@@ -852,6 +915,8 @@
         <input
           bind:this={followUpInput}
           type="text"
+          aria-label="Ask a follow-up"
+          maxlength={32000}
           bind:value={followUp}
           onkeydown={handleKeyDown}
           onfocus={() => onInputFocusChange(true)}

@@ -83,6 +83,28 @@ fn docx_reads_unicode_text_and_paragraphs_without_xml_markup() {
 }
 
 #[test]
+fn docx_zip_bomb_rejected_before_unpacking() {
+    // 40 MB of repeated XML compresses to a tiny archive well under 10 MB.
+    let xml = format!("<w:document>{}</w:document>", "a".repeat(40 * 1024 * 1024));
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    archive.write_all(xml.as_bytes()).unwrap();
+    let data = archive.finish().unwrap().into_inner();
+    assert!(data.len() < 1024 * 1024);
+    let err = extract("docx", data).unwrap_err();
+    assert!(
+        err.contains("unpacked") || err.contains(BAD_WORD),
+        "got: {err}"
+    );
+}
+
+#[test]
 fn doc_reads_legacy_word_text() {
     // A single uncompressed Word 95 text story in a compound file.
     let text = b"Sample Candidate\rSystems Engineer\r";
