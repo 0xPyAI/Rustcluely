@@ -87,7 +87,7 @@ async fn approve_image(
 
 async fn dispatch_answer_prompt(
     app: &AppHandle,
-    state: &State<'_, AppState>,
+    state: &AppState,
     job: &Job,
     req: StreamDispatchRequest,
 ) -> Result<(), String> {
@@ -400,6 +400,42 @@ pub async fn capture_and_solve(
     Ok(summary)
 }
 
+/// Shared text-to-AI submission used by the interactive command and by backend
+/// voice auto-send. Both use the normal answer session card, streaming and history.
+pub(crate) async fn dispatch_text_prompt(
+    app: &AppHandle,
+    state: &AppState,
+    request_id: String,
+    session_id: Option<String>,
+    prompt: String,
+    source: String,
+) -> Result<(), String> {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err("Prompt is empty.".into());
+    }
+    if prompt.chars().count() > crate::voice_autosend::MAX_VOICE_AUTO_PROMPT_CHARS {
+        return Err("Prompt is too long (maximum 32,000 characters).".into());
+    }
+    let (job, target_session_id, _) = state.begin_answer(&request_id, session_id)?;
+    let source_label: String = source.chars().take(32).collect();
+    dispatch_answer_prompt(
+        app,
+        state,
+        &job,
+        StreamDispatchRequest {
+            session_id: target_session_id,
+            request_id,
+            preview_prompt: prompt.clone(),
+            prompt,
+            source: source_label,
+            ocr_elapsed_ms: None,
+            image_jpeg: None,
+        },
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn ask_ai_prompt(
     window: WebviewWindow,
@@ -411,28 +447,13 @@ pub async fn ask_ai_prompt(
     source: Option<String>,
 ) -> Result<(), String> {
     require_window(&window, &["pill", "answer"])?;
-    if prompt.chars().count() > 32_000 {
-        return Err("Prompt is too long (maximum 32,000 characters).".into());
-    }
-    let (job, target_session_id, _) = state.begin_answer(&request_id, session_id)?;
-    let source_label: String = source
-        .unwrap_or_else(|| "chat".to_string())
-        .chars()
-        .take(32)
-        .collect();
-    dispatch_answer_prompt(
+    dispatch_text_prompt(
         &app,
         &state,
-        &job,
-        StreamDispatchRequest {
-            session_id: target_session_id,
-            request_id,
-            preview_prompt: prompt.clone(),
-            prompt,
-            source: source_label,
-            ocr_elapsed_ms: None,
-            image_jpeg: None,
-        },
+        request_id,
+        session_id,
+        prompt,
+        source.unwrap_or_else(|| "chat".to_string()),
     )
     .await
 }

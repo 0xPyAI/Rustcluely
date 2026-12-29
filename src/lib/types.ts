@@ -305,6 +305,8 @@ export interface AppSettings {
   whisperLanguage: string;
   vadSilenceMs: number;
   liveCaptions: boolean;
+  /** Auto-send final speech-to-text turns to AI without clicking Answer or pressing Enter. */
+  voiceAutoSend: boolean;
   ocrPreferTextFastPath: boolean;
   liveWatchEnabled: boolean;
   liveWatchIntervalMs: number;

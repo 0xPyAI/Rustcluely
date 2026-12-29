@@ -1,6 +1,8 @@
 pub mod gemini_live_worker;
 mod speech_queue;
+use crate::AppState;
 use crate::platform::audio_queue::audio_channel;
+use crate::voice_autosend::{VoiceAutoItem, run_voice_auto_loop};
 use speech_queue::SpeechQueue;
 
 use crate::ai::providers::{ChatMessage, InferenceRequest};
@@ -21,7 +23,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -129,6 +131,8 @@ pub struct PipelineRuntime {
     drain: Mutex<Option<tokio::task::AbortHandle>>,
     voice_generation: Arc<Mutex<u64>>,
     app_handle: Mutex<Option<AppHandle>>,
+    voice_auto_tx: mpsc::UnboundedSender<VoiceAutoItem>,
+    voice_auto_rx: Mutex<Option<mpsc::UnboundedReceiver<VoiceAutoItem>>>,
 }
 
 #[derive(Clone)]
@@ -152,6 +156,23 @@ impl VoiceSession {
             let _ = app.emit(name, payload);
         }
     }
+}
+
+/// Queues a finished STT turn for backend auto-send only if its voice session is
+/// still current (panic stop and listener restarts invalidate old sessions).
+fn enqueue_voice_auto_turn(
+    tx: &mpsc::UnboundedSender<VoiceAutoItem>,
+    session: &VoiceSession,
+    text: &str,
+) {
+    let trimmed = text.trim();
+    if !session.valid() || trimmed.is_empty() {
+        return;
+    }
+    let _ = tx.send(VoiceAutoItem {
+        generation: session.id,
+        text: trimmed.to_string(),
+    });
 }
 
 struct ActiveAudioPipeline {
@@ -208,6 +229,7 @@ impl PipelineRuntime {
             .build()
             .expect("failed building reqwest model download client");
 
+        let (voice_auto_tx, voice_auto_rx) = mpsc::unbounded_channel::<VoiceAutoItem>();
         Self {
             http_client,
             local_client: local_client(crate::ai::providers::STREAM_READ_TIMEOUT)
@@ -223,6 +245,8 @@ impl PipelineRuntime {
             drain: Mutex::new(None),
             voice_generation: Arc::new(Mutex::new(0)),
             app_handle: Mutex::new(None),
+            voice_auto_tx,
+            voice_auto_rx: Mutex::new(Some(voice_auto_rx)),
         }
     }
 
@@ -230,6 +254,60 @@ impl PipelineRuntime {
         if let Ok(mut slot) = self.app_handle.lock() {
             *slot = Some(app);
         }
+    }
+
+    /// Starts the single backend voice auto-send worker. Safe to call once per process;
+    /// extra calls do nothing because the receiver is taken.
+    pub fn start_voice_auto_sender(&self, app: AppHandle) {
+        let rx = self
+            .voice_auto_rx
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(rx) = rx else {
+            return;
+        };
+        let generation = Arc::clone(&self.voice_generation);
+        tauri::async_runtime::spawn(run_voice_auto_loop(rx, generation, move |prompt| {
+            let app = app.clone();
+            async move {
+                let state = app.state::<AppState>();
+                // Paused: drop queued speech prompts rather than delaying them past resume.
+                if state.work.ready().is_err() {
+                    return;
+                }
+                let enabled = state
+                    .settings
+                    .lock()
+                    .map(|s| s.voice_auto_send)
+                    .unwrap_or(false);
+                if !enabled {
+                    return;
+                }
+                let session_id = state.chats.lock().ok().map(|c| c.active_session_id.clone());
+                let request_id = crate::voice_autosend::next_auto_request_id();
+                let result = crate::commands::answer::dispatch_text_prompt(
+                    &app,
+                    &state,
+                    request_id,
+                    session_id,
+                    prompt,
+                    "voice".to_string(),
+                )
+                .await;
+                match result {
+                    Ok(()) => {}
+                    // Stopped/Pause cancellation is expected and already handled on the card.
+                    Err(err)
+                        if err == crate::work::STOPPED
+                            || err.starts_with("Processing is paused") => {}
+                    Err(err) => {
+                        warn!(error = %err, "voice auto-send failed");
+                        let _ = app.emit("hud:feature-error", err);
+                    }
+                }
+            }
+        }));
     }
 
     /// Replaces the model history. This runs after every answer, so it must not touch the
@@ -356,8 +434,12 @@ impl PipelineRuntime {
                 .into_iter()
                 .filter_map(|(on, source)| on.then_some(source))
                 .collect();
+                let voice_auto_tx = self.voice_auto_tx.clone();
                 let emit = move |update: VoiceUpdate| match update {
                     VoiceUpdate::Line(line) => {
+                        if line.is_final {
+                            enqueue_voice_auto_turn(&voice_auto_tx, &session, &line.text);
+                        }
                         session.emit(&app, "hud:transcript-line", line);
                     }
                     VoiceUpdate::Error(message) => {
@@ -399,6 +481,7 @@ impl PipelineRuntime {
             let nemotron = Arc::clone(&self.nemotron);
             let http = self.http_client.clone();
             let silero_path = self.models_dir.join("ggml-silero-v5.1.2.bin");
+            let voice_auto_tx = self.voice_auto_tx.clone();
             let task = tauri::async_runtime::spawn(async move {
                 let load_scorer = || -> Box<dyn VadScorer> {
                     match SileroVadGgml::try_load(&silero_path) {
@@ -474,9 +557,13 @@ impl PipelineRuntime {
                                     } else {
                                         format!("live-{}-{seq}",speaker_label(source))
                                     };
-                                    session.emit(&app,"hud:transcript-line",TranscriptEventPayload {
-                                        id,speaker:speaker_label(source),text,is_final,timestamp:now_ms(),
-                                    });
+                                    let payload=TranscriptEventPayload {
+                                        id,speaker:speaker_label(source),text:text.clone(),is_final,timestamp:now_ms(),
+                                    };
+                                    if is_final {
+                                        enqueue_voice_auto_turn(&voice_auto_tx, &session, &text);
+                                    }
+                                    session.emit(&app,"hud:transcript-line",payload);
                                 }
                                 Err(err) if is_final => {
                                     warn!(error=%err,"final transcription failed");
@@ -1100,6 +1187,34 @@ mod tests {
             sample_rate: 16_000,
             samples: vec![amplitude; 16 * ms],
         }
+    }
+
+    #[test]
+    fn voice_auto_enqueue_accepts_only_current_nonempty_turns() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<VoiceAutoItem>();
+        let generation = Arc::new(Mutex::new(0u64));
+        let session = VoiceSession::new(&generation);
+
+        enqueue_voice_auto_turn(&tx, &session, "  Explain lifetimes  ");
+        let first = rx.try_recv().expect("current turn should enqueue");
+        assert_eq!(first.generation, 0);
+        assert_eq!(first.text, "Explain lifetimes");
+
+        enqueue_voice_auto_turn(&tx, &session, "   ");
+        assert!(rx.try_recv().is_err(), "blank turn must not enqueue");
+
+        *generation.lock().unwrap() += 1;
+        enqueue_voice_auto_turn(&tx, &session, "stale after stop");
+        assert!(
+            rx.try_recv().is_err(),
+            "stale session turn must not enqueue"
+        );
+
+        let next_session = VoiceSession::new(&generation);
+        enqueue_voice_auto_turn(&tx, &next_session, "new session turn");
+        let next = rx.try_recv().expect("new session turn should enqueue");
+        assert_eq!(next.generation, 1);
+        assert_eq!(next.text, "new session turn");
     }
 
     #[test]

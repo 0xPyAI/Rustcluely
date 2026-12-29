@@ -207,6 +207,10 @@ pub struct AppSettings {
     /// transcribed once, when it ends, which costs the speech engine (and GPU) far less.
     #[serde(default = "default_true")]
     pub live_captions: bool,
+    /// Automatically send finished speech-to-text turns to AI and stream the reply
+    /// without clicking Answer or pressing Enter. Applies immediately while listening.
+    #[serde(default = "default_true")]
+    pub voice_auto_send: bool,
     pub ocr_prefer_text_fast_path: bool,
     pub live_watch_enabled: bool,
     pub live_watch_interval_ms: u32,
@@ -270,6 +274,7 @@ impl Default for AppSettings {
             whisper_language: "en".to_string(),
             vad_silence_ms: 1800,
             live_captions: true,
+            voice_auto_send: true,
             ocr_prefer_text_fast_path: true,
             live_watch_enabled: false,
             live_watch_interval_ms: 2500,
@@ -708,7 +713,25 @@ mod tests {
         other.active_skill = "system_design".to_string();
         other.stealth.opacity = 0.5;
         other.live_watch_enabled = true;
+        other.voice_auto_send = false;
         assert!(!base.listener_settings_differ(&other));
+    }
+
+    #[test]
+    fn voice_auto_send_defaults_true_when_missing_and_persists_false() {
+        assert!(AppSettings::default().voice_auto_send);
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("voiceAutoSend");
+        let loaded: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(loaded.voice_auto_send);
+
+        let disabled = AppSettings {
+            voice_auto_send: false,
+            ..Default::default()
+        };
+        let round_trip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!round_trip.voice_auto_send);
     }
 
     #[test]

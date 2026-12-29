@@ -2033,7 +2033,12 @@ mod tests {
             "resource section must not keep the product version"
         );
         let file_ms = u32::from_le_bytes(bytes[0x478..0x47c].try_into().unwrap());
-        assert_ne!(file_ms, 0x0001_0003);
+        // FileVersionMS packs only major.minor; minor (and build) can randomly stay unchanged.
+        assert_eq!(
+            file_ms >> 16,
+            1,
+            "randomized FileVersionMS keeps major version"
+        );
         let mut copy = bytes.clone();
         assert!(write_pe_checksum(&mut copy));
         assert_eq!(&bytes[0x98..0x9c], &copy[0x98..0x9c]);

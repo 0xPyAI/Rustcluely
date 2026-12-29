@@ -11,6 +11,7 @@ mod shortcuts;
 pub mod skills;
 pub mod stt;
 pub mod updater;
+mod voice_autosend;
 pub mod window_coordinator;
 mod work;
 
@@ -492,6 +493,9 @@ pub fn run() {
                 shortcuts: Mutex::new(Vec::new()),
                 typer: WindowsKeyTyper::default(),
             });
+            app.state::<AppState>()
+                .pipeline
+                .start_voice_auto_sender(app.handle().clone());
             register_global_shortcuts(app.handle());
             let startup_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
